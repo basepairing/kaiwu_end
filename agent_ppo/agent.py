@@ -9,6 +9,7 @@ Author: Tencent AI Arena Authors
 
 
 import os
+import copy
 
 import numpy as np
 import torch
@@ -495,7 +496,18 @@ class Agent(BaseAgent):
         else:
             self._load_model_partial(self.model, pretrained, model_file_path)
 
+        self._install_action_anchor_policy()
         self.cur_model_name = model_file_path
+
+    def _install_action_anchor_policy(self):
+        coef = float(getattr(self.stage, "action_anchor_coef", 0.0))
+        if coef <= 0.0 or not hasattr(self, "algorithm"):
+            return
+
+        reference_model = copy.deepcopy(self.model).to(self.device)
+        self.algorithm.set_reference_policy(reference_model, action_anchor_coef=coef)
+        if self.logger is not None:
+            self.logger.info(f"[PPO] action anchor enabled, coef={coef}")
 
     def _load_lbc_loco(self, path, id):
         """LBC Loco 模型加载，按 is_eval 分发训练期 / eval 两条路径。

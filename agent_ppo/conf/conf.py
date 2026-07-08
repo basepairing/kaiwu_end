@@ -145,6 +145,7 @@ class SemifinalTrackPPOConfig(StageConfig):
     init_noise_std = 0.80
     max_grad_norm = 1.0
     min_normalized_std = [0.05, 0.025, 0.05] * 4
+    action_anchor_coef = 0.08
     model_save_interval = 50
 
 

@@ -125,6 +125,16 @@ class AlgorithmPPO:
         # Storage (to be initialized)
         # 存储（待初始化）
         self.storage = None
+        self.reference_actor_critic = None
+        self.action_anchor_coef = 0.0
+
+    def set_reference_policy(self, reference_model: nn.Module, action_anchor_coef: float = 0.0):
+        self.reference_actor_critic = reference_model
+        self.action_anchor_coef = float(action_anchor_coef)
+        if self.reference_actor_critic is not None:
+            self.reference_actor_critic.eval()
+            for param in self.reference_actor_critic.parameters():
+                param.requires_grad_(False)
 
     def init_storage(
         self,
@@ -226,6 +236,7 @@ class AlgorithmPPO:
         mean_value_loss = 0
         mean_surrogate_loss = 0
         mean_entropy_loss = 0
+        mean_action_anchor_loss = 0
 
         has_sample_data = list_sample_data is not None and len(list_sample_data) > 0
         if has_sample_data:
@@ -286,10 +297,16 @@ class AlgorithmPPO:
                 actions_log_prob_batch, old_actions_log_prob_batch, advantages_batch
             )
             value_loss = self._compute_value_loss(value_batch, returns_batch, target_values_batch)
+            action_anchor_loss = self._compute_action_anchor_loss(obs_batch, mu_batch)
 
             # Combine losses
             # 组合损失
-            loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
+            loss = (
+                surrogate_loss
+                + self.value_loss_coef * value_loss
+                - self.entropy_coef * entropy_batch.mean()
+                + self.action_anchor_coef * action_anchor_loss
+            )
 
             # NaN/Inf guard: skip this mini-batch update entirely if loss is invalid
             # NaN/Inf 防护：如果 loss 非法则跳过此 mini-batch 更新，避免坏梯度写入参数
@@ -344,9 +361,11 @@ class AlgorithmPPO:
             sl = surrogate_loss.item()
             vl = value_loss.item()
             el = entropy_batch.mean().item()
+            al = action_anchor_loss.item()
             mean_surrogate_loss += sl if not (sl != sl) else 0.0
             mean_value_loss += vl if not (vl != vl) else 0.0
             mean_entropy_loss += el if not (el != el) else 0.0
+            mean_action_anchor_loss += al if not (al != al) else 0.0
             num_updates += 1
 
         # Average losses
@@ -355,10 +374,16 @@ class AlgorithmPPO:
         mean_value_loss /= num_updates
         mean_surrogate_loss /= num_updates
         mean_entropy_loss /= num_updates
+        mean_action_anchor_loss /= num_updates
 
         # Report metrics
         # 上报指标
-        self._report_training_metrics(mean_surrogate_loss, mean_value_loss, mean_entropy_loss)
+        self._report_training_metrics(
+            mean_surrogate_loss,
+            mean_value_loss,
+            mean_entropy_loss,
+            mean_action_anchor_loss,
+        )
 
         self.train_step += 1
         return mean_surrogate_loss, mean_value_loss, mean_entropy_loss
@@ -417,6 +442,18 @@ class AlgorithmPPO:
                 tensor = tensor.view(1)
             tensors.append(tensor)
         return torch.nan_to_num(torch.stack(tensors, dim=0), nan=0.0, posinf=0.0, neginf=0.0)
+
+    def _compute_action_anchor_loss(self, obs_batch: torch.Tensor, mu_batch: torch.Tensor) -> torch.Tensor:
+        if self.reference_actor_critic is None or self.action_anchor_coef <= 0.0:
+            return mu_batch.new_tensor(0.0)
+
+        with torch.no_grad():
+            if hasattr(self.reference_actor_critic, "act_inference"):
+                ref_mu = self.reference_actor_critic.act_inference(obs_batch)
+            else:
+                self.reference_actor_critic.update_distribution(obs_batch)
+                ref_mu = self.reference_actor_critic.action_mean
+        return torch.mean(torch.square(mu_batch - ref_mu.detach()))
 
     def _update_learning_rate(
         self,
@@ -500,6 +537,7 @@ class AlgorithmPPO:
         mean_surrogate_loss: float,
         mean_value_loss: float,
         mean_entropy_loss: float,
+        mean_action_anchor_loss: float = 0.0,
     ):
         """
         Report training metrics to monitor
@@ -511,7 +549,13 @@ class AlgorithmPPO:
                 "policy_loss": mean_surrogate_loss,
                 "value_loss": mean_value_loss,
                 "entropy_loss": mean_entropy_loss,
-                "total_loss": mean_surrogate_loss + mean_value_loss + mean_entropy_loss,
+                "action_anchor_loss": mean_action_anchor_loss,
+                "total_loss": (
+                    mean_surrogate_loss
+                    + mean_value_loss
+                    + mean_entropy_loss
+                    + self.action_anchor_coef * mean_action_anchor_loss
+                ),
                 "learning_rate": self.learning_rate,
             }
             if self.monitor:
