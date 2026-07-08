@@ -135,17 +135,17 @@ class SemifinalTrackPPOConfig(StageConfig):
     num_goal_obs = 3
     num_critic_observations = 316
 
-    lr = 1.2e-5
-    num_learning_epochs = 3
+    lr = 3e-6
+    num_learning_epochs = 1
     num_mini_batches = 4
     num_steps_per_env = 48
-    clip_param = 0.2
-    entropy_coef = 0.0008
-    desired_kl = 0.003
+    clip_param = 0.10
+    entropy_coef = 0.0003
+    desired_kl = 0.001
     init_noise_std = 0.80
     max_grad_norm = 1.0
     min_normalized_std = [0.05, 0.025, 0.05] * 4
-    model_save_interval = 20
+    model_save_interval = 50
 
 
 class LBCLocoConfig(StageConfig):
