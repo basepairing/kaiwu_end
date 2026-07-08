@@ -50,7 +50,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     max_iterations = int(lbc_conf.get("max_iterations", stage.max_iterations))
     log_interval = int(lbc_conf.get("log_interval", stage.log_interval))
     save_interval = int(lbc_conf.get("save_interval", stage.model_save_interval))
+    min_save_interval_s = float(lbc_conf.get("min_save_interval_s", 45.0))
+    monitor_interval_s = float(lbc_conf.get("monitor_interval_s", 60.0))
     num_steps_per_env = int(lbc_conf.get("num_steps_per_env", stage.num_steps_per_env))
+    direct_save = bool(lbc_conf.get("direct_save", False))
+    monitor_enabled = monitor is not None and bool(lbc_conf.get("monitor_enabled", False))
 
     student_drive = bool(lbc_conf.get("student_drive", False))
     if "scan_loss_weight" in lbc_conf:
@@ -82,7 +86,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     logger.info(
         f"[LBC-Loco] Start: "
         f"max_iterations={max_iterations}, log_interval={log_interval}, "
-        f"save_interval={save_interval}, num_steps_per_env={num_steps_per_env}, "
+        f"save_interval={save_interval}, min_save_interval_s={min_save_interval_s:.1f}, "
+        f"direct_save={direct_save}, "
+        f"monitor_enabled={monitor_enabled}, monitor_interval_s={monitor_interval_s:.1f}, "
+        f"num_steps_per_env={num_steps_per_env}, "
         f"student_drive={student_drive}, "
         f"scan_loss_weight={getattr(algorithm, 'scan_loss_weight', 1.0):.3f}, "
         f"action_loss_weight={getattr(algorithm, 'action_loss_weight', 0.0):.3f}, "
@@ -90,13 +97,14 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"lr_scheduler={f'cosine(eta_min={lr_min:.0e})' if lr_scheduler else 'none'}"
     )
 
-    # env reset
+    logger.info("[LBC-Loco] env.reset begin")
     data = env.reset(usr_conf)
     if data is None:
         raise RuntimeError("[LBC] env.reset returned None, check env configuration.")
     obs, _critic_obs = data
     obs = torch.as_tensor(obs).to(agent.device)
     obs = _apply_phase_command_obs(obs, usr_conf)
+    logger.info(f"[LBC-Loco] env.reset ok, obs_shape={tuple(obs.shape)}")
 
     # 初始化 LSTM 隐状态
     if hasattr(algorithm.vision_encoder, "reset_hidden_state"):
@@ -120,14 +128,24 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     loop_start = time.time()
     last_save_iter = 0
+    last_save_time = loop_start
+    last_monitor_time = 0.0
 
     # Main loop
     for iteration in range(max_iterations):
         algorithm.current_iteration = iteration
         ep_start = time.time()
+        if iteration == 0 or (iteration + 1) % log_interval == 0:
+            logger.info(f"[LBC-Loco] iter={iteration+1} collect/update begin")
 
         for _step in range(num_steps_per_env):
+            step_start = time.time()
             obs, step_metrics = _lbc_step(env, agent, algorithm, obs, student_drive=student_drive)
+            if iteration == 0 or (iteration + 1) % log_interval == 0:
+                logger.info(
+                    f"[LBC-Loco] iter={iteration+1} step={_step+1}/{num_steps_per_env} "
+                    f"done in {time.time() - step_start:.2f}s"
+                )
             for key, window in metric_windows.items():
                 if key in step_metrics:
                     window.append(step_metrics[key])
@@ -163,7 +181,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
                 f"total_steps={algorithm.total_steps}  iter_time={dt:.2f}s"
             )
-            if monitor is not None:
+            now = time.time()
+            if monitor_enabled and now - last_monitor_time >= monitor_interval_s:
                 try:
                     monitor.put_data(
                         {
@@ -181,19 +200,34 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                             }
                         }
                     )
+                    last_monitor_time = now
                 except Exception as e:
-                    logger.warning(f"[LBC-Loco] monitor.put_data failed: {e}")
+                    monitor_enabled = False
+                    logger.warning(f"[LBC-Loco] monitor.put_data failed once; disable monitor reporting: {e}")
 
         # 保存（仅训练模式；student_drive=true 是纯评估，参数未更新，避免覆盖 preload 的 ckpt）
         if not student_drive:
-            if (iteration + 1) % save_interval == 0 and iteration != last_save_iter:
-                agent.learn(list_sample_data=None)
-                agent.save_model(id=str(iteration + 1))
-                last_save_iter = iteration
+            if direct_save:
+                now = time.time()
+                save_due = (iteration + 1) % save_interval == 0 and iteration != last_save_iter
+                time_due = now - last_save_time >= min_save_interval_s
+                if save_due and time_due:
+                    agent.save_model(id=str(iteration + 1))
+                    last_save_iter = iteration
+                    last_save_time = now
+                    logger.info(f"[LBC-Loco] saved ckpt id={iteration + 1}")
+                elif save_due:
+                    logger.info(
+                        f"[LBC-Loco] skip save id={iteration + 1}: "
+                        f"only {now - last_save_time:.1f}s since last save"
+                    )
 
     # 最终保存（仅训练模式）
-    if not student_drive:
-        agent.save_model(id=str(max_iterations))
+    if direct_save and not student_drive:
+        if time.time() - last_save_time >= min_save_interval_s:
+            agent.save_model(id=str(max_iterations))
+        else:
+            logger.info("[LBC-Loco] skip final save to respect platform save frequency limit")
     total_time = time.time() - loop_start
     logger.info(
         f"[LBC-Loco] "
@@ -234,7 +268,6 @@ def _lbc_step(env, agent, algorithm, obs, student_drive=False):
             }
     else:
         step_metrics = algorithm.update(obs)
-        agent.learn(list_sample_data=None)
 
     # 3. env.step
     step_data = env.step(actions_clipped)

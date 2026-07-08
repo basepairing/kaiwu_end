@@ -122,6 +122,32 @@ class LocomotionConfig(StageConfig):
     critic_use_encoder = True
 
 
+class SemifinalTrackPPOConfig(StageConfig):
+    """Platform-compatible track PPO fine-tune using the 49680 flat actor."""
+
+    name = "semifinal_ppo"
+    task_type = "track"
+    algorithm = "ppo"
+    ckpt_name = "model.ckpt"
+    model_class = "ActorCritic"
+    use_flat_actor_critic = True
+
+    num_goal_obs = 3
+    num_critic_observations = 316
+
+    lr = 1.2e-5
+    num_learning_epochs = 3
+    num_mini_batches = 4
+    num_steps_per_env = 48
+    clip_param = 0.2
+    entropy_coef = 0.0008
+    desired_kl = 0.003
+    init_noise_std = 0.80
+    max_grad_norm = 1.0
+    min_normalized_std = [0.05, 0.025, 0.05] * 4
+    model_save_interval = 20
+
+
 class LBCLocoConfig(StageConfig):
     """
     Stage: lbc_loco — Vision distillation for locomotion (pure supervised).
@@ -195,7 +221,10 @@ class LBCSemifinalConfig(StageConfig):
     name = "lbc_semifinal"
     task_type = "track"
     algorithm = "lbc_loco"
-    ckpt_name = "model.ckpt-lbc-semifinal"
+    # Keep the platform-standard checkpoint name. The loader distinguishes
+    # LBC student checkpoints from semifinal teacher checkpoints by the
+    # checkpoint payload format, not by filename.
+    ckpt_name = "model.ckpt"
 
     num_goal_obs = 3
     critic_use_encoder = False
@@ -203,10 +232,10 @@ class LBCSemifinalConfig(StageConfig):
     lr = 5e-4
     lr_min = 1e-5
     max_iterations = 10000
-    num_steps_per_env = 24
+    num_steps_per_env = 1
     max_grad_norm = 1.0
-    log_interval = 100
-    model_save_interval = 1000
+    log_interval = 20
+    model_save_interval = 500
 
     proprio_dim = 45
     scan_dim = 256
@@ -249,9 +278,7 @@ class Config:
 
     # Default stage; can be overridden by TOML env_conf.task_name during eval.
     # 默认阶段；eval 时可由 TOML env_conf.task_name 覆盖。
-    CURRENT = LBCSemifinalConfig
-
-    CURRENT = LBCSemifinalConfig
+    CURRENT = SemifinalTrackPPOConfig
 
     @staticmethod
     def load_conf(logger):
@@ -317,6 +344,16 @@ class Config:
                 Config.CURRENT = inferred
                 stage = inferred
                 task_type = stage.task_type
+
+        if getattr(stage, "algorithm", "ppo") == "lbc_loco":
+            env_conf = usr_conf.setdefault("env_conf", {})
+            old_task_name = env_conf.get("task_name")
+            if old_task_name != "Unitree-Go2-Velocity-Camera":
+                env_conf["task_name"] = "Unitree-Go2-Velocity-Camera"
+                logger.info(
+                    f"[LBC] Override env_conf.task_name: {old_task_name} -> "
+                    "Unitree-Go2-Velocity-Camera"
+                )
 
         logger.info(f"Stage: {stage.name}, task_type: {task_type}, model: {stage.model_class}")
 

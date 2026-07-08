@@ -21,6 +21,28 @@ ActData = create_cls(
     action=None,
 )
 
+_stage = Config.CURRENT
+_sample_obs_dim = _stage.num_proprio_obs + _stage.num_scan + getattr(_stage, "num_goal_obs", 0)
+_sample_critic_obs_dim = _stage.num_critic_observations + getattr(_stage, "num_goal_obs", 0)
+_sample_action_dim = _stage.num_actions
+
+SampleData = create_cls(
+    "SampleData",
+    obs=_sample_obs_dim,
+    critic_obs=_sample_critic_obs_dim,
+    actions=_sample_action_dim,
+    values=1,
+    advantages=1,
+    returns=1,
+    old_actions_log_prob=1,
+    old_mu=_sample_action_dim,
+    old_sigma=_sample_action_dim,
+)
+
+
+def sample_process(list_sample_data):
+    return list_sample_data
+
 
 class RolloutStorage:
     """

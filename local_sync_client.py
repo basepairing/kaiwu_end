@@ -71,6 +71,9 @@ USER_PROXY_COOKIE = "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3ODM5MjkxMT
 # lhy的
 # USER_PROXY_COOKIE = "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3ODM5MzA3NzguNTYxNDE2OSwiaWF0IjoxNzgzMzI1OTc4LjU2MTQxNjksImlzcyI6ImthaXd1IiwiY3VzdG9tIjo0NDM5M30.SN_27oLPV2kq7xkMffRTfVzLXN5rpvkX7pb4pqc-NzJsapMk6KNlx6gZGqSMIEU-tghlUetFxPojDAJ3VmNLKw"
 
+# cjt的
+# USER_PROXY_COOKIE="eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE3ODQwMTA3MzEuNzgzMjk4LCJpYXQiOjE3ODM0MDU5MzEuNzgzMjk4LCJpc3MiOiJrYWl3dSIsImN1c3RvbSI6NDEwMjB9.rHE5IypW809wAONSsPKnmrk9jrDo057a35KV7Nd18kzSECorw_jVcBpWzmEq5EuISYpCmafWF5woJrdgFXk2Dw"
+
 class TencentProxyAuthError(RuntimeError):
     """Raised when Tencent proxy rejects browser session Cookie."""
 
