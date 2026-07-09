@@ -135,17 +135,18 @@ class SemifinalTrackPPOConfig(StageConfig):
     num_goal_obs = 3
     num_critic_observations = 316
 
-    lr = 3e-6
+    lr = 1e-6
     num_learning_epochs = 1
     num_mini_batches = 4
     num_steps_per_env = 48
-    clip_param = 0.10
-    entropy_coef = 0.0003
-    desired_kl = 0.001
+    clip_param = 0.05
+    entropy_coef = 0.0001
+    desired_kl = 0.0005
     init_noise_std = 0.80
     max_grad_norm = 1.0
     min_normalized_std = [0.05, 0.025, 0.05] * 4
-    action_anchor_coef = 0.08
+    action_anchor_coef = 0.50
+    action_anchor_ema = 0.02
     model_save_interval = 50
 
 

@@ -116,6 +116,7 @@ class AlgorithmPPO:
         from agent_ppo.conf.conf import Config
 
         self.min_std = torch.tensor(Config.CURRENT.min_normalized_std, device=device)
+        self.action_anchor_ema = float(getattr(Config.CURRENT, "action_anchor_ema", 0.0))
 
         # Training state
         # 训练状态
@@ -343,6 +344,7 @@ class AlgorithmPPO:
 
             nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
             self.optimizer.step()
+            self._blend_actor_towards_reference()
 
             # Clamp action std: replace NaN/Inf, then enforce [min_std, 1e6]
             # 清洗并夹住 std：替换 NaN/Inf，然后限制到 [min_std, 1e6]
@@ -454,6 +456,20 @@ class AlgorithmPPO:
                 self.reference_actor_critic.update_distribution(obs_batch)
                 ref_mu = self.reference_actor_critic.action_mean
         return torch.mean(torch.square(mu_batch - ref_mu.detach()))
+
+    def _blend_actor_towards_reference(self):
+        if self.reference_actor_critic is None or self.action_anchor_ema <= 0.0:
+            return
+
+        alpha = min(max(self.action_anchor_ema, 0.0), 1.0)
+        ref_state = self.reference_actor_critic.state_dict()
+        with torch.no_grad():
+            for name, param in self.actor_critic.named_parameters():
+                if name not in ref_state:
+                    continue
+                if not (name.startswith("actor.") or name in ("std", "log_std")):
+                    continue
+                param.data.mul_(1.0 - alpha).add_(ref_state[name].to(param.device), alpha=alpha)
 
     def _update_learning_rate(
         self,
