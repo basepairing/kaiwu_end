@@ -68,3 +68,17 @@ eval_command = [0.8, 0.0, 0.0]
 
 [rewards.termination]
 weight = -50.0
+
+[rewards.track_lin_vel_xy]
+weight = 0.08
+[rewards.track_lin_vel_xy.params]
+std = 0.30
+command_name = "base_velocity"
+
+[rewards.approach_goal]
+weight = 0.35
+
+[rewards.reach_goal]
+weight = 4.0
+[rewards.reach_goal.params]
+threshold = 0.6
