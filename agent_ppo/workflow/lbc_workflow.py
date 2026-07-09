@@ -73,18 +73,20 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             f"[LBC] toml override learning_rate: stage.lr={stage.lr} -> {override_lr}"
         )
     lr_min = float(lbc_conf.get("lr_min", getattr(stage, "lr_min", 1e-5)))
+    unlimited_iterations = max_iterations <= 0
 
     lr_scheduler = None
     if not student_drive:
         lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             algorithm.optimizer,
-            T_max=max_iterations,
+            T_max=max(max_iterations, 100000),
             eta_min=lr_min,
         )
 
     logger.info(
         f"[LBC-Loco] Start: "
-        f"max_iterations={max_iterations}, log_interval={log_interval}, "
+        f"max_iterations={'unlimited' if unlimited_iterations else max_iterations}, "
+        f"log_interval={log_interval}, "
         f"save_interval={save_interval}, min_save_interval_s={min_save_interval_s:.1f}, "
         f"direct_save={direct_save}, "
         f"monitor_enabled={monitor_enabled}, monitor_interval_s={monitor_interval_s:.1f}, "
@@ -130,8 +132,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     last_save_time = loop_start
     last_monitor_time = 0.0
 
-    # Main loop
-    for iteration in range(max_iterations):
+    # Main loop. max_iterations <= 0 means platform-controlled training length.
+    iteration = 0
+    while unlimited_iterations or iteration < max_iterations:
         algorithm.current_iteration = iteration
         ep_start = time.time()
         if iteration == 0 or (iteration + 1) % log_interval == 0:
@@ -173,7 +176,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             # 故 mse ≡ 2(1-cos)，真正可读指标是角度，越小越贴合。
             angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, mean_cos))))
             logger.info(
-                f"[LBC-Loco] iter={iteration+1}/{max_iterations}  "
+                f"[LBC-Loco] iter={iteration+1}/{'unlimited' if unlimited_iterations else max_iterations}  "
                 f"angle={angle_deg:.2f}deg  cos={mean_cos:.4f}  "
                 f"mse={mean_mse:.5f}  action_mse={mean_action_mse:.5f}  l2={mean_l2:.4f}  "
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
@@ -208,8 +211,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         if not student_drive:
             if direct_save:
                 now = time.time()
-                save_due = (iteration + 1) % save_interval == 0 and iteration != last_save_iter
                 time_due = now - last_save_time >= min_save_interval_s
+                save_due = (
+                    (iteration + 1) % save_interval == 0
+                    or time_due
+                ) and iteration != last_save_iter
                 if save_due and time_due:
                     agent.save_model(id=str(iteration + 1))
                     last_save_iter = iteration
@@ -220,6 +226,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                         f"[LBC-Loco] skip save id={iteration + 1}: "
                         f"only {now - last_save_time:.1f}s since last save"
                     )
+
+        iteration += 1
 
     # 最终保存（仅训练模式）
     if direct_save and not student_drive:

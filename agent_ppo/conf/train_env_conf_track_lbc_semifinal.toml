@@ -70,11 +70,11 @@ eval_command = [0.8, 0.0, 0.0]
 [lbc_semifinal]
 learning_rate = 3e-4
 lr_min = 1e-5
-max_iterations = 20000
+max_iterations = 0
 max_grad_norm = 1.0
 log_interval = 20
-save_interval = 300
-min_save_interval_s = 90
+save_interval = 1000
+min_save_interval_s = 75
 monitor_interval_s = 60
 direct_save = true
 monitor_enabled = false
