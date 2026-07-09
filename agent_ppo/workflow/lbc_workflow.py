@@ -42,7 +42,6 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     # 读取配置（TOML 段名按 stage.name）
     usr_conf, usr_conf_file, is_eval, _stage = Config.load_conf(logger)
-    usr_conf, usr_conf_file, is_eval, _stage = Config.load_conf(logger)
     agent._lbc_usr_conf = usr_conf
     section = stage.name  # "lbc_loco"
     lbc_conf = usr_conf.get(section, {}) if isinstance(usr_conf, dict) else {}
