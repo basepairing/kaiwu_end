@@ -237,7 +237,8 @@ class LBCSemifinalConfig(StageConfig):
     num_steps_per_env = 1
     max_grad_norm = 1.0
     log_interval = 20
-    model_save_interval = 500
+    # About 30 minutes at the observed LBC throughput (~800-900 updates/min).
+    model_save_interval = 25000
 
     proprio_dim = 45
     scan_dim = 256
@@ -260,7 +261,6 @@ class LBCSemifinalConfig(StageConfig):
 
     scan_loss_weight = 1.0
     action_loss_weight = 2.0
-
 
 class Config:
     """

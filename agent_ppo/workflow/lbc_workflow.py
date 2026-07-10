@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import math
 import os
+import signal
+import threading
 import time
 from collections import deque
 
@@ -49,7 +51,6 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     max_iterations = int(lbc_conf.get("max_iterations", stage.max_iterations))
     log_interval = int(lbc_conf.get("log_interval", stage.log_interval))
     save_interval = int(lbc_conf.get("save_interval", stage.model_save_interval))
-    min_save_interval_s = float(lbc_conf.get("min_save_interval_s", 45.0))
     monitor_interval_s = float(lbc_conf.get("monitor_interval_s", 60.0))
     num_steps_per_env = int(lbc_conf.get("num_steps_per_env", stage.num_steps_per_env))
     direct_save = bool(lbc_conf.get("direct_save", False))
@@ -87,7 +88,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"[LBC-Loco] Start: "
         f"max_iterations={'unlimited' if unlimited_iterations else max_iterations}, "
         f"log_interval={log_interval}, "
-        f"save_interval={save_interval}, min_save_interval_s={min_save_interval_s:.1f}, "
+        f"save_interval={save_interval} iterations, "
         f"direct_save={direct_save}, "
         f"monitor_enabled={monitor_enabled}, monitor_interval_s={monitor_interval_s:.1f}, "
         f"num_steps_per_env={num_steps_per_env}, "
@@ -129,9 +130,31 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     }
 
     loop_start = time.time()
-    last_save_iter = 0
-    last_save_time = loop_start
     last_monitor_time = 0.0
+
+    # Save the in-memory student before the platform packages files on release.
+    # Chain the framework's existing SIGTERM handler so normal cleanup still runs.
+    previous_sigterm_handler = None
+    sigterm_save_done = False
+
+    def _save_before_sigterm(signum, frame):
+        nonlocal sigterm_save_done
+        if direct_save and not student_drive and not sigterm_save_done:
+            sigterm_save_done = True
+            try:
+                agent.save_model()
+                logger.info("[LBC-Loco] platform release: final model save requested")
+            except Exception as exc:
+                logger.exception(f"[LBC-Loco] platform release save failed: {exc}")
+
+        if callable(previous_sigterm_handler):
+            previous_sigterm_handler(signum, frame)
+        else:
+            raise SystemExit(0)
+
+    if threading.current_thread() is threading.main_thread():
+        previous_sigterm_handler = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _save_before_sigterm)
 
     # Main loop. max_iterations <= 0 means platform-controlled training length.
     iteration = 0
@@ -212,34 +235,17 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                     logger.warning(f"[LBC-Loco] monitor.put_data failed once; disable monitor reporting: {e}")
 
         # 保存（仅训练模式；student_drive=true 是纯评估，参数未更新，避免覆盖 preload 的 ckpt）
-        if not student_drive:
-            if direct_save:
-                now = time.time()
-                time_due = now - last_save_time >= min_save_interval_s
-                save_due = (
-                    (iteration + 1) % save_interval == 0
-                    or time_due
-                ) and iteration != last_save_iter
-                if save_due and time_due:
-                    agent.save_model(id=str(iteration + 1))
-                    last_save_iter = iteration
-                    last_save_time = now
-                    logger.info(f"[LBC-Loco] saved ckpt id={iteration + 1}")
-                elif save_due:
-                    logger.info(
-                        f"[LBC-Loco] skip save id={iteration + 1}: "
-                        f"only {now - last_save_time:.1f}s since last save"
-                    )
+        if not student_drive and direct_save and (iteration + 1) % save_interval == 0:
+            # Use the platform-managed path/id, identical to semifinal PPO.
+            agent.save_model()
+            logger.info(f"[LBC-Loco] platform save requested at iteration={iteration + 1}")
 
         iteration += 1
 
     # 最终保存（仅训练模式）
-    if direct_save and not student_drive:
-        if time.time() - last_save_time >= min_save_interval_s:
-            agent.save_model(id=str(max_iterations))
-        else:
-            logger.info("[LBC-Loco] skip final save to respect platform save frequency limit")
     total_time = time.time() - loop_start
+    if previous_sigterm_handler is not None:
+        signal.signal(signal.SIGTERM, previous_sigterm_handler)
     logger.info(
         f"[LBC-Loco] "
         f"{'Training' if not student_drive else 'Student-drive eval'} "
