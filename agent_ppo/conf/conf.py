@@ -259,7 +259,7 @@ class LBCSemifinalConfig(StageConfig):
     teacher_init_id = 49680
 
     scan_loss_weight = 1.0
-    action_loss_weight = 0.25
+    action_loss_weight = 2.0
 
 
 class Config:

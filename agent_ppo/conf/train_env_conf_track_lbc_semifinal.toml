@@ -77,14 +77,14 @@ save_interval = 1000
 min_save_interval_s = 75
 monitor_interval_s = 60
 direct_save = true
-monitor_enabled = false
+monitor_enabled = true
 num_steps_per_env = 1
 student_drive = false
 
 # Loss = scan_loss_weight * MSE(predicted_scan, height_scan)
 #      + action_loss_weight * MSE(student_action, teacher_action)
 scan_loss_weight = 1.0
-action_loss_weight = 0.10
+action_loss_weight = 2.0
 
 [camera.depth_camera]
 offset_pos = [0.486886, 0.024533, 0.079897]

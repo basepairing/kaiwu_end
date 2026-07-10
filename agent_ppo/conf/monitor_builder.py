@@ -92,6 +92,36 @@ def build_monitor():
         .add_panel(name="线速度跟踪奖励", name_en="reward_track_lin_vel_xy", type="line")
             .add_metric(metrics_name="reward_track_lin_vel_xy",
                         expr="avg(reward_track_lin_vel_xy{})")
+        .end_panel()
+        .end_group()
+        .add_group(group_name="LBC蒸馏指标", group_name_en="lbc_distillation")
+        .add_panel(name="蒸馏总损失", name_en="lbc_distill_loss", type="line")
+            .add_metric(metrics_name="lbc_distill_loss",
+                        expr="avg(lbc_distill_loss{})")
+            .end_panel()
+        .add_panel(name="特征夹角", name_en="lbc_angle_deg", type="line")
+            .add_metric(metrics_name="lbc_angle_deg",
+                        expr="avg(lbc_angle_deg{})")
+            .end_panel()
+        .add_panel(name="余弦相似度", name_en="lbc_cos_sim", type="line")
+            .add_metric(metrics_name="lbc_cos_sim",
+                        expr="avg(lbc_cos_sim{})")
+            .end_panel()
+        .add_panel(name="扫描重建误差", name_en="lbc_scan_mse", type="line")
+            .add_metric(metrics_name="lbc_scan_mse",
+                        expr="avg(lbc_scan_mse{})")
+            .end_panel()
+        .add_panel(name="动作蒸馏误差", name_en="lbc_action_mse", type="line")
+            .add_metric(metrics_name="lbc_action_mse",
+                        expr="avg(lbc_action_mse{})")
+            .end_panel()
+        .add_panel(name="学生特征波动", name_en="lbc_student_std", type="line")
+            .add_metric(metrics_name="lbc_student_std",
+                        expr="avg(lbc_student_std{})")
+            .end_panel()
+        .add_panel(name="蒸馏梯度", name_en="lbc_grad_norm", type="line")
+            .add_metric(metrics_name="lbc_grad_norm",
+                        expr="avg(lbc_grad_norm{})")
             .end_panel()
         .end_group()
         .build()

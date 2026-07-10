@@ -118,6 +118,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     # 指标 windows
     metric_windows = {
+        "distill_loss": deque(maxlen=log_interval),
         "grad_norm": deque(maxlen=log_interval),
         "mse_loss": deque(maxlen=log_interval),
         "action_mse": deque(maxlen=log_interval),
@@ -166,6 +167,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             dt = time.time() - ep_start
 
             mean_mse = _avg(metric_windows["mse_loss"])
+            mean_distill = _avg(metric_windows["distill_loss"])
             mean_action_mse = _avg(metric_windows["action_mse"])
             mean_l2 = _avg(metric_windows["l2_distance"])
             mean_cos = _avg(metric_windows["cos_sim"])
@@ -178,7 +180,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             logger.info(
                 f"[LBC-Loco] iter={iteration+1}/{'unlimited' if unlimited_iterations else max_iterations}  "
                 f"angle={angle_deg:.2f}deg  cos={mean_cos:.4f}  "
-                f"mse={mean_mse:.5f}  action_mse={mean_action_mse:.5f}  l2={mean_l2:.4f}  "
+                f"loss={mean_distill:.5f}  mse={mean_mse:.5f}  "
+                f"action_mse={mean_action_mse:.5f}  l2={mean_l2:.4f}  "
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
                 f"total_steps={algorithm.total_steps}  iter_time={dt:.2f}s"
@@ -189,16 +192,17 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                     monitor.put_data(
                         {
                             os.getpid(): {
-                                "iteration": iteration + 1,
-                                "angle_deg": angle_deg,
-                                "cos_sim": mean_cos,
-                                "mse_loss": mean_mse,
-                                "action_mse": mean_action_mse,
-                                "l2_distance": mean_l2,
-                                "student_std": mean_s_std,
-                                "teacher_std": mean_t_std,
-                                "grad_norm": mean_grad,
-                                "total_steps": algorithm.total_steps,
+                                "lbc_iteration": iteration + 1,
+                                "lbc_angle_deg": angle_deg,
+                                "lbc_cos_sim": mean_cos,
+                                "lbc_distill_loss": mean_distill,
+                                "lbc_scan_mse": mean_mse,
+                                "lbc_action_mse": mean_action_mse,
+                                "lbc_l2_distance": mean_l2,
+                                "lbc_student_std": mean_s_std,
+                                "lbc_teacher_std": mean_t_std,
+                                "lbc_grad_norm": mean_grad,
+                                "lbc_total_steps": algorithm.total_steps,
                             }
                         }
                     )
@@ -265,6 +269,7 @@ def _lbc_step(env, agent, algorithm, obs, student_drive=False):
             t_lat = loss_dict["teacher_latent"]
             s_lat = loss_dict["student_latent"]
             step_metrics = {
+                "distill_loss": loss_dict["loss"].item(),
                 "mse_loss": loss_dict["mse_loss"].item(),
                 "action_mse": loss_dict.get("action_mse", torch.zeros((), device=device)).item(),
                 "l2_distance": loss_dict["l2_distance"].item(),

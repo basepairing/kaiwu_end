@@ -281,6 +281,7 @@ class AlgorithmLBC:
             student_norm = s_lat.norm(dim=-1).mean().item()
 
         return {
+            "distill_loss": loss.item(),
             "mse_loss": mse_val,
             "action_mse": action_mse_val,
             "l2_distance": l2_dist,
