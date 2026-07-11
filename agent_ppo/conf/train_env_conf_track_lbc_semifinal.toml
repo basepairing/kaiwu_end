@@ -68,7 +68,7 @@ eval_command_override = true
 eval_command = [0.8, 0.0, 0.0]
 
 [lbc_semifinal]
-learning_rate = 3e-4
+learning_rate = 1e-4
 lr_min = 1e-5
 max_iterations = 0
 max_grad_norm = 1.0
@@ -79,14 +79,14 @@ monitor_enabled = true
 num_steps_per_env = 1
 student_drive = false
 dagger_enabled = true
-dagger_start_ratio = 0.10
+dagger_start_ratio = 0.30
 dagger_end_ratio = 1.0
 dagger_ramp_iterations = 100000
 
 # Loss = scan_loss_weight * MSE(predicted_scan, height_scan)
 #      + action_loss_weight * MSE(student_action, teacher_action)
 scan_loss_weight = 1.0
-action_loss_weight = 2.0
+action_loss_weight = 5.0
 
 [camera.depth_camera]
 offset_pos = [0.486886, 0.024533, 0.079897]

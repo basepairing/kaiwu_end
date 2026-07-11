@@ -140,6 +140,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     loop_start = time.time()
     last_monitor_time = 0.0
+    iteration = 0
 
     # Save the in-memory student before the platform packages files on release.
     # Chain the framework's existing SIGTERM handler so normal cleanup still runs.
@@ -151,8 +152,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         if direct_save and not student_drive and not sigterm_save_done:
             sigterm_save_done = True
             try:
-                agent.save_model()
-                logger.info("[LBC-Loco] platform release: final model save requested")
+                save_id = str(max(1, iteration + 1))
+                agent.save_model(id=save_id)
+                logger.info(
+                    f"[LBC-Loco] platform release: final model save requested id={save_id}"
+                )
             except Exception as exc:
                 logger.exception(f"[LBC-Loco] platform release save failed: {exc}")
 
@@ -166,7 +170,6 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         signal.signal(signal.SIGTERM, _save_before_sigterm)
 
     # Main loop. max_iterations <= 0 means platform-controlled training length.
-    iteration = 0
     while unlimited_iterations or iteration < max_iterations:
         algorithm.current_iteration = iteration
         if dagger_enabled:
@@ -262,9 +265,13 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
         # 保存（仅训练模式；student_drive=true 是纯评估，参数未更新，避免覆盖 preload 的 ckpt）
         if not student_drive and direct_save and (iteration + 1) % save_interval == 0:
-            # Use the platform-managed path/id, identical to semifinal PPO.
-            agent.save_model()
-            logger.info(f"[LBC-Loco] platform save requested at iteration={iteration + 1}")
+            # Use this DAgger run's iteration count, independent of preload id.
+            save_id = str(iteration + 1)
+            agent.save_model(id=save_id)
+            logger.info(
+                f"[LBC-Loco] platform save requested id={save_id} "
+                f"at iteration={iteration + 1}"
+            )
 
         iteration += 1
 
