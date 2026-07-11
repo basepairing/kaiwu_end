@@ -123,6 +123,10 @@ def build_monitor():
             .add_metric(metrics_name="lbc_grad_norm",
                         expr="avg(lbc_grad_norm{})")
             .end_panel()
+        .add_panel(name="学生驱动比例", name_en="lbc_student_drive_ratio", type="line")
+            .add_metric(metrics_name="lbc_student_drive_ratio",
+                        expr="avg(lbc_student_drive_ratio{})")
+            .end_panel()
         .end_group()
         .build()
     )

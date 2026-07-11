@@ -57,6 +57,12 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     monitor_enabled = monitor is not None and bool(lbc_conf.get("monitor_enabled", False))
 
     student_drive = bool(lbc_conf.get("student_drive", False))
+    dagger_enabled = bool(lbc_conf.get("dagger_enabled", False)) and not student_drive
+    dagger_start_ratio = float(lbc_conf.get("dagger_start_ratio", 0.1))
+    dagger_end_ratio = float(lbc_conf.get("dagger_end_ratio", 1.0))
+    dagger_ramp_iterations = max(1, int(lbc_conf.get("dagger_ramp_iterations", 100000)))
+    dagger_start_ratio = min(max(dagger_start_ratio, 0.0), 1.0)
+    dagger_end_ratio = min(max(dagger_end_ratio, dagger_start_ratio), 1.0)
     if "scan_loss_weight" in lbc_conf:
         algorithm.scan_loss_weight = float(lbc_conf["scan_loss_weight"])
     if "action_loss_weight" in lbc_conf:
@@ -93,6 +99,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"monitor_enabled={monitor_enabled}, monitor_interval_s={monitor_interval_s:.1f}, "
         f"num_steps_per_env={num_steps_per_env}, "
         f"student_drive={student_drive}, "
+        f"dagger_enabled={dagger_enabled}, "
+        f"dagger_ratio={dagger_start_ratio:.2f}->{dagger_end_ratio:.2f} "
+        f"over {dagger_ramp_iterations} iterations, "
         f"scan_loss_weight={getattr(algorithm, 'scan_loss_weight', 1.0):.3f}, "
         f"action_loss_weight={getattr(algorithm, 'action_loss_weight', 0.0):.3f}, "
         f"init_lr={algorithm.optimizer.param_groups[0]['lr']:.2e}, "
@@ -160,13 +169,28 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     iteration = 0
     while unlimited_iterations or iteration < max_iterations:
         algorithm.current_iteration = iteration
+        if dagger_enabled:
+            dagger_progress = min(1.0, iteration / dagger_ramp_iterations)
+            student_action_ratio = dagger_start_ratio + (
+                dagger_end_ratio - dagger_start_ratio
+            ) * dagger_progress
+        else:
+            student_action_ratio = 1.0 if student_drive else 0.0
         ep_start = time.time()
         if iteration == 0 or (iteration + 1) % log_interval == 0:
             logger.info(f"[LBC-Loco] iter={iteration+1} collect/update begin")
 
         for _step in range(num_steps_per_env):
             step_start = time.time()
-            obs, step_metrics = _lbc_step(env, agent, algorithm, obs, student_drive=student_drive)
+            obs, step_metrics = _lbc_step(
+                env,
+                agent,
+                algorithm,
+                obs,
+                student_drive=student_drive,
+                dagger_enabled=dagger_enabled,
+                student_action_ratio=student_action_ratio,
+            )
             if iteration == 0 or (iteration + 1) % log_interval == 0:
                 logger.info(
                     f"[LBC-Loco] iter={iteration+1} step={_step+1}/{num_steps_per_env} "
@@ -207,6 +231,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"action_mse={mean_action_mse:.5f}  l2={mean_l2:.4f}  "
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
+                f"student_drive_ratio={student_action_ratio:.3f}  "
                 f"total_steps={algorithm.total_steps}  iter_time={dt:.2f}s"
             )
             now = time.time()
@@ -225,6 +250,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_student_std": mean_s_std,
                                 "lbc_teacher_std": mean_t_std,
                                 "lbc_grad_norm": mean_grad,
+                                "lbc_student_drive_ratio": student_action_ratio,
                                 "lbc_total_steps": algorithm.total_steps,
                             }
                         }
@@ -255,23 +281,25 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     env.close()
 
 
-def _lbc_step(env, agent, algorithm, obs, student_drive=False):
-    """LBC 单步。按 student_drive 分发教师/学生驱动 env，update 返回 metrics。"""
+def _lbc_step(
+    env,
+    agent,
+    algorithm,
+    obs,
+    student_drive=False,
+    dagger_enabled=False,
+    student_action_ratio=0.0,
+):
+    """Run one LBC step with teacher, student-eval, or scheduled DAgger actions."""
     device = agent.device
     obs = _apply_phase_command_obs(obs, getattr(agent, "_lbc_usr_conf", None))
 
-    # 1. 选择驱动源
+    # Reuse this forward pass for both actions and metrics. The vision LSTM must
+    # advance exactly once per environment step.
     if student_drive:
-        actions = algorithm.act_student(obs)
-    else:
-        actions = algorithm.act_teacher(obs)
-    actions_clipped = torch.clip(actions, -6.0, 6.0).to(device)
-
-    # 2. update 或纯评估
-    if student_drive:
-        # 纯 eval 模式：算一次 loss 作 metric，不做 backward
         with torch.no_grad():
             loss_dict = algorithm.compute_latent_loss(obs)
+            actions = loss_dict["student_actions"]
             t_lat = loss_dict["teacher_latent"]
             s_lat = loss_dict["student_latent"]
             step_metrics = {
@@ -286,8 +314,19 @@ def _lbc_step(env, agent, algorithm, obs, student_drive=False):
             }
     else:
         step_metrics = algorithm.update(obs)
+        teacher_actions = step_metrics.pop("teacher_actions")
+        student_actions = step_metrics.pop("student_actions")
+        if dagger_enabled and student_action_ratio > 0.0:
+            use_student = torch.rand(
+                (student_actions.shape[0], 1), device=device
+            ) < student_action_ratio
+            actions = torch.where(use_student, student_actions, teacher_actions)
+        else:
+            actions = teacher_actions
 
-    # 3. env.step
+    actions_clipped = torch.clip(actions, -6.0, 6.0).to(device)
+
+    # Step with teacher, student, or the scheduled DAgger mixture.
     step_data = env.step(actions_clipped)
     if step_data is None:
         raise RuntimeError("[LBC] env.step returned None")

@@ -77,7 +77,11 @@ monitor_interval_s = 60
 direct_save = true
 monitor_enabled = true
 num_steps_per_env = 1
-student_drive = true
+student_drive = false
+dagger_enabled = true
+dagger_start_ratio = 0.10
+dagger_end_ratio = 1.0
+dagger_ramp_iterations = 100000
 
 # Loss = scan_loss_weight * MSE(predicted_scan, height_scan)
 #      + action_loss_weight * MSE(student_action, teacher_action)

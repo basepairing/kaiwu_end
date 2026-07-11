@@ -245,6 +245,8 @@ class AlgorithmLBC:
             "mse_loss": mse_loss,
             "action_mse": action_mse,
             "l2_distance": l2_distance,
+            "teacher_actions": teacher_actions.detach(),
+            "student_actions": student_actions.detach(),
             "teacher_latent": teacher_latent.detach(),
             "student_latent": student_latent.detach(),
         }
@@ -253,7 +255,7 @@ class AlgorithmLBC:
         self,
         obs,
         masks: torch.Tensor = None,
-    ) -> Dict[str, float]:
+    ) -> Dict[str, Any]:
         """Perform one gradient update (loco distillation)."""
         loss_dict = self.compute_latent_loss(obs, masks)
         loss = loss_dict["loss"]
@@ -281,6 +283,8 @@ class AlgorithmLBC:
             student_norm = s_lat.norm(dim=-1).mean().item()
 
         return {
+            "teacher_actions": loss_dict["teacher_actions"],
+            "student_actions": loss_dict["student_actions"],
             "distill_loss": loss.item(),
             "mse_loss": mse_val,
             "action_mse": action_mse_val,
