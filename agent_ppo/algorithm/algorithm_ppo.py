@@ -116,7 +116,6 @@ class AlgorithmPPO:
         from agent_ppo.conf.conf import Config
 
         self.min_std = torch.tensor(Config.CURRENT.min_normalized_std, device=device)
-        self.action_anchor_ema = float(getattr(Config.CURRENT, "action_anchor_ema", 0.0))
 
         # Training state
         # 训练状态
@@ -126,16 +125,6 @@ class AlgorithmPPO:
         # Storage (to be initialized)
         # 存储（待初始化）
         self.storage = None
-        self.reference_actor_critic = None
-        self.action_anchor_coef = 0.0
-
-    def set_reference_policy(self, reference_model: nn.Module, action_anchor_coef: float = 0.0):
-        self.reference_actor_critic = reference_model
-        self.action_anchor_coef = float(action_anchor_coef)
-        if self.reference_actor_critic is not None:
-            self.reference_actor_critic.eval()
-            for param in self.reference_actor_critic.parameters():
-                param.requires_grad_(False)
 
     def init_storage(
         self,
@@ -223,7 +212,7 @@ class AlgorithmPPO:
 
         self.storage.compute_returns(last_values, self.gamma, self.lam)
 
-    def learn(self, list_sample_data=None) -> tuple:
+    def learn(self) -> tuple:
         """
         Train the policy using PPO algorithm
         使用PPO算法训练策略
@@ -237,17 +226,13 @@ class AlgorithmPPO:
         mean_value_loss = 0
         mean_surrogate_loss = 0
         mean_entropy_loss = 0
-        mean_action_anchor_loss = 0
 
-        has_sample_data = list_sample_data is not None and len(list_sample_data) > 0
-        if has_sample_data:
-            generator = self._mini_batch_generator_from_sample_data(list_sample_data)
-        else:
-            generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        # Get mini-batch generator
+        # 获取mini-batch生成器
+        generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
 
         # Training loop over mini-batches
         # mini-batch训练循环
-        num_updates = 0
         for sample_idx, sample in enumerate(generator):
             # Unpack sample data
             # 解包样本数据
@@ -298,16 +283,10 @@ class AlgorithmPPO:
                 actions_log_prob_batch, old_actions_log_prob_batch, advantages_batch
             )
             value_loss = self._compute_value_loss(value_batch, returns_batch, target_values_batch)
-            action_anchor_loss = self._compute_action_anchor_loss(obs_batch, mu_batch)
 
             # Combine losses
             # 组合损失
-            loss = (
-                surrogate_loss
-                + self.value_loss_coef * value_loss
-                - self.entropy_coef * entropy_batch.mean()
-                + self.action_anchor_coef * action_anchor_loss
-            )
+            loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
 
             # NaN/Inf guard: skip this mini-batch update entirely if loss is invalid
             # NaN/Inf 防护：如果 loss 非法则跳过此 mini-batch 更新，避免坏梯度写入参数
@@ -344,7 +323,6 @@ class AlgorithmPPO:
 
             nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
             self.optimizer.step()
-            self._blend_actor_towards_reference()
 
             # Clamp action std: replace NaN/Inf, then enforce [min_std, 1e6]
             # 清洗并夹住 std：替换 NaN/Inf，然后限制到 [min_std, 1e6]
@@ -363,113 +341,23 @@ class AlgorithmPPO:
             sl = surrogate_loss.item()
             vl = value_loss.item()
             el = entropy_batch.mean().item()
-            al = action_anchor_loss.item()
             mean_surrogate_loss += sl if not (sl != sl) else 0.0
             mean_value_loss += vl if not (vl != vl) else 0.0
             mean_entropy_loss += el if not (el != el) else 0.0
-            mean_action_anchor_loss += al if not (al != al) else 0.0
-            num_updates += 1
 
         # Average losses
         # 平均损失
-        num_updates = max(1, num_updates)
+        num_updates = self.num_learning_epochs * self.num_mini_batches
         mean_value_loss /= num_updates
         mean_surrogate_loss /= num_updates
         mean_entropy_loss /= num_updates
-        mean_action_anchor_loss /= num_updates
 
         # Report metrics
         # 上报指标
-        self._report_training_metrics(
-            mean_surrogate_loss,
-            mean_value_loss,
-            mean_entropy_loss,
-            mean_action_anchor_loss,
-        )
+        self._report_training_metrics(mean_surrogate_loss, mean_value_loss, mean_entropy_loss)
 
         self.train_step += 1
         return mean_surrogate_loss, mean_value_loss, mean_entropy_loss
-
-    def _mini_batch_generator_from_sample_data(self, list_sample_data):
-        flattened_data = self._stack_sample_data(list_sample_data)
-        batch_size = flattened_data["observations"].shape[0]
-        if batch_size <= 0:
-            return
-
-        mini_batch_size = max(1, batch_size // self.num_mini_batches)
-        for _ in range(self.num_learning_epochs):
-            indices = torch.randperm(batch_size, requires_grad=False, device=self.device)
-            for start in range(0, batch_size, mini_batch_size):
-                batch_idx = indices[start : start + mini_batch_size]
-                yield (
-                    flattened_data["observations"][batch_idx],
-                    flattened_data["critic_observations"][batch_idx],
-                    flattened_data["actions"][batch_idx],
-                    flattened_data["values"][batch_idx],
-                    flattened_data["advantages"][batch_idx],
-                    flattened_data["returns"][batch_idx],
-                    flattened_data["old_actions_log_prob"][batch_idx],
-                    flattened_data["old_mu"][batch_idx],
-                    flattened_data["old_sigma"][batch_idx],
-                    (None, None),
-                    None,
-                )
-
-    def _stack_sample_data(self, list_sample_data):
-        field_map = {
-            "observations": "obs",
-            "critic_observations": "critic_obs",
-            "actions": "actions",
-            "values": "values",
-            "advantages": "advantages",
-            "returns": "returns",
-            "old_actions_log_prob": "old_actions_log_prob",
-            "old_mu": "old_mu",
-            "old_sigma": "old_sigma",
-        }
-        return {
-            flat_name: self._stack_sample_field(list_sample_data, sample_name)
-            for flat_name, sample_name in field_map.items()
-        }
-
-    def _stack_sample_field(self, list_sample_data, field_name):
-        tensors = []
-        for sample in list_sample_data:
-            value = getattr(sample, field_name)
-            if isinstance(value, torch.Tensor):
-                tensor = value.detach().to(device=self.device, dtype=torch.float32)
-            else:
-                tensor = torch.as_tensor(value, dtype=torch.float32, device=self.device)
-            if tensor.dim() == 0:
-                tensor = tensor.view(1)
-            tensors.append(tensor)
-        return torch.nan_to_num(torch.stack(tensors, dim=0), nan=0.0, posinf=0.0, neginf=0.0)
-
-    def _compute_action_anchor_loss(self, obs_batch: torch.Tensor, mu_batch: torch.Tensor) -> torch.Tensor:
-        if self.reference_actor_critic is None or self.action_anchor_coef <= 0.0:
-            return mu_batch.new_tensor(0.0)
-
-        with torch.no_grad():
-            if hasattr(self.reference_actor_critic, "act_inference"):
-                ref_mu = self.reference_actor_critic.act_inference(obs_batch)
-            else:
-                self.reference_actor_critic.update_distribution(obs_batch)
-                ref_mu = self.reference_actor_critic.action_mean
-        return torch.mean(torch.square(mu_batch - ref_mu.detach()))
-
-    def _blend_actor_towards_reference(self):
-        if self.reference_actor_critic is None or self.action_anchor_ema <= 0.0:
-            return
-
-        alpha = min(max(self.action_anchor_ema, 0.0), 1.0)
-        ref_state = self.reference_actor_critic.state_dict()
-        with torch.no_grad():
-            for name, param in self.actor_critic.named_parameters():
-                if name not in ref_state:
-                    continue
-                if not (name.startswith("actor.") or name in ("std", "log_std")):
-                    continue
-                param.data.mul_(1.0 - alpha).add_(ref_state[name].to(param.device), alpha=alpha)
 
     def _update_learning_rate(
         self,
@@ -553,7 +441,6 @@ class AlgorithmPPO:
         mean_surrogate_loss: float,
         mean_value_loss: float,
         mean_entropy_loss: float,
-        mean_action_anchor_loss: float = 0.0,
     ):
         """
         Report training metrics to monitor
@@ -565,13 +452,7 @@ class AlgorithmPPO:
                 "policy_loss": mean_surrogate_loss,
                 "value_loss": mean_value_loss,
                 "entropy_loss": mean_entropy_loss,
-                "action_anchor_loss": mean_action_anchor_loss,
-                "total_loss": (
-                    mean_surrogate_loss
-                    + mean_value_loss
-                    + mean_entropy_loss
-                    + self.action_anchor_coef * mean_action_anchor_loss
-                ),
+                "total_loss": mean_surrogate_loss + mean_value_loss + mean_entropy_loss,
                 "learning_rate": self.learning_rate,
             }
             if self.monitor:

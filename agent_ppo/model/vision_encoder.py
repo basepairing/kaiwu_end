@@ -47,7 +47,6 @@ class VisionEncoder(nn.Module):
         rnn_output_dim: int = 32,
         cnn_type: str = "simple",
         use_lstm: bool = True,
-        output_normalize: bool = True,
     ):
         super().__init__()
 
@@ -58,7 +57,6 @@ class VisionEncoder(nn.Module):
         self.rnn_num_layers = rnn_num_layers
         self.rnn_output_dim = rnn_output_dim
         self.use_lstm = use_lstm
-        self.output_normalize = output_normalize
 
         # CNN encoder
         self.cnn = create_cnn_encoder(
@@ -163,9 +161,9 @@ class VisionEncoder(nn.Module):
         else:
             features = self.mlp(rnn_input)
 
-        if self.output_normalize:
-            # L2-normalize to match ActorCriticEncoder latent inputs.
-            features = F.normalize(features, p=2.0, dim=-1)
+        # L2-normalize：与 ActorCriticEncoder.encoder 末尾的 L2Norm 对齐，
+        # teacher_actor 的输入分布假设 latent ∈ 单位球。
+        features = F.normalize(features, p=2.0, dim=-1)
 
         return features
 
@@ -232,7 +230,6 @@ class CNNRNN(nn.Module):
         rnn_out_size: int = 32,
         rnn_layers: int = 2,
         no_rnn: bool = False,
-        output_normalize: bool = True,
     ):
         super().__init__()
         self.encoder = VisionEncoder(
@@ -243,7 +240,6 @@ class CNNRNN(nn.Module):
             rnn_num_layers=rnn_layers,
             rnn_output_dim=rnn_out_size,
             use_lstm=not no_rnn,
-            output_normalize=output_normalize,
         )
 
     def forward(

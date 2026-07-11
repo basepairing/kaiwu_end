@@ -9,7 +9,6 @@ Author: Tencent AI Arena Authors
 
 
 import os
-import copy
 
 import numpy as np
 import torch
@@ -23,7 +22,6 @@ import torch.optim as optim
 from kaiwudrl.interface.agent import BaseAgent
 from agent_ppo.feature.definition import ActData
 from agent_ppo.conf.conf import Config
-from agent_ppo.model.actor_critic import ActorCritic
 from agent_ppo.model.actor_critic_encoder import ActorCriticEncoder
 from agent_ppo.algorithm.algorithm_ppo import AlgorithmPPO
 from tools.train_env_conf_validate import check_usr_conf
@@ -108,39 +106,6 @@ class Agent(BaseAgent):
           critic_use_encoder=True : critic_proprio + critic_encoder(scan) → critic_proprio + latent
         """
         num_goal_obs = getattr(stage, "num_goal_obs", 0)
-        if bool(getattr(stage, "use_flat_actor_critic", False)):
-            self.model = ActorCritic(
-                num_obs=self.num_obs,
-                num_critic_obs=self.num_critic_obs,
-                num_actions=self.num_actions,
-                actor_hidden_dims=stage.actor_hidden_dims,
-                critic_hidden_dims=stage.critic_hidden_dims,
-                activation=stage.activation,
-                init_noise_std=getattr(stage, "init_noise_std", 1.0),
-                noise_std_type=getattr(stage, "noise_std_type", "scalar"),
-            ).to(self.device)
-
-            self.logger.info(f"Flat Actor MLP : {self.model.actor}")
-            self.logger.info(f"Flat Critic MLP: {self.model.critic}  (input={self.num_critic_obs})")
-
-            params = [{"params": self.model.parameters(), "name": "actor_critic"}]
-            self.optimizer = optim.Adam(params, lr=stage.lr)
-            self.algorithm = AlgorithmPPO(
-                model=self.model,
-                optimizer=self.optimizer,
-                device=self.device,
-                logger=self.logger,
-                monitor=self.monitor,
-                learning_rate=stage.lr,
-                clip_param=getattr(stage, "clip_param", 0.2),
-                entropy_coef=getattr(stage, "entropy_coef", 0.01),
-                desired_kl=getattr(stage, "desired_kl", 0.01),
-                max_grad_norm=getattr(stage, "max_grad_norm", 1.0),
-                num_mini_batches=stage.num_mini_batches,
-                num_learning_epochs=stage.num_learning_epochs,
-            )
-            return
-
         critic_use_encoder = bool(getattr(stage, "critic_use_encoder", False))
 
         # Encoder parameters
@@ -190,10 +155,6 @@ class Agent(BaseAgent):
             logger=self.logger,
             monitor=self.monitor,
             learning_rate=stage.lr,
-            clip_param=getattr(stage, "clip_param", 0.2),
-            entropy_coef=getattr(stage, "entropy_coef", 0.01),
-            desired_kl=getattr(stage, "desired_kl", 0.01),
-            max_grad_norm=getattr(stage, "max_grad_norm", 1.0),
             num_mini_batches=stage.num_mini_batches,
             num_learning_epochs=stage.num_learning_epochs,
         )
@@ -226,7 +187,6 @@ class Agent(BaseAgent):
             rnn_num_layers=stage.lstm_num_layers,
             rnn_output_dim=stage.latent_dim,
             use_lstm=True,
-            output_normalize=bool(getattr(stage, "vision_output_normalize", True)),
         ).to(self.device)
 
         # 2. 教师 Encoder：DmEncoder（与 ActorCriticEncoder.encoder 结构一致，便于权重拆分）
@@ -243,8 +203,7 @@ class Agent(BaseAgent):
         activation_map = {"elu": _nn.ELU, "relu": _nn.ReLU, "tanh": _nn.Tanh}
         Act = activation_map.get(stage.teacher_actor_activation, _nn.ELU)
 
-        num_goal_obs = int(getattr(stage, "num_goal_obs", 0))
-        actor_input_dim = stage.proprio_dim + stage.latent_dim + num_goal_obs
+        actor_input_dim = stage.proprio_dim + stage.latent_dim
         hidden = list(stage.teacher_actor_hidden_dims)
         layers = []
         prev = actor_input_dim
@@ -270,44 +229,11 @@ class Agent(BaseAgent):
             max_grad_norm=stage.max_grad_norm,
             proprio_dim=stage.proprio_dim,
             scan_dim=stage.scan_dim,
-            goal_dim=num_goal_obs,
             depth_shape=(stage.depth_height, stage.depth_width, stage.depth_channels),
-            teacher_mode=getattr(stage, "teacher_mode", "encoder_actor"),
-            scan_loss_weight=float(getattr(stage, "scan_loss_weight", 1.0)),
-            action_loss_weight=float(getattr(stage, "action_loss_weight", 0.0)),
         )
 
         # 为与 PPO 路径下某些属性兼容，point self.model 到学生
         self.model = self.vision_encoder
-
-        self.model = self.vision_encoder
-
-    def _load_builtin_lbc_teacher(self, stage):
-        if getattr(stage, "teacher_mode", "encoder_actor") != "flat_scan_actor":
-            return
-
-        ckpt_id = str(getattr(stage, "teacher_init_id", 49680))
-        ckpt_dir = os.path.join(os.path.dirname(__file__), "ckpt")
-        candidates = [
-            os.path.join(ckpt_dir, f"{getattr(stage, 'teacher_ckpt_name', 'model.ckpt-semifinal-teacher')}-{ckpt_id}.pkl"),
-            os.path.join(ckpt_dir, f"model.ckpt-{ckpt_id}.pkl"),
-        ]
-        for ckpt_path in candidates:
-            if os.path.exists(ckpt_path):
-                self.algorithm.load_teacher_from_flat_actor_ckpt(ckpt_path)
-                if self.logger is not None:
-                    self.logger.info(
-                        f"[LBC-Loco] Builtin semifinal teacher loaded from {ckpt_path}; "
-                        f"student starts from random initialization."
-                    )
-                return
-
-        if self.logger is not None:
-            self.logger.warning(
-                "[LBC-Loco] Builtin semifinal teacher ckpt not found; "
-                "waiting for platform preload_model to call load_model(). "
-                f"Tried: {candidates}"
-            )
 
     def exploit(self, list_obs_data):
         """
@@ -336,11 +262,8 @@ class Agent(BaseAgent):
             masks=None,
         )  # [B, latent_dim]
 
-        # 2. Teacher Actor: proprio + visual terrain latent (+ goal) -> joint actions
-        actor_parts = [obs_dict["proprio"], student_latent]
-        if obs_dict.get("goal") is not None:
-            actor_parts.append(obs_dict["goal"])
-        actor_input = torch.cat(actor_parts, dim=-1)
+        # 2. 教师 Actor: proprio + student_latent → joint_actions
+        actor_input = torch.cat([obs_dict["proprio"], student_latent], dim=-1)
         joint_actions = self.teacher_actor(actor_input)  # [B, num_actions]
 
         return [ActData(action=joint_actions)]
@@ -355,7 +278,7 @@ class Agent(BaseAgent):
         """
         if self.is_lbc:
             return None
-        return self.algorithm.learn(list_sample_data)
+        return self.algorithm.learn()
 
     def predict(self, list_obs_data):
         """
@@ -387,7 +310,7 @@ class Agent(BaseAgent):
                 critic_obs.detach(),
             )
 
-    def save_model(self, path=None, id="1", *args, **kwargs):
+    def save_model(self, path=None, id="1"):
         """
         Save model checkpoint.
         保存模型 checkpoint。
@@ -396,14 +319,12 @@ class Agent(BaseAgent):
           - LocomotionConfig  → model.ckpt-locomotion-{id}.pkl
           - LBCLocoConfig     → model.ckpt-lbc-loco-{id}.pkl
         """
-        save_directory = path or os.path.join(os.path.dirname(__file__), "checkpoints")
-        os.makedirs(save_directory, exist_ok=True)
-
-        ckpt_name = getattr(Config.CURRENT, "ckpt_name", "") or ""
+        path = self._resolve_checkpoint_dir(path, create=True)
+        ckpt_name = getattr(self.stage, "ckpt_name", "") or ""
         if ckpt_name:
-            model_file_path = f"{save_directory}/{ckpt_name}-{str(id)}.pkl"
+            model_file_path = os.path.join(path, f"{ckpt_name}-{str(id)}.pkl")
         else:
-            model_file_path = f"{save_directory}/model.ckpt-{str(id)}.pkl"
+            model_file_path = os.path.join(path, f"model.ckpt-{str(id)}.pkl")
 
         if self.is_lbc:
             # LBC saves via algorithm.save which writes the full LBC dict
@@ -416,12 +337,26 @@ class Agent(BaseAgent):
             self.logger.info(f"[{self.algorithm_name}] save {model_file_path} successfully")
         else:
             torch.save(self.model.state_dict(), model_file_path)
-            self.logger.info(f"save model {model_file_path} successfully")
+            file_size = os.path.getsize(model_file_path)
+            self.logger.info(
+                f"save model {model_file_path} successfully, size={file_size} bytes"
+            )
 
         # Side model: 训练 lbc_loco 时同时落一份 locomotion 形态的 ckpt。
         # 将冻结的 teacher_encoder + teacher_actor 重组为 encoder.*/actor.* 命名，
         # 使产物目录内保留一份可独立部署 / 供下阶段拆分教师的 locomotion ckpt。
-        self._save_side_locomotion(save_directory, id)
+        self._save_side_locomotion(path, id)
+
+    @staticmethod
+    def _resolve_checkpoint_dir(path, create=False):
+        """Resolve the framework checkpoint directory with a local fallback."""
+        checkpoint_dir = path or os.environ.get("KAIWU_MODEL_CKPT_DIR")
+        if not checkpoint_dir:
+            checkpoint_dir = os.path.join(os.path.dirname(__file__), "ckpt")
+        checkpoint_dir = os.path.abspath(checkpoint_dir)
+        if create:
+            os.makedirs(checkpoint_dir, exist_ok=True)
+        return checkpoint_dir
 
     def _save_side_locomotion(self, path, id):
         """保存 lbc_loco 教师为 locomotion 形态的 side ckpt。
@@ -433,8 +368,6 @@ class Agent(BaseAgent):
         :param id: checkpoint 编号
         """
         if not (hasattr(self, "teacher_encoder") and hasattr(self, "teacher_actor")):
-            return
-        if getattr(self.stage, "teacher_mode", "encoder_actor") == "flat_scan_actor":
             return
 
         loco_path = f"{path}/model.ckpt-locomotion-{str(id)}.pkl"
@@ -458,6 +391,7 @@ class Agent(BaseAgent):
                              否则 fallback 到 model.ckpt-locomotion-{id}.pkl 拆分教师。
         LBC Loco (eval)    : 只加载 vision_encoder + teacher_actor（模拟真机视角）。
         """
+        path = self._resolve_checkpoint_dir(path, create=False)
         if self.is_lbc:
             self._load_lbc_loco(path, id)
             return
@@ -465,23 +399,15 @@ class Agent(BaseAgent):
 
     def _load_flat(self, path, id):
         """Load single-model checkpoint."""
-        ckpt_name = getattr(Config.CURRENT, "ckpt_name", "") or ""
-        candidates = []
+        ckpt_name = getattr(self.stage, "ckpt_name", "") or ""
         if ckpt_name:
-            candidates.append(f"{path}/{ckpt_name}-{str(id)}.pkl")
-        candidates.append(f"{path}/model.ckpt-{str(id)}.pkl")
-        if ckpt_name != "model.ckpt-locomotion":
-            candidates.append(f"{path}/model.ckpt-locomotion-{str(id)}.pkl")
-        if os.path.isdir(path):
-            for name in os.listdir(path):
-                candidate = os.path.join(path, name)
-                if name.endswith(".pkl") and str(id) in name and candidate not in candidates:
-                    candidates.append(candidate)
+            model_file_path = os.path.join(path, f"{ckpt_name}-{str(id)}.pkl")
+        else:
+            model_file_path = os.path.join(path, f"model.ckpt-{str(id)}.pkl")
 
-        model_file_path = next((candidate for candidate in candidates if os.path.exists(candidate)), None)
-        if model_file_path is None:
+        if not os.path.exists(model_file_path):
             raise FileNotFoundError(
-                f"No flat checkpoint found in {path}, tried {candidates}"
+                f"No flat checkpoint found: {model_file_path}"
             )
         if self.cur_model_name == model_file_path:
             self.logger.info(f"current model is {model_file_path}, so skip load model")
@@ -496,18 +422,7 @@ class Agent(BaseAgent):
         else:
             self._load_model_partial(self.model, pretrained, model_file_path)
 
-        self._install_action_anchor_policy()
         self.cur_model_name = model_file_path
-
-    def _install_action_anchor_policy(self):
-        coef = float(getattr(self.stage, "action_anchor_coef", 0.0))
-        if coef <= 0.0 or not hasattr(self, "algorithm"):
-            return
-
-        reference_model = copy.deepcopy(self.model).to(self.device)
-        self.algorithm.set_reference_policy(reference_model, action_anchor_coef=coef)
-        if self.logger is not None:
-            self.logger.info(f"[PPO] action anchor enabled, coef={coef}")
 
     def _load_lbc_loco(self, path, id):
         """LBC Loco 模型加载，按 is_eval 分发训练期 / eval 两条路径。
@@ -522,89 +437,50 @@ class Agent(BaseAgent):
             P2 (首训): model.ckpt-locomotion-{id}.pkl → 按前缀拆分教师
             miss: FileNotFoundError
         """
-        ckpt_name = getattr(Config.CURRENT, "ckpt_name", "model.ckpt-lbc-loco")
-        teacher_ckpt_name = getattr(Config.CURRENT, "teacher_ckpt_name", "model.ckpt-locomotion")
-        main_path = f"{path}/{ckpt_name}-{str(id)}.pkl"
-        standard_main_path = f"{path}/model.ckpt-{str(id)}.pkl"
-        teacher_path = f"{path}/{teacher_ckpt_name}-{str(id)}.pkl"
-        generic_teacher_path = f"{path}/model.ckpt-{str(id)}.pkl"
-        locomotion_teacher_path = f"{path}/model.ckpt-locomotion-{str(id)}.pkl"
-        main_candidates = [main_path]
-        if standard_main_path not in main_candidates:
-            main_candidates.append(standard_main_path)
+        main_path = f"{path}/model.ckpt-lbc-loco-{str(id)}.pkl"
+        loco_path = f"{path}/model.ckpt-locomotion-{str(id)}.pkl"
 
         # Eval 路径：模拟真机视角
         is_eval = getattr(self, "is_eval", False)
         if is_eval:
-            for candidate in main_candidates:
-                if os.path.exists(candidate) and self._is_lbc_loco_ckpt(candidate):
-                    self._load_lbc_loco_for_eval(candidate)
-                    self.cur_model_name = candidate
-                    return
-            raise FileNotFoundError(
-                f"[LBC-Loco eval] Required vision/student ckpt not found in {main_candidates}. "
-                f"Eval mode simulates real-robot deployment and cannot fall back to "
-                f"teacher-only ckpt."
-            )
+            if not os.path.exists(main_path):
+                raise FileNotFoundError(
+                    f"[LBC-Loco eval] Required vision ckpt not found: {main_path}. "
+                    f"Eval mode simulates real-robot deployment and cannot fall back to "
+                    f"teacher-only ckpt."
+                )
+            self._load_lbc_loco_for_eval(main_path)
+            self.cur_model_name = main_path
+            return
 
         # 训练期路径 P1: 续训 main ckpt
-        for candidate in main_candidates:
-            if os.path.exists(candidate) and self._is_lbc_loco_ckpt(candidate):
-                self.algorithm.load(
-                    candidate,
-                    expected_format=self.algorithm_name,
-                    load_optimizer=True,
-                )
-                self.cur_model_name = candidate
-                self.logger.info(
-                    f"[LBC-Loco] Loaded main ckpt {candidate} "
-                    f"(iter={self.algorithm.current_iteration})"
-                )
-                return
+        if os.path.exists(main_path):
+            self.algorithm.load(
+                main_path,
+                expected_format=self.algorithm_name,
+                load_optimizer=True,
+            )
+            self.cur_model_name = main_path
+            self.logger.info(
+                f"[LBC-Loco] Loaded main ckpt {main_path} "
+                f"(iter={self.algorithm.current_iteration})"
+            )
+            return
 
         # 训练期路径 P2: locomotion ckpt
-        teacher_candidates = [teacher_path, generic_teacher_path, locomotion_teacher_path]
-        if os.path.isdir(path):
-            for name in os.listdir(path):
-                candidate = os.path.join(path, name)
-                if name.endswith(".pkl") and str(id) in name and candidate not in teacher_candidates:
-                    teacher_candidates.append(candidate)
-
-        teacher_load_path = next((candidate for candidate in teacher_candidates if os.path.exists(candidate)), None)
-        if teacher_load_path is not None:
-            if getattr(self.stage, "teacher_mode", "encoder_actor") == "flat_scan_actor":
-                self.algorithm.load_teacher_from_flat_actor_ckpt(teacher_load_path)
-                teacher_kind = "flat actor"
-            else:
-                self.algorithm.load_teacher_from_locomotion_ckpt(teacher_load_path)
-                teacher_kind = "encoder/actor"
-            self.cur_model_name = teacher_load_path
+        if os.path.exists(loco_path):
+            self.algorithm.load_teacher_from_locomotion_ckpt(loco_path)
+            self.cur_model_name = loco_path
             self.logger.info(
-                f"[LBC-Loco] Teacher loaded from {teacher_load_path} ({teacher_kind}); "
+                f"[LBC-Loco] Teacher loaded by splitting locomotion ckpt {loco_path}; "
                 f"student randomly initialized."
             )
             return
 
         raise FileNotFoundError(
             f"[LBC-Loco] No ckpt found in {path}/: "
-            f"tried {main_candidates} (resume) and {teacher_candidates} "
-            f"(first-train teacher)."
+            f"tried {main_path} (resume) and {loco_path} (first-train teacher)."
         )
-
-    def _is_lbc_loco_ckpt(self, ckpt_path):
-        try:
-            ckpt = torch.load(ckpt_path, weights_only=False, map_location="cpu")
-        except Exception as exc:
-            if self.logger is not None:
-                self.logger.warning(f"[LBC-Loco] Skip unreadable ckpt {ckpt_path}: {exc}")
-            return False
-        is_lbc = isinstance(ckpt, dict) and ckpt.get("format") == self.algorithm_name
-        if not is_lbc and self.logger is not None:
-            self.logger.info(
-                f"[LBC-Loco] {ckpt_path} is not a student resume ckpt; "
-                "try it as teacher/preload ckpt instead."
-            )
-        return is_lbc
 
     def _load_lbc_loco_for_eval(self, vision_path):
         """Eval 模式：模拟真机视角，只加载 vision_encoder + teacher_actor。

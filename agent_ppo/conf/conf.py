@@ -118,36 +118,9 @@ class LocomotionConfig(StageConfig):
     name = "locomotion"
     task_type = "standard"
     algorithm = "ppo"
-    ckpt_name = "model.ckpt-locomotion"
+    # Use the platform-compatible filename model.ckpt-{id}.pkl.
+    ckpt_name = ""
     critic_use_encoder = True
-
-
-class SemifinalTrackPPOConfig(StageConfig):
-    """Platform-compatible track PPO fine-tune using the 49680 flat actor."""
-
-    name = "semifinal_ppo"
-    task_type = "track"
-    algorithm = "ppo"
-    ckpt_name = "model.ckpt"
-    model_class = "ActorCritic"
-    use_flat_actor_critic = True
-
-    num_goal_obs = 3
-    num_critic_observations = 316
-
-    lr = 1e-6
-    num_learning_epochs = 1
-    num_mini_batches = 4
-    num_steps_per_env = 48
-    clip_param = 0.05
-    entropy_coef = 0.0001
-    desired_kl = 0.0005
-    init_noise_std = 0.80
-    max_grad_norm = 1.0
-    min_normalized_std = [0.05, 0.025, 0.05] * 4
-    action_anchor_coef = 0.50
-    action_anchor_ema = 0.02
-    model_save_interval = 50
 
 
 class LBCLocoConfig(StageConfig):
@@ -211,57 +184,6 @@ class LBCLocoConfig(StageConfig):
     teacher_actor_activation = "elu"
 
 
-class LBCSemifinalConfig(StageConfig):
-    """Ablation distillation from the semifinal flat PPO teacher.
-
-    The semifinal checkpoint consumes [proprio(45) | height_scan(256) | goal(3)]
-    directly. For sim2real, the vision student predicts a 256-D scan replacement
-    from depth; the frozen teacher actor then maps [proprio | predicted_scan |
-    goal] to joint actions.
-    """
-
-    name = "lbc_semifinal"
-    task_type = "track"
-    algorithm = "lbc_loco"
-    # Keep the platform-standard checkpoint name. The loader distinguishes
-    # LBC student checkpoints from semifinal teacher checkpoints by the
-    # checkpoint payload format, not by filename.
-    ckpt_name = "model.ckpt"
-
-    num_goal_obs = 3
-    critic_use_encoder = False
-
-    lr = 5e-4
-    lr_min = 1e-5
-    max_iterations = 10000
-    num_steps_per_env = 1
-    max_grad_norm = 1.0
-    log_interval = 20
-    # About 30 minutes at the observed LBC throughput (~800-900 updates/min).
-    model_save_interval = 25000
-
-    proprio_dim = 45
-    scan_dim = 256
-    depth_height = 180
-    depth_width = 320
-    depth_channels = 1
-    cnn_output_dim = 64
-    lstm_hidden_size = 128
-    lstm_num_layers = 2
-    latent_dim = 256
-    vision_output_normalize = False
-
-    teacher_mode = "flat_scan_actor"
-    teacher_goal_dim = 3
-    teacher_encoder_hidden_dims = (512, 256)
-    teacher_actor_hidden_dims = [512, 256, 128]
-    teacher_actor_activation = "elu"
-    teacher_ckpt_name = "model.ckpt-semifinal-teacher"
-    teacher_init_id = 49680
-
-    scan_loss_weight = 1.0
-    action_loss_weight = 2.0
-
 class Config:
     """
     Unified config entry point.
@@ -280,7 +202,7 @@ class Config:
 
     # Default stage; can be overridden by TOML env_conf.task_name during eval.
     # 默认阶段；eval 时可由 TOML env_conf.task_name 覆盖。
-    CURRENT = LBCSemifinalConfig
+    CURRENT = LocomotionConfig
 
     @staticmethod
     def load_conf(logger):
@@ -308,7 +230,6 @@ class Config:
         # Determine if it's evaluation mode
         # 判断是否为评估模式
         is_eval = False
-        is_eval = False
         if hasattr(CONFIG, "run_mode"):
             is_eval = CONFIG.run_mode in [
                 KaiwuDRLDefine.RUN_MODE_EVAL,
@@ -333,8 +254,6 @@ class Config:
             usr_conf["env"]["num_envs"] = 1
             logger.info("KAIWU_TRAIN_TEST detected, set num_envs to 1")
 
-        _normalize_terrain_mode(usr_conf, logger)
-
         # Eval-time stage override: infer stage from task_name and terrain mode.
         # 评估时按 task_name + terrain mode 推断 stage，覆盖 conf.py 顶部的 CURRENT，
         # 从而同一份代码可在平台上自动识别 loco / lbc_loco 两条评估路径。
@@ -349,53 +268,9 @@ class Config:
                 stage = inferred
                 task_type = stage.task_type
 
-        _align_task_name_with_stage(usr_conf, stage, logger)
-
-        if getattr(stage, "algorithm", "ppo") == "lbc_loco":
-            env_conf = usr_conf.setdefault("env_conf", {})
-            old_task_name = env_conf.get("task_name")
-            if old_task_name != "Unitree-Go2-Velocity-Camera":
-                env_conf["task_name"] = "Unitree-Go2-Velocity-Camera"
-                logger.info(
-                    f"[LBC] Override env_conf.task_name: {old_task_name} -> "
-                    "Unitree-Go2-Velocity-Camera"
-                )
-
         logger.info(f"Stage: {stage.name}, task_type: {task_type}, model: {stage.model_class}")
 
         return usr_conf, usr_conf_file, is_eval, stage
-
-
-def _normalize_terrain_mode(usr_conf, logger):
-    """Keep platform TOML compatible with validators that require lowercase mode."""
-    if not isinstance(usr_conf, dict):
-        return
-    terrain_conf = usr_conf.get("terrain")
-    if not isinstance(terrain_conf, dict):
-        return
-    mode = terrain_conf.get("mode")
-    if not isinstance(mode, str):
-        return
-    normalized_mode = mode.lower()
-    if normalized_mode != mode:
-        terrain_conf["mode"] = normalized_mode
-        logger.info(f"[conf] Normalize terrain.mode: {mode} -> {normalized_mode}")
-
-
-def _align_task_name_with_stage(usr_conf, stage, logger):
-    """Prevent eval task_name from silently switching PPO into the camera/LBC path."""
-    if not isinstance(usr_conf, dict):
-        return
-    if getattr(stage, "algorithm", "ppo") == "lbc_loco":
-        return
-    env_conf = usr_conf.setdefault("env_conf", {})
-    old_task_name = env_conf.get("task_name")
-    if old_task_name == "Unitree-Go2-Velocity-Camera":
-        env_conf["task_name"] = "Unitree-Go2-Velocity"
-        logger.info(
-            "[PPO] Override env_conf.task_name: Unitree-Go2-Velocity-Camera -> "
-            "Unitree-Go2-Velocity"
-        )
 
 
 def _infer_stage_from_task_name(usr_conf, logger):
@@ -417,24 +292,14 @@ def _infer_stage_from_task_name(usr_conf, logger):
 
     terrain_conf = usr_conf.get("terrain", {})
     mode = str(terrain_conf.get("mode", "standard")).lower()
-    has_camera = "Camera" in task_name
-    if mode == "track":
-        current_stage = Config.CURRENT
-        if getattr(current_stage, "task_type", None) == "track":
-            return current_stage
-        if has_camera:
-            logger.info(
-                "[eval] Camera track task_name detected, but current stage is not track; "
-                "fallback to Config.CURRENT"
-            )
-            return None
-        return SemifinalTrackPPOConfig
     if mode != "standard":
         logger.warning(
-            f"[eval] Unsupported terrain.mode='{mode}' for task_name='{task_name}', "
-            f"fallback to Config.CURRENT"
+            f"[eval] Only terrain.mode='standard' is supported; "
+            f"got '{mode}', fallback to Config.CURRENT"
         )
         return None
+
+    has_camera = "Camera" in task_name
     return LBCLocoConfig if has_camera else LocomotionConfig
 
 

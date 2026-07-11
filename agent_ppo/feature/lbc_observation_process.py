@@ -18,7 +18,6 @@ obs layout:
 from tools.base_env.observation_process import ObservationProcess
 
 from agent_ppo.feature import nav_observation_utils
-from agent_ppo.feature.policy_observation_process import _goal_features
 
 
 class LBCObservationProcess(ObservationProcess):
@@ -29,8 +28,5 @@ class LBCObservationProcess(ObservationProcess):
     def process(self):
         # default_observation() = [proprio | height_scan] by Isaac Lab ObsCfg
         obs = self.default_observation()
-        goal = _goal_features(self.env)
-        if goal is not None:
-            obs = self.concatenate_terms(obs, goal)
         depth = nav_observation_utils.depth_camera_image(self.env)   # (N, 57600)
         return self.concatenate_terms(obs, depth)

@@ -51,11 +51,7 @@ class AlgorithmLBC:
         max_grad_norm: float = 1.0,
         proprio_dim: int = 45,
         scan_dim: int = 256,
-        goal_dim: int = 0,
         depth_shape: Tuple[int, int, int] = (180, 320, 1),
-        teacher_mode: str = "encoder_actor",
-        scan_loss_weight: float = 1.0,
-        action_loss_weight: float = 0.0,
     ):
         self.device = device
         self.mode = "loco"
@@ -64,11 +60,7 @@ class AlgorithmLBC:
         self.learning_rate = learning_rate
         self.proprio_dim = proprio_dim
         self.scan_dim = scan_dim
-        self.goal_dim = goal_dim
         self.depth_shape = depth_shape  # (H, W, C)
-        self.teacher_mode = teacher_mode
-        self.scan_loss_weight = scan_loss_weight
-        self.action_loss_weight = action_loss_weight
 
         # Student: vision encoder (trainable)
         self.vision_encoder = vision_encoder.to(device)
@@ -80,32 +72,9 @@ class AlgorithmLBC:
 
         self._freeze_teacher()
 
-        # Optimizer trains only the student vision encoder.
+        # Optimizer: 全部 vision_encoder 参数可训
         self.optimizer = torch.optim.Adam(self.vision_encoder.parameters(), lr=learning_rate)
 
-        # Training state
-        self.current_iteration = 0
-        self.total_steps = 0
-
-        # Logging buffers
-        self.mse_buffer = deque(maxlen=100)
-        self.reward_buffer = deque(maxlen=100)
-        self.episode_length_buffer = deque(maxlen=100)
-
-    def load_teacher_from_flat_actor_ckpt(self, ckpt_path: str):
-        """Load a semifinal flat PPO actor as frozen teacher_actor."""
-        full_state = torch.load(ckpt_path, weights_only=False, map_location=self.device)
-        actor_state = {
-            k.replace("actor.", ""): v
-            for k, v in full_state.items()
-            if k.startswith("actor.")
-        }
-        if not actor_state:
-            raise ValueError(f"No 'actor.*' keys found in {ckpt_path}")
-        self.teacher_actor.load_state_dict(actor_state)
-        self._freeze_teacher()
-
-        # Optimizer: 全部 vision_encoder 参数可训
         # Training state
         self.current_iteration = 0
         self.total_steps = 0
@@ -133,30 +102,14 @@ class AlgorithmLBC:
 
         H, W, C = self.depth_shape
         proprio = obs[:, : self.proprio_dim]
-        scan_start = self.proprio_dim
-        scan_end = scan_start + self.scan_dim
-        goal_end = scan_end + self.goal_dim
-        height_scan = obs[:, scan_start:scan_end]
-        goal = obs[:, scan_end:goal_end] if self.goal_dim > 0 else None
-        depth_flat = obs[:, goal_end:]
+        height_scan = obs[:, self.proprio_dim : self.proprio_dim + self.scan_dim]
+        depth_flat = obs[:, self.proprio_dim + self.scan_dim :]
         depth_image = depth_flat.view(-1, H, W, C)
         return {
             "proprio": proprio,
             "height_scan": height_scan,
-            "goal": goal,
             "depth_image": depth_image,
         }
-
-    def _teacher_latent(self, obs: Dict[str, torch.Tensor]) -> torch.Tensor:
-        if self.teacher_mode == "flat_scan_actor":
-            return obs["height_scan"]
-        return self.teacher_encoder(obs["height_scan"])
-
-    def _teacher_input(self, obs: Dict[str, torch.Tensor], terrain_latent: torch.Tensor) -> torch.Tensor:
-        parts = [obs["proprio"], terrain_latent]
-        if self.goal_dim > 0 and obs.get("goal") is not None:
-            parts.append(obs["goal"])
-        return torch.cat(parts, dim=-1)
 
     def act_teacher(self, obs) -> torch.Tensor:
         """教师网络生成动作 (用于驱动环境)。
@@ -171,8 +124,12 @@ class AlgorithmLBC:
         """
         obs = self._split_obs(obs)
         with torch.no_grad():
-            teacher_latent = self._teacher_latent(obs)
-            actions = self.teacher_actor(self._teacher_input(obs, teacher_latent))
+            # Teacher encoder: height_scan → latent
+            teacher_latent = self.teacher_encoder(obs["height_scan"])
+            # Concatenate proprio + latent
+            policy_input = torch.cat([obs["proprio"], teacher_latent], dim=-1)
+            # Actor generates actions
+            actions = self.teacher_actor(policy_input)
         return actions
 
     def act_student(self, obs) -> torch.Tensor:
@@ -187,7 +144,8 @@ class AlgorithmLBC:
                 proprio=obs["proprio"],
                 masks=None,
             )
-            actions = self.teacher_actor(self._teacher_input(obs, student_latent))
+            policy_input = torch.cat([obs["proprio"], student_latent], dim=-1)
+            actions = self.teacher_actor(policy_input)
         return actions
 
     def compute_latent_loss(
@@ -216,8 +174,7 @@ class AlgorithmLBC:
 
         # Teacher forward (frozen)
         with torch.no_grad():
-            teacher_latent = self._teacher_latent(obs)
-            teacher_actions = self.teacher_actor(self._teacher_input(obs, teacher_latent))
+            teacher_latent = self.teacher_encoder(obs["height_scan"])
 
         # Student forward (trainable) — LSTM 吃 cnn_feat+proprio
         student_latent = self.vision_encoder(
@@ -232,21 +189,15 @@ class AlgorithmLBC:
         # 改为：先在 dim 维 sum，再在 batch 维 mean，等价于"逐样本平方距离的均值"。
         per_sample_sq = (student_latent - teacher_latent).pow(2).sum(dim=-1)  # [B]
         mse_loss = per_sample_sq.mean()
-        student_actions = self.teacher_actor(self._teacher_input(obs, student_latent))
-        action_mse = (student_actions - teacher_actions).pow(2).sum(dim=-1).mean()
-        total_loss = self.scan_loss_weight * mse_loss + self.action_loss_weight * action_mse
 
         # L2 distance (for monitoring)
         with torch.no_grad():
             l2_distance = per_sample_sq.sqrt().mean()
 
         return {
-            "loss": total_loss,
+            "loss": mse_loss,
             "mse_loss": mse_loss,
-            "action_mse": action_mse,
             "l2_distance": l2_distance,
-            "teacher_actions": teacher_actions.detach(),
-            "student_actions": student_actions.detach(),
             "teacher_latent": teacher_latent.detach(),
             "student_latent": student_latent.detach(),
         }
@@ -255,7 +206,7 @@ class AlgorithmLBC:
         self,
         obs,
         masks: torch.Tensor = None,
-    ) -> Dict[str, Any]:
+    ) -> Dict[str, float]:
         """Perform one gradient update (loco distillation)."""
         loss_dict = self.compute_latent_loss(obs, masks)
         loss = loss_dict["loss"]
@@ -270,7 +221,6 @@ class AlgorithmLBC:
 
         self.total_steps += 1
         mse_val = loss_dict["mse_loss"].item()
-        action_mse_val = loss_dict["action_mse"].item()
         l2_dist = loss_dict["l2_distance"].item()
         self.mse_buffer.append(mse_val)
 
@@ -283,11 +233,7 @@ class AlgorithmLBC:
             student_norm = s_lat.norm(dim=-1).mean().item()
 
         return {
-            "teacher_actions": loss_dict["teacher_actions"],
-            "student_actions": loss_dict["student_actions"],
-            "distill_loss": loss.item(),
             "mse_loss": mse_val,
-            "action_mse": action_mse_val,
             "l2_distance": l2_dist,
             "grad_norm": grad_norm.item(),
             "cos_sim": cos_sim,

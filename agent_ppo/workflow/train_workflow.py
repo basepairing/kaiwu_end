@@ -12,7 +12,7 @@ from common_python.utils.common_func import Frame
 import os
 import time
 from agent_ppo.conf.conf import Config
-from agent_ppo.feature.definition import RolloutStorage, SampleData, sample_process
+from agent_ppo.feature.definition import RolloutStorage
 from tools.utils import load_reward_keys_from_monitor_config
 import torch
 from collections import deque, defaultdict
@@ -149,10 +149,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
         episode += 1
 
-        # Phase 2: Policy Update / Sample Dispatch
-        sample_data = _build_sample_data_from_storage(storage)
-        if sample_data:
-            _learn_or_send_sample_data(agent, sample_data, logger)
+        # Phase 2: Policy Update
+        # 阶段2：策略更新
+        agent.learn(list_sample_data=None)
         # Reset buffer pointer for next data collection
         # 重置 buffer 指针，为下一轮数据收集做准备
         storage.clear()
@@ -170,66 +169,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
         # Phase 4: Model Saving
         # 阶段4：模型保存
-        if episode % agent.save_interval == 0:
-            agent.save_model()
+        if episode == 1 or episode % agent.save_interval == 0:
+            logger.info(f"Saving PPO checkpoint at episode {episode}")
+            agent.save_model(id=str(episode))
 
     env.close()
-
-
-def _to_sample_array(tensor):
-    return tensor.detach().cpu().numpy()
-
-
-def _learn_or_send_sample_data(agent, sample_data, logger):
-    if _is_remote_agent(agent):
-        try:
-            agent.send_sample_data(sample_data)
-            logger.info(f"[PPO] sent {len(sample_data)} samples to learner")
-            return
-        except RuntimeError as exc:
-            if "LocalAgent" not in str(exc) and "单机模式" not in str(exc):
-                raise
-            logger.warning(f"[PPO] send_sample_data unavailable in local mode, fallback to learn: {exc}")
-
-    agent.learn(list_sample_data=sample_data)
-    logger.info(f"[PPO] local learn on {len(sample_data)} samples")
-
-
-def _is_remote_agent(agent):
-    class_path = f"{agent.__class__.__module__}.{agent.__class__.__name__}".lower()
-    if "remote" in class_path:
-        return True
-    if "local" in class_path:
-        return False
-
-    try:
-        from common_python.config.config_control import CONFIG
-    except Exception:
-        return False
-
-    wrapper_type = str(getattr(CONFIG, "wrapper_type", "")).lower()
-    return wrapper_type == "remote"
-
-
-def _build_sample_data_from_storage(storage):
-    flattened_data = storage._flatten_buffers()
-    sample_count = flattened_data["observations"].shape[0]
-    samples = []
-    for index in range(sample_count):
-        samples.append(
-            SampleData(
-                obs=_to_sample_array(flattened_data["observations"][index]),
-                critic_obs=_to_sample_array(flattened_data["critic_observations"][index]),
-                actions=_to_sample_array(flattened_data["actions"][index]),
-                values=_to_sample_array(flattened_data["values"][index]),
-                advantages=_to_sample_array(flattened_data["advantages"][index]),
-                returns=_to_sample_array(flattened_data["returns"][index]),
-                old_actions_log_prob=_to_sample_array(flattened_data["old_actions_log_prob"][index]),
-                old_mu=_to_sample_array(flattened_data["old_mu"][index]),
-                old_sigma=_to_sample_array(flattened_data["old_sigma"][index]),
-            )
-        )
-    return sample_process(samples)
 
 
 def _extract_metric_value(ep_info, key, device):
