@@ -296,6 +296,35 @@ class AlgorithmLBC:
     ) -> Dict[str, float]:
         """Perform one gradient update (loco distillation)."""
         loss_dict = self.compute_latent_loss(obs, masks)
+        return self._apply_latent_update(loss_dict)
+
+    def update_dagger_step(self, obs, masks: torch.Tensor = None):
+        """Update on the current state and return teacher/student actions.
+
+        The student latent used for its action comes from the same forward pass
+        as the distillation loss. This keeps the recurrent hidden state aligned
+        with environment time while DAgger visits student-induced states.
+        """
+        obs_parts = self._split_obs(obs)
+        loss_dict = self.compute_latent_loss(obs_parts, masks)
+        with torch.no_grad():
+            teacher_input = self._build_actor_input(
+                obs_parts["proprio"],
+                loss_dict["teacher_latent"],
+                obs_parts.get("goal"),
+            )
+            student_input = self._build_actor_input(
+                obs_parts["proprio"],
+                loss_dict["student_latent"],
+                obs_parts.get("goal"),
+            )
+            teacher_actions = self.teacher_actor(teacher_input)
+            student_actions = self.teacher_actor(student_input)
+        metrics = self._apply_latent_update(loss_dict)
+        return teacher_actions, student_actions, metrics
+
+    def _apply_latent_update(self, loss_dict) -> Dict[str, float]:
+        """Backpropagate a previously computed latent distillation loss."""
         loss = loss_dict["loss"]
 
         self.optimizer.zero_grad()

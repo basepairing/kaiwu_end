@@ -57,7 +57,7 @@ ang_vel_yaw = [0.0, 0.0]
 enabled = false
 
 [track_lbc_loco]
-learning_rate = 5.0e-4
+learning_rate = 1.0e-4
 lr_min = 1.0e-5
 max_iterations = 10000
 max_grad_norm = 1.0
@@ -68,9 +68,14 @@ log_interval = 20
 save_interval = 50
 save_time_interval_seconds = 180
 num_steps_per_env = 24
-# Closed-loop validation: load an existing Track-LBC checkpoint and let the
-# camera student drive. This mode does not update or save weights.
+# Progressive DAgger: resume the distilled student, gradually let it drive the
+# environment, and keep training against privileged teacher labels on the
+# student-induced state distribution.
 student_drive = true
+dagger_training = true
+dagger_start_ratio = 0.25
+dagger_end_ratio = 1.0
+dagger_ramp_iterations = 500
 
 [camera.depth_camera]
 offset_pos = [0.486886, 0.024533, 0.079897]
