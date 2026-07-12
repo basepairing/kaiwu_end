@@ -71,7 +71,7 @@ enabled = false # 关闭手写导航器；当前要求纯 RL 学 Track。
 phase_command_enabled = true # 开启阶段速度锚点，会覆盖 obs/command 里的前进速度锚点。
 pre_maze_lin_vel_x = [0.8, 0.8] # 进入迷宫前的默认前进速度锚点。
 slope_lin_vel_x = [0.8, 0.8] # 坡面阶段速度锚点；当前和官方上限一致。
-stairs_lin_vel_x = [0.66, 0.66] # 楼梯阶段速度锚点；当前不再额外降速。
+stairs_lin_vel_x = [0.8, 0.8] # 楼梯阶段速度锚点；当前不再额外降速。
 maze_lin_vel_x = [0.8, 0.8] # 迷宫阶段速度锚点；当前仍要求保持前进压力。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
@@ -94,7 +94,7 @@ eval_command = [0.8, 0.0, 0.0] # 评估时给 policy 看到的命令：向前 0.
 # 这些奖励保留基本运动能力，但多数辅助项已经降权，主信号让给评分拟合。
 # -----------------------------------------------------------------------------
 [rewards.track_lin_vel_xy] # 线速度跟随奖励：让实际 vx/vy 靠近命令速度。
-weight = 1.15 # 权重中等；保留速度主线，但不压过姿态/电量评分拟合。
+weight = 1.25 # 权重中等；保留速度主线，但不压过姿态/电量评分拟合。
 [rewards.track_lin_vel_xy.params] # 线速度跟随参数。
 std = 0.22 # 速度误差容忍度；越小越严格追踪 0.8。
 command_name = "base_velocity" # 使用 Isaac Lab 的 base_velocity 命令。
@@ -155,7 +155,7 @@ weight = -0.18 # 大腿/身体等不该碰地时扣分；辅助安全项。
 threshold = 1 # 接触力超过阈值才认为是真接触。
 
 [rewards.termination] # 异常终止惩罚。
-weight = -50.0 # 摔倒/异常 reset 扣分；保留较强，避免开局死亡。
+weight = -100.0 # 摔倒/异常 reset 扣分；保留较强，避免开局死亡。
 
 [rewards.flat_orientation] # 机身水平姿态惩罚。
 weight = -0.55 # 间接姿态项；已降权，主姿态信号交给 pose_score_formula。

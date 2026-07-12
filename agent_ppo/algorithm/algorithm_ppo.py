@@ -38,8 +38,6 @@ class AlgorithmPPO:
         value_loss_coef: float = 1.0,
         entropy_coef: float = 0.01,
         learning_rate: float = 1e-3,
-        min_learning_rate: float = 1e-5,
-        max_learning_rate: float = 1e-3,
         max_grad_norm: float = 1.0,
         use_clipped_value_loss: bool = True,
         normalize_value_loss: bool = True,
@@ -105,8 +103,6 @@ class AlgorithmPPO:
         self.value_loss_coef = value_loss_coef
         self.entropy_coef = entropy_coef
         self.learning_rate = learning_rate
-        self.min_learning_rate = min_learning_rate
-        self.max_learning_rate = max(max_learning_rate, min_learning_rate)
         self.max_grad_norm = max_grad_norm
         self.use_clipped_value_loss = use_clipped_value_loss
         self.normalize_value_loss = normalize_value_loss
@@ -115,11 +111,15 @@ class AlgorithmPPO:
         self.desired_kl = desired_kl
         self.schedule = schedule
 
-        # Minimum std clamp (prevents std from going negative / too small)
-        # 标准差下限（防止标准差变为负值或过小）
+        # Std clamp keeps exploration useful but bounded. Without the upper
+        # bound a high entropy run can keep inflating std and destroy gait.
+        # 标准差上下限：保留探索，但避免高熵继续训练把步态扰乱。
         from agent_ppo.conf.conf import Config
 
-        self.min_std = torch.tensor(Config.CURRENT.min_normalized_std, device=device)
+        min_std_cfg = getattr(Config.CURRENT, "min_normalized_std", None)
+        max_std_cfg = getattr(Config.CURRENT, "max_normalized_std", None)
+        self.min_std = torch.tensor(min_std_cfg, device=device) if min_std_cfg is not None else None
+        self.max_std = torch.tensor(max_std_cfg, device=device) if max_std_cfg is not None else None
 
         # Training state
         # 训练状态
@@ -233,7 +233,16 @@ class AlgorithmPPO:
 
         # Get mini-batch generator
         # 获取mini-batch生成器
-        generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        is_recurrent_model = getattr(self.actor_critic, "is_recurrent", False)
+        if is_recurrent_model:
+            if getattr(self.storage, "saved_hidden_states_a", None) is None:
+                raise RuntimeError("Recurrent PPO requires hidden states in rollout storage.")
+            generator = self.storage.recurrent_mini_batch_generator(
+                self.num_mini_batches,
+                self.num_learning_epochs,
+            )
+        else:
+            generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
 
         # Training loop over mini-batches
         # mini-batch训练循环
@@ -258,7 +267,11 @@ class AlgorithmPPO:
 
             # Forward pass through actor-critic
             # 前向传播计算actor-critic
-            self.actor_critic.update_distribution(obs_batch)
+            recurrent_batch = obs_batch.dim() == 3
+            if recurrent_batch:
+                self.actor_critic.update_distribution(obs_batch, hidden_states=hid_states_batch, masks=masks_batch)
+            else:
+                self.actor_critic.update_distribution(obs_batch)
 
             # Get action log probabilities
             # 获取动作对数概率
@@ -270,7 +283,12 @@ class AlgorithmPPO:
 
             # Get value estimates
             # 获取价值估计
-            value_batch = self.actor_critic.evaluate(critic_obs_batch)
+            if recurrent_batch:
+                value_batch = self.actor_critic.evaluate(
+                    critic_obs_batch.reshape(-1, critic_obs_batch.shape[-1])
+                ).view(critic_obs_batch.shape[0], critic_obs_batch.shape[1], 1)
+            else:
+                value_batch = self.actor_critic.evaluate(critic_obs_batch)
 
             # Get distribution parameters
             # 获取分布参数
@@ -328,17 +346,22 @@ class AlgorithmPPO:
             nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
             self.optimizer.step()
 
-            # Clamp action std: replace NaN/Inf, then enforce [min_std, 1e6]
-            # 清洗并夹住 std：替换 NaN/Inf，然后限制到 [min_std, 1e6]
+            # Clamp action std: replace NaN/Inf, then enforce configured bounds.
+            # 清洗并夹住 std：替换 NaN/Inf，然后限制到配置的上下限。
             if hasattr(self.actor_critic, "std") and self.min_std is not None:
-                max_std_t = torch.full_like(self.actor_critic.std.data, 1.0e6)
+                min_std_t = self.min_std
+                max_std_t = self.max_std
+                if min_std_t.shape != self.actor_critic.std.data.shape:
+                    min_std_t = torch.zeros_like(self.actor_critic.std.data)
+                if max_std_t is None or max_std_t.shape != self.actor_critic.std.data.shape:
+                    max_std_t = torch.full_like(self.actor_critic.std.data, 1.0e6)
                 safe_std = torch.nan_to_num(
                     self.actor_critic.std.data,
                     nan=1.0,
-                    posinf=1.0e6,
+                    posinf=float(torch.max(max_std_t).item()),
                     neginf=0.0,
                 )
-                self.actor_critic.std.data.copy_(torch.clamp(safe_std, min=self.min_std, max=max_std_t))
+                self.actor_critic.std.data.copy_(torch.clamp(safe_std, min=min_std_t, max=max_std_t))
 
             # Accumulate losses (use 0.0 for any remaining NaN as safety net)
             # 累加损失（对残留 NaN 兜底为 0.0）
@@ -388,9 +411,9 @@ class AlgorithmPPO:
             kl_mean = torch.mean(kl)
 
             if kl_mean > self.desired_kl * 2.0:
-                self.learning_rate = max(self.min_learning_rate, self.learning_rate / 1.5)
+                self.learning_rate = max(1e-5, self.learning_rate / 1.5)
             elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                self.learning_rate = min(self.max_learning_rate, self.learning_rate * 1.5)
+                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
 
             for param_group in self.optimizer.param_groups:
                 param_group["lr"] = self.learning_rate
@@ -452,16 +475,11 @@ class AlgorithmPPO:
         """
         now = time.time()
         if now - self.last_report_monitor_time >= 60:
-            entropy_term = -self.entropy_coef * mean_entropy_loss
             monitor_data = {
                 "policy_loss": mean_surrogate_loss,
                 "value_loss": mean_value_loss,
-                "entropy_loss": entropy_term,
-                "total_loss": (
-                    mean_surrogate_loss
-                    + self.value_loss_coef * mean_value_loss
-                    + entropy_term
-                ),
+                "entropy_loss": mean_entropy_loss,
+                "total_loss": mean_surrogate_loss + mean_value_loss + mean_entropy_loss,
                 "learning_rate": self.learning_rate,
             }
             if self.monitor:

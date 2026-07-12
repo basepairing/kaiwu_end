@@ -48,9 +48,18 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     max_iterations = int(lbc_conf.get("max_iterations", stage.max_iterations))
     log_interval = int(lbc_conf.get("log_interval", stage.log_interval))
     save_interval = int(lbc_conf.get("save_interval", stage.model_save_interval))
+    save_time_interval_seconds = float(
+        lbc_conf.get("save_time_interval_seconds", 1800)
+    )
     num_steps_per_env = int(lbc_conf.get("num_steps_per_env", stage.num_steps_per_env))
 
     student_drive = bool(lbc_conf.get("student_drive", False))
+    if student_drive and not getattr(algorithm, "student_checkpoint_loaded", False):
+        raise RuntimeError(
+            "[LBC] student_drive=true requires a Track-LBC student checkpoint. "
+            "Select model.ckpt-track-lbc-loco-* (or its model.ckpt-* alias), "
+            "not the original TrackNav teacher checkpoint."
+        )
 
     # LR override：toml 优先于 conf.py 的 stage.lr。
     override_lr = lbc_conf.get("learning_rate")
@@ -76,7 +85,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     logger.info(
         f"[LBC-Loco] Start: "
         f"max_iterations={max_iterations}, log_interval={log_interval}, "
-        f"save_interval={save_interval}, num_steps_per_env={num_steps_per_env}, "
+        f"save_interval={save_interval}, "
+        f"save_time_interval_seconds={save_time_interval_seconds}, "
+        f"num_steps_per_env={num_steps_per_env}, "
         f"student_drive={student_drive}, "
         f"init_lr={algorithm.optimizer.param_groups[0]['lr']:.2e}, "
         f"lr_scheduler={f'cosine(eta_min={lr_min:.0e})' if lr_scheduler else 'none'}"
@@ -110,6 +121,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     loop_start = time.time()
     last_save_iter = 0
+    next_save_time = (
+        loop_start + save_time_interval_seconds
+        if save_time_interval_seconds > 0
+        else None
+    )
 
     # Main loop
     for iteration in range(max_iterations):
@@ -157,15 +173,16 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                     monitor.put_data(
                         {
                             os.getpid(): {
-                                "iteration": iteration + 1,
-                                "angle_deg": angle_deg,
-                                "cos_sim": mean_cos,
-                                "mse_loss": mean_mse,
-                                "l2_distance": mean_l2,
-                                "student_std": mean_s_std,
-                                "teacher_std": mean_t_std,
-                                "grad_norm": mean_grad,
-                                "total_steps": algorithm.total_steps,
+                                "lbc_iteration": iteration + 1,
+                                "lbc_angle_deg": angle_deg,
+                                "lbc_cos_sim": mean_cos,
+                                "lbc_distill_loss": mean_mse,
+                                "lbc_l2_distance": mean_l2,
+                                "lbc_student_std": mean_s_std,
+                                "lbc_teacher_std": mean_t_std,
+                                "lbc_grad_norm": mean_grad,
+                                "lbc_total_steps": algorithm.total_steps,
+                                "lbc_student_drive": int(student_drive),
                             }
                         }
                     )
@@ -174,10 +191,21 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
         # 保存（仅训练模式；student_drive=true 是纯评估，参数未更新，避免覆盖 preload 的 ckpt）
         if not student_drive:
-            if (iteration + 1) % save_interval == 0 and iteration != last_save_iter:
+            if (
+                save_interval > 0
+                and (iteration + 1) % save_interval == 0
+                and iteration + 1 != last_save_iter
+            ):
                 agent.learn(list_sample_data=None)
                 agent.save_model(id=str(iteration + 1))
-                last_save_iter = iteration
+                last_save_iter = iteration + 1
+            if next_save_time is not None and time.time() >= next_save_time:
+                save_id = str(iteration + 1)
+                if last_save_iter != iteration + 1:
+                    agent.save_model(id=save_id)
+                    last_save_iter = iteration + 1
+                while time.time() >= next_save_time:
+                    next_save_time += save_time_interval_seconds
 
     # 最终保存（仅训练模式）
     if not student_drive:
@@ -198,29 +226,14 @@ def _lbc_step(env, agent, algorithm, obs, student_drive=False):
 
     # 1. 选择驱动源
     if student_drive:
-        actions = algorithm.act_student(obs)
+        # One student forward supplies both the action and metrics, so the LSTM
+        # hidden state advances exactly once per environment frame.
+        actions, step_metrics = algorithm.evaluate_student_step(obs)
     else:
         actions = algorithm.act_teacher(obs)
-    actions_clipped = torch.clip(actions, -6.0, 6.0).to(device)
-
-    # 2. update 或纯评估
-    if student_drive:
-        # 纯 eval 模式：算一次 loss 作 metric，不做 backward
-        with torch.no_grad():
-            loss_dict = algorithm.compute_latent_loss(obs)
-            t_lat = loss_dict["teacher_latent"]
-            s_lat = loss_dict["student_latent"]
-            step_metrics = {
-                "mse_loss": loss_dict["mse_loss"].item(),
-                "l2_distance": loss_dict["l2_distance"].item(),
-                "grad_norm": 0.0,
-                "cos_sim": torch.nn.functional.cosine_similarity(s_lat, t_lat, dim=-1).mean().item(),
-                "student_std": s_lat.std(dim=0).mean().item(),
-                "teacher_std": t_lat.std(dim=0).mean().item(),
-            }
-    else:
         step_metrics = algorithm.update(obs)
         agent.learn(list_sample_data=None)
+    actions_clipped = torch.clip(actions, -6.0, 6.0).to(device)
 
     # 3. env.step
     step_data = env.step(actions_clipped)

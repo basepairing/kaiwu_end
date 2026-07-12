@@ -10,7 +10,27 @@ Author: Tencent AI Arena Authors
 
 import os
 
-import toml
+try:
+    import toml
+except ModuleNotFoundError:
+    import tomllib
+
+    class _TomlCompat:
+        @staticmethod
+        def load(source):
+            if hasattr(source, "read"):
+                content = source.read()
+                if isinstance(content, bytes):
+                    content = content.decode("utf-8")
+                return tomllib.loads(content)
+            with open(source, "rb") as file:
+                return tomllib.load(file)
+
+    toml = _TomlCompat()
+
+
+def _load_toml(conf_file):
+    return toml.load(conf_file)
 
 
 # Valid task types (Isaac Lab native config format)
@@ -64,19 +84,19 @@ class StageConfig:
     # --- Training hyperparameters
     # 训练超参数 ---
     lr = 3e-4
-    min_learning_rate = 1e-5
-    max_learning_rate = 3e-4
-    entropy_coef = 0.005
-    desired_kl = 0.01
-    schedule = "adaptive"
     num_learning_epochs = 5
     num_mini_batches = 4
     num_steps_per_env = 48
+    clip_param = 0.2
+    entropy_coef = 0.01
+    desired_kl = 0.01
+    init_noise_std = 1.0
     min_normalized_std = [0.05, 0.02, 0.05] * 4
+    max_normalized_std = [1.2, 0.8, 1.2] * 4
 
     # --- Saving
     # 保存 ---
-    model_save_interval = 500
+    model_save_interval = 100
 
 
 class CustomConfig(StageConfig):
@@ -123,8 +143,39 @@ class LocomotionConfig(StageConfig):
     name = "locomotion"
     task_type = "standard"
     algorithm = "ppo"
-    ckpt_name = "model.ckpt-locomotion"
+    # Use the platform-compatible filename model.ckpt-{id}.pkl.
+    ckpt_name = ""
     critic_use_encoder = True
+
+
+class StairInvFineTuneConfig(LocomotionConfig):
+    """Fine-tune the locomotion policy on high-level inverse stairs."""
+
+    name = "stair_inv_finetune"
+    task_type = "standard"
+    lr = 1e-4
+    num_learning_epochs = 3
+    num_mini_batches = 4
+    num_steps_per_env = 48
+    model_save_interval = 100
+
+
+class TrackNavConfig(LocomotionConfig):
+    """Track navigation fine-tune using the existing Encoder policy."""
+
+    name = "nav"
+    task_type = "track"
+    num_goal_obs = 3
+    lr = 1.5e-5
+    num_learning_epochs = 3
+    num_mini_batches = 4
+    num_steps_per_env = 48
+    entropy_coef = 0.0008
+    desired_kl = 0.003
+    init_noise_std = 0.80
+    min_normalized_std = [0.05, 0.025, 0.05] * 4
+    max_normalized_std = [0.24, 0.14, 0.24] * 4
+    model_save_interval = 20
 
 
 class LBCLocoConfig(StageConfig):
@@ -188,6 +239,15 @@ class LBCLocoConfig(StageConfig):
     teacher_actor_activation = "elu"
 
 
+class TrackLBCLocoConfig(LBCLocoConfig):
+    """Depth-camera distillation for the UWB-guided TrackNav teacher."""
+
+    name = "track_lbc_loco"
+    task_type = "track"
+    ckpt_name = "model.ckpt-track-lbc-loco"
+    num_goal_obs = 3
+
+
 class Config:
     """
     Unified config entry point.
@@ -200,13 +260,14 @@ class Config:
     ``Config.CURRENT.lr``、``Config.CURRENT.num_mini_batches`` 等读取超参数。
 
     Training and evaluation both use the explicitly selected ``CURRENT`` stage.
-    The platform evaluation task may include a camera even when evaluating a
-    locomotion teacher, so ``task_name`` must not silently change the model type.
+    Platform evaluation TOML describes the environment, not the checkpoint
+    architecture, so it must not silently switch a Track LBC model back to the
+    77-D standard LBC actor.
     """
 
     # Explicit stage selector for both training and evaluation.
-    # 训练和评估均显式使用该阶段，避免测试环境名称误改模型结构。
-    CURRENT = LocomotionConfig
+    # 训练和评估均显式使用该阶段，避免环境名称误改模型结构。
+    CURRENT = TrackLBCLocoConfig
 
     @staticmethod
     def load_conf(logger):
@@ -260,9 +321,10 @@ class Config:
 
         if is_eval:
             task_name = usr_conf.get("env_conf", {}).get("task_name", "")
+            mode = usr_conf.get("terrain", {}).get("mode", "")
             logger.info(
                 f"[eval] Keep explicit stage '{stage.name}' for task "
-                f"'{task_name}'; task_name does not select the checkpoint type"
+                f"'{task_name}' (terrain.mode='{mode}')"
             )
 
         logger.info(f"Stage: {stage.name}, task_type: {task_type}, model: {stage.model_class}")
@@ -289,14 +351,16 @@ def _infer_stage_from_task_name(usr_conf, logger):
 
     terrain_conf = usr_conf.get("terrain", {})
     mode = str(terrain_conf.get("mode", "standard")).lower()
+    has_camera = "Camera" in task_name
+    if mode == "track":
+        return TrackLBCLocoConfig if has_camera else TrackNavConfig
     if mode != "standard":
         logger.warning(
-            f"[eval] Only terrain.mode='standard' is supported; "
-            f"got '{mode}', fallback to Config.CURRENT"
+            f"[eval] Unsupported terrain.mode='{mode}', "
+            f"fallback to Config.CURRENT"
         )
         return None
 
-    has_camera = "Camera" in task_name
     return LBCLocoConfig if has_camera else LocomotionConfig
 
 

@@ -51,6 +51,7 @@ class AlgorithmLBC:
         max_grad_norm: float = 1.0,
         proprio_dim: int = 45,
         scan_dim: int = 256,
+        goal_dim: int = 0,
         depth_shape: Tuple[int, int, int] = (180, 320, 1),
     ):
         self.device = device
@@ -60,6 +61,7 @@ class AlgorithmLBC:
         self.learning_rate = learning_rate
         self.proprio_dim = proprio_dim
         self.scan_dim = scan_dim
+        self.goal_dim = goal_dim
         self.depth_shape = depth_shape  # (H, W, C)
 
         # Student: vision encoder (trainable)
@@ -78,6 +80,7 @@ class AlgorithmLBC:
         # Training state
         self.current_iteration = 0
         self.total_steps = 0
+        self.student_checkpoint_loaded = False
 
         # Logging buffers
         self.mse_buffer = deque(maxlen=100)
@@ -94,22 +97,75 @@ class AlgorithmLBC:
     def _split_obs(self, obs) -> Dict[str, torch.Tensor]:
         """将 flat tensor obs 切分为 dict；dict 则直接返回。
 
-        lbc_loco flat tensor layout:
-            [ proprio(proprio_dim) | height_scan(scan_dim) | depth(H*W*C) ]
+        Training layout:
+            [ proprio | height_scan | optional UWB goal | depth ]
+        Deployment layout (real robot has no height_scan):
+            [ proprio | optional UWB goal | depth ]
         """
         if isinstance(obs, dict):
+            if self.goal_dim > 0 and "goal" not in obs:
+                raise KeyError("Track LBC observation is missing UWB goal features")
             return obs
 
         H, W, C = self.depth_shape
-        proprio = obs[:, : self.proprio_dim]
-        height_scan = obs[:, self.proprio_dim : self.proprio_dim + self.scan_dim]
-        depth_flat = obs[:, self.proprio_dim + self.scan_dim :]
-        depth_image = depth_flat.view(-1, H, W, C)
+        if obs.ndim != 2:
+            got = tuple(obs.shape)
+            raise ValueError(
+                f"LBC observation must be a 2-D tensor, got {got}"
+            )
+
+        p_end = self.proprio_dim
+        depth_dim = H * W * C
+        train_dim = self.proprio_dim + self.scan_dim + self.goal_dim + depth_dim
+        deploy_dim = self.proprio_dim + self.goal_dim + depth_dim
+        got_dim = obs.shape[1]
+
+        if got_dim == train_dim:
+            s_end = p_end + self.scan_dim
+            g_end = s_end + self.goal_dim
+            height_scan = obs[:, p_end:s_end]
+        elif got_dim == deploy_dim:
+            s_end = p_end
+            g_end = s_end + self.goal_dim
+            height_scan = None
+        else:
+            raise ValueError(
+                f"LBC observation shape mismatch: expected [B, {train_dim}] "
+                f"during distillation or [B, {deploy_dim}] on the real robot "
+                f"(proprio={self.proprio_dim}, scan={self.scan_dim}, "
+                f"goal={self.goal_dim}, depth={H}x{W}x{C}), got {tuple(obs.shape)}"
+            )
+
+        proprio = obs[:, :p_end]
+        goal = obs[:, s_end:g_end]
+        depth_image = obs[:, g_end:].reshape(-1, H, W, C)
         return {
             "proprio": proprio,
             "height_scan": height_scan,
+            "goal": goal,
             "depth_image": depth_image,
         }
+
+    @staticmethod
+    def _require_height_scan(obs):
+        height_scan = obs.get("height_scan")
+        if height_scan is None:
+            raise ValueError(
+                "height_scan is required for teacher supervision during LBC "
+                "training, but is intentionally absent in real-robot inference"
+            )
+        return height_scan
+
+    def _build_actor_input(self, proprio, latent, goal):
+        parts = [proprio, latent]
+        if self.goal_dim > 0:
+            if goal is None or goal.shape[-1] != self.goal_dim:
+                raise ValueError(
+                    f"Expected goal features with dim={self.goal_dim}, got "
+                    f"{None if goal is None else tuple(goal.shape)}"
+                )
+            parts.append(goal)
+        return torch.cat(parts, dim=-1)
 
     def act_teacher(self, obs) -> torch.Tensor:
         """教师网络生成动作 (用于驱动环境)。
@@ -125,9 +181,11 @@ class AlgorithmLBC:
         obs = self._split_obs(obs)
         with torch.no_grad():
             # Teacher encoder: height_scan → latent
-            teacher_latent = self.teacher_encoder(obs["height_scan"])
+            teacher_latent = self.teacher_encoder(self._require_height_scan(obs))
             # Concatenate proprio + latent
-            policy_input = torch.cat([obs["proprio"], teacher_latent], dim=-1)
+            policy_input = self._build_actor_input(
+                obs["proprio"], teacher_latent, obs.get("goal")
+            )
             # Actor generates actions
             actions = self.teacher_actor(policy_input)
         return actions
@@ -144,9 +202,38 @@ class AlgorithmLBC:
                 proprio=obs["proprio"],
                 masks=None,
             )
-            policy_input = torch.cat([obs["proprio"], student_latent], dim=-1)
+            policy_input = self._build_actor_input(
+                obs["proprio"], student_latent, obs.get("goal")
+            )
             actions = self.teacher_actor(policy_input)
         return actions
+
+    def evaluate_student_step(self, obs):
+        """Run one stateful student forward and return action plus metrics.
+
+        Keeping action generation and metric calculation in one call is
+        important for the LSTM: forwarding the same frame twice would advance
+        its hidden state twice and make closed-loop evaluation inaccurate.
+        """
+        with torch.no_grad():
+            obs_parts = self._split_obs(obs)
+            loss_dict = self.compute_latent_loss(obs_parts)
+            teacher_latent = loss_dict["teacher_latent"]
+            student_latent = loss_dict["student_latent"]
+            actor_input = self._build_actor_input(
+                obs_parts["proprio"], student_latent, obs_parts.get("goal")
+            )
+            actions = self.teacher_actor(actor_input)
+            return actions, {
+                "mse_loss": loss_dict["mse_loss"].item(),
+                "l2_distance": loss_dict["l2_distance"].item(),
+                "grad_norm": 0.0,
+                "cos_sim": F.cosine_similarity(
+                    student_latent, teacher_latent, dim=-1
+                ).mean().item(),
+                "student_std": student_latent.std(dim=0).mean().item(),
+                "teacher_std": teacher_latent.std(dim=0).mean().item(),
+            }
 
     def compute_latent_loss(
         self,
@@ -174,7 +261,7 @@ class AlgorithmLBC:
 
         # Teacher forward (frozen)
         with torch.no_grad():
-            teacher_latent = self.teacher_encoder(obs["height_scan"])
+            teacher_latent = self.teacher_encoder(self._require_height_scan(obs))
 
         # Student forward (trainable) — LSTM 吃 cnn_feat+proprio
         student_latent = self.vision_encoder(
@@ -316,6 +403,7 @@ class AlgorithmLBC:
             "current_iteration": self.current_iteration,
             "total_steps": self.total_steps,
             "learning_rate": self.learning_rate,
+            "goal_dim": self.goal_dim,
         }
         saved.update(kwargs)
 
@@ -338,9 +426,17 @@ class AlgorithmLBC:
                     f"Keys in ckpt: {sorted(ckpt.keys())}"
                 )
 
+        checkpoint_goal_dim = int(ckpt.get("goal_dim", 0))
+        if checkpoint_goal_dim != self.goal_dim:
+            raise ValueError(
+                f"LBC checkpoint goal_dim mismatch: expected {self.goal_dim}, "
+                f"got {checkpoint_goal_dim} at {path}"
+            )
+
         # 学生 VisionEncoder
         if "vision_encoder_state_dict" in ckpt:
             self.vision_encoder.load_state_dict(ckpt["vision_encoder_state_dict"])
+            self.student_checkpoint_loaded = True
 
         # Loco 侧教师
         if "teacher_encoder_state_dict" in ckpt:
