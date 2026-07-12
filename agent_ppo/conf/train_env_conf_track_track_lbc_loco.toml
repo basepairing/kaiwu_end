@@ -68,11 +68,10 @@ log_interval = 20
 save_interval = 50
 save_time_interval_seconds = 180
 num_steps_per_env = 24
-# Progressive DAgger: resume the distilled student, gradually let it drive the
-# environment, and keep training against privileged teacher labels on the
-# student-induced state distribution.
+# Frozen closed-loop evaluation: the camera student drives every environment,
+# while weights, optimizer and checkpoints remain unchanged.
 student_drive = true
-dagger_training = true
+dagger_training = false
 dagger_start_ratio = 0.25
 dagger_end_ratio = 1.0
 dagger_ramp_iterations = 500
