@@ -81,6 +81,10 @@ class AlgorithmLBC:
         self.current_iteration = 0
         self.total_steps = 0
         self.student_checkpoint_loaded = False
+        self.temporal_consistency_weight = 0.0
+        self._previous_teacher_latent = None
+        self._previous_student_latent = None
+        self._temporal_valid = None
 
         # Logging buffers
         self.mse_buffer = deque(maxlen=100)
@@ -93,6 +97,13 @@ class AlgorithmLBC:
             module.eval()
             for p in module.parameters():
                 p.requires_grad = False
+
+    def configure_temporal_consistency(self, weight: float) -> None:
+        """Configure delta-latent matching used for recurrent drift control."""
+        self.temporal_consistency_weight = max(0.0, float(weight))
+        self._previous_teacher_latent = None
+        self._previous_student_latent = None
+        self._temporal_valid = None
 
     def _split_obs(self, obs) -> Dict[str, torch.Tensor]:
         """将 flat tensor obs 切分为 dict；dict 则直接返回。
@@ -227,6 +238,7 @@ class AlgorithmLBC:
             return actions, {
                 "mse_loss": loss_dict["mse_loss"].item(),
                 "l2_distance": loss_dict["l2_distance"].item(),
+                "temporal_loss": loss_dict["temporal_loss"].item(),
                 "grad_norm": 0.0,
                 "cos_sim": F.cosine_similarity(
                     student_latent, teacher_latent, dim=-1
@@ -281,10 +293,32 @@ class AlgorithmLBC:
         with torch.no_grad():
             l2_distance = per_sample_sq.sqrt().mean()
 
+        temporal_loss = student_latent.new_zeros(())
+        if (
+            self.temporal_consistency_weight > 0.0
+            and self._previous_teacher_latent is not None
+            and self._previous_student_latent is not None
+            and self._temporal_valid is not None
+        ):
+            valid = self._temporal_valid
+            if valid.any():
+                teacher_delta = teacher_latent - self._previous_teacher_latent
+                student_delta = student_latent - self._previous_student_latent
+                temporal_per_sample = (student_delta - teacher_delta).pow(2).sum(dim=-1)
+                temporal_loss = temporal_per_sample[valid].mean()
+
+        self._previous_teacher_latent = teacher_latent.detach()
+        self._previous_student_latent = student_latent.detach()
+        self._temporal_valid = torch.ones(
+            student_latent.shape[0], dtype=torch.bool, device=student_latent.device
+        )
+        total_loss = mse_loss + self.temporal_consistency_weight * temporal_loss
+
         return {
-            "loss": mse_loss,
+            "loss": total_loss,
             "mse_loss": mse_loss,
             "l2_distance": l2_distance,
+            "temporal_loss": temporal_loss,
             "teacher_latent": teacher_latent.detach(),
             "student_latent": student_latent.detach(),
         }
@@ -351,6 +385,7 @@ class AlgorithmLBC:
         return {
             "mse_loss": mse_val,
             "l2_distance": l2_dist,
+            "temporal_loss": loss_dict["temporal_loss"].item(),
             "grad_norm": grad_norm.item(),
             "cos_sim": cos_sim,
             "student_std": student_std,
@@ -368,6 +403,23 @@ class AlgorithmLBC:
             done_ids = dones.nonzero(as_tuple=False).squeeze(-1)
             if done_ids.numel() > 0:
                 self.vision_encoder.reset_hidden_state_for_envs(done_ids)
+        if self._temporal_valid is not None:
+            done_mask = dones.bool().view(-1)
+            if done_mask.shape[0] == self._temporal_valid.shape[0]:
+                self._temporal_valid[done_mask] = False
+
+    def student_hidden_state_metrics(self) -> Dict[str, float]:
+        """Return recurrent-state norms for detecting long-horizon drift."""
+        if not hasattr(self.vision_encoder, "get_hidden_state"):
+            return {"lstm_hidden_norm": 0.0, "lstm_cell_norm": 0.0}
+        hidden = self.vision_encoder.get_hidden_state()
+        if hidden is None:
+            return {"lstm_hidden_norm": 0.0, "lstm_cell_norm": 0.0}
+        h, c = hidden
+        return {
+            "lstm_hidden_norm": h.norm(dim=-1).mean().item(),
+            "lstm_cell_norm": c.norm(dim=-1).mean().item(),
+        }
 
     def update_episode_stats(
         self,

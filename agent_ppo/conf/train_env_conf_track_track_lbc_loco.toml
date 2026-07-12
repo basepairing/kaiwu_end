@@ -2,7 +2,7 @@
 
 [env]
 num_envs = 64
-episode_length_s = 120.0
+episode_length_s = 180.0
 
 [env_conf]
 task_name = "Unitree-Go2-Velocity-Camera"
@@ -57,24 +57,67 @@ ang_vel_yaw = [0.0, 0.0]
 enabled = false
 
 [track_lbc_loco]
-learning_rate = 1.0e-4
-lr_min = 1.0e-5
+learning_rate = 3.0e-5
+lr_min = 3.0e-6
 max_iterations = 10000
 max_grad_norm = 1.0
+temporal_consistency_weight = 0.10
 # LBC iterations are much faster than PPO episodes. These values preserve the
 # teammate run's roughly 2-3 minute dashboard/checkpoint cadence without
 # exceeding the platform's two-saves-per-minute limit.
 log_interval = 20
 save_interval = 50
 save_time_interval_seconds = 180
-num_steps_per_env = 24
-# Frozen closed-loop evaluation: the camera student drives every environment,
-# while weights, optimizer and checkpoints remain unchanged.
-student_drive = true
-dagger_training = false
-dagger_start_ratio = 0.25
-dagger_end_ratio = 1.0
-dagger_ramp_iterations = 500
+num_steps_per_env = 64
+# Resume a complete Track-LBC checkpoint. Student ownership is sampled in
+# persistent 1-5 second blocks so the LSTM experiences genuine closed loops.
+student_drive = false
+dagger_training = true
+dagger_start_ratio = 0.15
+dagger_end_ratio = 0.85
+dagger_ramp_iterations = 1500
+dagger_min_block_steps = 50
+dagger_max_block_steps = 250
+
+[lbc_real_sensor_augmentation]
+enabled = true
+
+[lbc_real_sensor_augmentation.depth]
+# Base camera augmentation is still applied by nav_observation_utils. These
+# terms add temporally correlated failures observed in the real logs.
+pixel_dropout_prob = 0.02
+gaussian_noise_scale = 0.01
+block_occlusion_prob = 0.05
+block_height = [12, 48]
+block_width = [20, 96]
+stale_burst_start_prob = 0.008
+stale_burst_steps = [2, 8]
+zero_burst_start_prob = 0.001
+zero_burst_steps = [2, 6]
+
+[lbc_real_sensor_augmentation.uwb]
+bearing_noise_std_rad = 0.035
+distance_noise_std_m = 0.08
+stale_burst_start_prob = 0.006
+stale_burst_steps = [2, 10]
+jump_burst_start_prob = 0.002
+jump_burst_steps = [3, 15]
+jump_bearing_max_rad = 0.8
+jump_distance_max_m = 0.8
+dropout_burst_start_prob = 0.001
+dropout_burst_steps = [2, 8]
+
+[lbc_real_sensor_augmentation.uwb_command]
+# Match the real robot's outer UWB controller instead of distilling at a fixed
+# 0.8 m/s command that deployment never uses.
+enabled = true
+max_vx = 0.30
+max_vy = 0.00
+max_wz = 0.40
+yaw_kp = 0.80
+stop_distance = 0.35
+slow_distance = 1.00
+turn_in_place_angle_rad = 1.0472
 
 [camera.depth_camera]
 offset_pos = [0.486886, 0.024533, 0.079897]

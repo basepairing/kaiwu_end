@@ -25,6 +25,45 @@ from collections import deque
 import torch
 
 from agent_ppo.conf.conf import Config
+from agent_ppo.feature.lbc_sensor_augmentation import LBCSensorAugmenter
+
+
+class _PersistentDriveScheduler:
+    """Keep teacher/student ownership stable for multi-second DAgger blocks."""
+
+    def __init__(self, num_envs, device, min_steps=50, max_steps=250):
+        self.num_envs = int(num_envs)
+        self.device = torch.device(device)
+        self.min_steps = max(1, int(min_steps))
+        self.max_steps = max(self.min_steps, int(max_steps))
+        self.remaining = torch.zeros(
+            self.num_envs, dtype=torch.long, device=self.device
+        )
+        self.student = torch.zeros(
+            self.num_envs, dtype=torch.bool, device=self.device
+        )
+
+    def sample(self, ratio):
+        expired = self.remaining <= 0
+        count = int(expired.sum().item())
+        if count:
+            self.student[expired] = (
+                torch.rand(count, device=self.device) < float(ratio)
+            )
+            self.remaining[expired] = torch.randint(
+                self.min_steps,
+                self.max_steps + 1,
+                (count,),
+                device=self.device,
+            )
+        self.remaining -= 1
+        return self.student.unsqueeze(1)
+
+    def reset(self, dones):
+        mask = dones.bool().view(-1)
+        if mask.any():
+            self.remaining[mask] = 0
+            self.student[mask] = False
 
 
 def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
@@ -60,12 +99,25 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     dagger_ramp_iterations = max(
         1, int(lbc_conf.get("dagger_ramp_iterations", 500))
     )
+    dagger_min_block_steps = max(
+        1, int(lbc_conf.get("dagger_min_block_steps", 50))
+    )
+    dagger_max_block_steps = max(
+        dagger_min_block_steps,
+        int(lbc_conf.get("dagger_max_block_steps", 250)),
+    )
     training_enabled = not student_drive or dagger_training
     if student_drive and not getattr(algorithm, "student_checkpoint_loaded", False):
         raise RuntimeError(
             "[LBC] student_drive=true requires a Track-LBC student checkpoint. "
             "Select model.ckpt-track-lbc-loco-* (or its model.ckpt-* alias), "
             "not the original TrackNav teacher checkpoint."
+        )
+    if dagger_training and not getattr(algorithm, "student_checkpoint_loaded", False):
+        raise RuntimeError(
+            "[LBC] dagger_training=true is resume-only and requires a complete "
+            "Track-LBC student checkpoint. Select the teammate's trained "
+            "model.ckpt-track-lbc-loco-* model as the platform preload."
         )
 
     # LR override：toml 优先于 conf.py 的 stage.lr。
@@ -80,6 +132,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             f"[LBC] toml override learning_rate: stage.lr={stage.lr} -> {override_lr}"
         )
     lr_min = float(lbc_conf.get("lr_min", getattr(stage, "lr_min", 1e-5)))
+    temporal_consistency_weight = max(
+        0.0, float(lbc_conf.get("temporal_consistency_weight", 0.0))
+    )
+    algorithm.configure_temporal_consistency(temporal_consistency_weight)
 
     lr_scheduler = None
     if training_enabled:
@@ -99,6 +155,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"dagger_training={dagger_training}, "
         f"dagger_ratio={dagger_start_ratio:.2f}->{dagger_end_ratio:.2f}/"
         f"{dagger_ramp_iterations}iter, "
+        f"dagger_blocks={dagger_min_block_steps}-{dagger_max_block_steps}steps, "
+        f"temporal_weight={temporal_consistency_weight:.3f}, "
         f"init_lr={algorithm.optimizer.param_groups[0]['lr']:.2e}, "
         f"lr_scheduler={f'cosine(eta_min={lr_min:.0e})' if lr_scheduler else 'none'}"
     )
@@ -109,6 +167,21 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         raise RuntimeError("[LBC] env.reset returned None, check env configuration.")
     obs, _critic_obs = data
     obs = torch.as_tensor(obs).to(agent.device)
+
+    sensor_augmenter = LBCSensorAugmenter(
+        usr_conf.get("lbc_real_sensor_augmentation", {}),
+        stage,
+        agent.num_envs,
+        agent.device,
+    )
+    sensor_augmenter.reset()
+    obs, initial_aug_metrics = sensor_augmenter.apply(obs)
+    drive_scheduler = _PersistentDriveScheduler(
+        agent.num_envs,
+        agent.device,
+        dagger_min_block_steps,
+        dagger_max_block_steps,
+    )
 
     # 初始化 LSTM 隐状态
     if hasattr(algorithm.vision_encoder, "reset_hidden_state"):
@@ -124,11 +197,29 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "grad_norm": deque(maxlen=log_interval),
         "mse_loss": deque(maxlen=log_interval),
         "l2_distance": deque(maxlen=log_interval),
+        "temporal_loss": deque(maxlen=log_interval),
         "cos_sim": deque(maxlen=log_interval),
         "student_std": deque(maxlen=log_interval),
         "teacher_std": deque(maxlen=log_interval),
         "student_drive_ratio": deque(maxlen=log_interval),
+        "depth_stale_ratio": deque(maxlen=log_interval),
+        "depth_zero_ratio": deque(maxlen=log_interval),
+        "depth_block_ratio": deque(maxlen=log_interval),
+        "depth_invalid_ratio": deque(maxlen=log_interval),
+        "uwb_stale_ratio": deque(maxlen=log_interval),
+        "uwb_jump_ratio": deque(maxlen=log_interval),
+        "uwb_dropout_ratio": deque(maxlen=log_interval),
+        "uwb_cmd_vx": deque(maxlen=log_interval),
+        "uwb_cmd_abs_wz": deque(maxlen=log_interval),
+        "lstm_hidden_norm": deque(maxlen=log_interval),
+        "lstm_cell_norm": deque(maxlen=log_interval),
+        "student_action_abs": deque(maxlen=log_interval),
+        "student_action_max": deque(maxlen=log_interval),
+        "teacher_action_abs": deque(maxlen=log_interval),
     }
+    for key, value in initial_aug_metrics.items():
+        if key in metric_windows:
+            metric_windows[key].append(value)
 
     loop_start = time.time()
     last_save_iter = 0
@@ -165,6 +256,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 student_drive=student_drive,
                 dagger_training=dagger_training,
                 student_drive_ratio=student_drive_ratio,
+                drive_scheduler=drive_scheduler,
+                sensor_augmenter=sensor_augmenter,
             )
             for key, window in metric_windows.items():
                 if key in step_metrics:
@@ -185,11 +278,28 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
             mean_mse = _avg(metric_windows["mse_loss"])
             mean_l2 = _avg(metric_windows["l2_distance"])
+            mean_temporal = _avg(metric_windows["temporal_loss"])
             mean_cos = _avg(metric_windows["cos_sim"])
             mean_s_std = _avg(metric_windows["student_std"])
             mean_t_std = _avg(metric_windows["teacher_std"])
             mean_grad = _avg(metric_windows["grad_norm"])
             mean_drive_ratio = _avg(metric_windows["student_drive_ratio"])
+            mean_depth_stale = _avg(metric_windows["depth_stale_ratio"])
+            mean_depth_zero = _avg(metric_windows["depth_zero_ratio"])
+            mean_depth_block = _avg(metric_windows["depth_block_ratio"])
+            mean_depth_invalid = _avg(metric_windows["depth_invalid_ratio"])
+            mean_uwb_jump = _avg(metric_windows["uwb_jump_ratio"])
+            mean_uwb_stale = _avg(metric_windows["uwb_stale_ratio"])
+            mean_uwb_dropout = _avg(metric_windows["uwb_dropout_ratio"])
+            mean_cmd_vx = _avg(metric_windows["uwb_cmd_vx"])
+            mean_cmd_abs_wz = _avg(metric_windows["uwb_cmd_abs_wz"])
+            mean_hidden_norm = _avg(metric_windows["lstm_hidden_norm"])
+            mean_cell_norm = _avg(metric_windows["lstm_cell_norm"])
+            mean_student_action = _avg(metric_windows["student_action_abs"])
+            max_student_action = max(
+                metric_windows["student_action_max"], default=0.0
+            )
+            mean_teacher_action = _avg(metric_windows["teacher_action_abs"])
             # angle_deg: 学生/教师 latent 的夹角（度）。两侧均 L2-normed，
             # 故 mse ≡ 2(1-cos)，真正可读指标是角度，越小越贴合。
             angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, mean_cos))))
@@ -198,9 +308,19 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"global_iter={global_iteration+1}  "
                 f"angle={angle_deg:.2f}deg  cos={mean_cos:.4f}  "
                 f"mse={mean_mse:.5f}  l2={mean_l2:.4f}  "
+                f"temporal={mean_temporal:.5f}  "
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
                 f"student_drive_ratio={mean_drive_ratio:.3f}  "
+                f"depth_invalid={mean_depth_invalid:.3f} "
+                f"depth_stale={mean_depth_stale:.3f} depth_zero={mean_depth_zero:.3f} "
+                f"depth_block={mean_depth_block:.3f}  "
+                f"uwb_jump={mean_uwb_jump:.3f} uwb_stale={mean_uwb_stale:.3f} "
+                f"uwb_drop={mean_uwb_dropout:.3f}  "
+                f"cmd_vx={mean_cmd_vx:.3f} cmd_abs_wz={mean_cmd_abs_wz:.3f}  "
+                f"lstm_h={mean_hidden_norm:.3f} lstm_c={mean_cell_norm:.3f}  "
+                f"action_s/t={mean_student_action:.3f}/{mean_teacher_action:.3f} "
+                f"action_s_max={max_student_action:.3f}  "
                 f"total_steps={algorithm.total_steps}  iter_time={dt:.2f}s"
             )
             if monitor is not None:
@@ -213,11 +333,26 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_cos_sim": mean_cos,
                                 "lbc_distill_loss": mean_mse,
                                 "lbc_l2_distance": mean_l2,
+                                "lbc_temporal_loss": mean_temporal,
                                 "lbc_student_std": mean_s_std,
                                 "lbc_teacher_std": mean_t_std,
                                 "lbc_grad_norm": mean_grad,
                                 "lbc_total_steps": algorithm.total_steps,
                                 "lbc_student_drive": mean_drive_ratio,
+                                "lbc_depth_invalid": mean_depth_invalid,
+                                "lbc_depth_stale": mean_depth_stale,
+                                "lbc_depth_zero": mean_depth_zero,
+                                "lbc_depth_block": mean_depth_block,
+                                "lbc_uwb_jump": mean_uwb_jump,
+                                "lbc_uwb_stale": mean_uwb_stale,
+                                "lbc_uwb_dropout": mean_uwb_dropout,
+                                "lbc_uwb_cmd_vx": mean_cmd_vx,
+                                "lbc_uwb_cmd_abs_wz": mean_cmd_abs_wz,
+                                "lbc_lstm_hidden_norm": mean_hidden_norm,
+                                "lbc_lstm_cell_norm": mean_cell_norm,
+                                "lbc_student_action_abs": mean_student_action,
+                                "lbc_student_action_max": max_student_action,
+                                "lbc_teacher_action_abs": mean_teacher_action,
                             }
                         }
                     )
@@ -263,6 +398,8 @@ def _lbc_step(
     student_drive=False,
     dagger_training=False,
     student_drive_ratio=1.0,
+    drive_scheduler=None,
+    sensor_augmenter=None,
 ):
     """LBC 单步。按 student_drive 分发教师/学生驱动 env，update 返回 metrics。"""
     device = agent.device
@@ -273,21 +410,29 @@ def _lbc_step(
             algorithm.update_dagger_step(obs)
         )
         use_student = (
-            torch.rand(student_actions.shape[0], 1, device=device)
+            drive_scheduler.sample(student_drive_ratio)
+            if drive_scheduler is not None
+            else torch.rand(student_actions.shape[0], 1, device=device)
             < student_drive_ratio
         )
         actions = torch.where(use_student, student_actions, teacher_actions)
         step_metrics["student_drive_ratio"] = use_student.float().mean().item()
+        step_metrics["student_action_abs"] = student_actions.abs().mean().item()
+        step_metrics["student_action_max"] = student_actions.abs().max().item()
+        step_metrics["teacher_action_abs"] = teacher_actions.abs().mean().item()
         agent.learn(list_sample_data=None)
     elif student_drive:
         # One student forward supplies both the action and metrics, so the LSTM
         # hidden state advances exactly once per environment frame.
         actions, step_metrics = algorithm.evaluate_student_step(obs)
         step_metrics["student_drive_ratio"] = 1.0
+        step_metrics["student_action_abs"] = actions.abs().mean().item()
+        step_metrics["student_action_max"] = actions.abs().max().item()
     else:
         actions = algorithm.act_teacher(obs)
         step_metrics = algorithm.update(obs)
         step_metrics["student_drive_ratio"] = 0.0
+        step_metrics["teacher_action_abs"] = actions.abs().mean().item()
         agent.learn(list_sample_data=None)
     actions_clipped = torch.clip(actions, -6.0, 6.0).to(device)
 
@@ -306,5 +451,15 @@ def _lbc_step(
     )
     if dones.any():
         algorithm.reset_student_hidden_states(dones)
+
+    if drive_scheduler is not None:
+        drive_scheduler.reset(dones)
+    if sensor_augmenter is not None:
+        sensor_augmenter.reset(dones)
+        next_obs, aug_metrics = sensor_augmenter.apply(next_obs)
+        step_metrics.update(aug_metrics)
+
+    hidden_metrics = algorithm.student_hidden_state_metrics()
+    step_metrics.update(hidden_metrics)
 
     return next_obs, step_metrics

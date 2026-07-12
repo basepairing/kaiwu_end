@@ -390,6 +390,10 @@ def build_monitor():
             .add_metric(metrics_name="lbc_l2_distance",
                         expr="avg(lbc_l2_distance{})")
             .end_panel()
+        .add_panel(name="时序一致性损失", name_en="lbc_temporal_loss", type="line")
+            .add_metric(metrics_name="lbc_temporal_loss",
+                        expr="avg(lbc_temporal_loss{})")
+            .end_panel()
         .add_panel(name="学生教师特征波动", name_en="lbc_latent_std", type="line")
             .add_metric(metrics_name="lbc_student_std",
                         expr="avg(lbc_student_std{})")
@@ -403,6 +407,44 @@ def build_monitor():
         .add_panel(name="学生驱动状态", name_en="lbc_student_drive", type="line")
             .add_metric(metrics_name="lbc_student_drive",
                         expr="avg(lbc_student_drive{})")
+            .end_panel()
+        .add_panel(name="深度时序扰动", name_en="lbc_depth_temporal_aug", type="line")
+            .add_metric(metrics_name="lbc_depth_invalid",
+                        expr="avg(lbc_depth_invalid{})")
+            .add_metric(metrics_name="lbc_depth_stale",
+                        expr="avg(lbc_depth_stale{})")
+            .add_metric(metrics_name="lbc_depth_zero",
+                        expr="avg(lbc_depth_zero{})")
+            .add_metric(metrics_name="lbc_depth_block",
+                        expr="avg(lbc_depth_block{})")
+            .end_panel()
+        .add_panel(name="UWB时序扰动", name_en="lbc_uwb_temporal_aug", type="line")
+            .add_metric(metrics_name="lbc_uwb_jump",
+                        expr="avg(lbc_uwb_jump{})")
+            .add_metric(metrics_name="lbc_uwb_stale",
+                        expr="avg(lbc_uwb_stale{})")
+            .add_metric(metrics_name="lbc_uwb_dropout",
+                        expr="avg(lbc_uwb_dropout{})")
+            .end_panel()
+        .add_panel(name="UWB训练命令", name_en="lbc_uwb_command", type="line")
+            .add_metric(metrics_name="lbc_uwb_cmd_vx",
+                        expr="avg(lbc_uwb_cmd_vx{})")
+            .add_metric(metrics_name="lbc_uwb_cmd_abs_wz",
+                        expr="avg(lbc_uwb_cmd_abs_wz{})")
+            .end_panel()
+        .add_panel(name="LSTM状态范数", name_en="lbc_lstm_state_norm", type="line")
+            .add_metric(metrics_name="lbc_lstm_hidden_norm",
+                        expr="avg(lbc_lstm_hidden_norm{})")
+            .add_metric(metrics_name="lbc_lstm_cell_norm",
+                        expr="avg(lbc_lstm_cell_norm{})")
+            .end_panel()
+        .add_panel(name="学生教师动作幅度", name_en="lbc_action_magnitude", type="line")
+            .add_metric(metrics_name="lbc_student_action_abs",
+                        expr="avg(lbc_student_action_abs{})")
+            .add_metric(metrics_name="lbc_teacher_action_abs",
+                        expr="avg(lbc_teacher_action_abs{})")
+            .add_metric(metrics_name="lbc_student_action_max",
+                        expr="max(lbc_student_action_max{})")
             .end_panel()
         .end_group()
         .build()
