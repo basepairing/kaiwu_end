@@ -64,6 +64,11 @@ class StageConfig:
     # --- Training hyperparameters
     # 训练超参数 ---
     lr = 3e-4
+    min_learning_rate = 1e-5
+    max_learning_rate = 3e-4
+    entropy_coef = 0.005
+    desired_kl = 0.01
+    schedule = "adaptive"
     num_learning_epochs = 5
     num_mini_batches = 4
     num_steps_per_env = 48
@@ -118,8 +123,7 @@ class LocomotionConfig(StageConfig):
     name = "locomotion"
     task_type = "standard"
     algorithm = "ppo"
-    # Use the platform-compatible filename model.ckpt-{id}.pkl.
-    ckpt_name = ""
+    ckpt_name = "model.ckpt-locomotion"
     critic_use_encoder = True
 
 
@@ -195,13 +199,13 @@ class Config:
     设置 ``Config.CURRENT`` 为某个 StageConfig 子类，然后通过
     ``Config.CURRENT.lr``、``Config.CURRENT.num_mini_batches`` 等读取超参数。
 
-    Auto stage inference (based on TOML env_conf.task_name):
-        task_name = "Unitree-Go2-Velocity"        + mode=standard -> LocomotionConfig
-        task_name = "Unitree-Go2-Velocity-Camera" + mode=standard -> LBCLocoConfig
+    Training and evaluation both use the explicitly selected ``CURRENT`` stage.
+    The platform evaluation task may include a camera even when evaluating a
+    locomotion teacher, so ``task_name`` must not silently change the model type.
     """
 
-    # Default stage; can be overridden by TOML env_conf.task_name during eval.
-    # 默认阶段；eval 时可由 TOML env_conf.task_name 覆盖。
+    # Explicit stage selector for both training and evaluation.
+    # 训练和评估均显式使用该阶段，避免测试环境名称误改模型结构。
     CURRENT = LocomotionConfig
 
     @staticmethod
@@ -254,19 +258,12 @@ class Config:
             usr_conf["env"]["num_envs"] = 1
             logger.info("KAIWU_TRAIN_TEST detected, set num_envs to 1")
 
-        # Eval-time stage override: infer stage from task_name and terrain mode.
-        # 评估时按 task_name + terrain mode 推断 stage，覆盖 conf.py 顶部的 CURRENT，
-        # 从而同一份代码可在平台上自动识别 loco / lbc_loco 两条评估路径。
         if is_eval:
-            inferred = _infer_stage_from_task_name(usr_conf, logger)
-            if inferred is not None and inferred is not stage:
-                logger.info(
-                    f"[eval] Override Config.CURRENT: {stage.name} -> {inferred.name} "
-                    f"(inferred from TOML task_name)"
-                )
-                Config.CURRENT = inferred
-                stage = inferred
-                task_type = stage.task_type
+            task_name = usr_conf.get("env_conf", {}).get("task_name", "")
+            logger.info(
+                f"[eval] Keep explicit stage '{stage.name}' for task "
+                f"'{task_name}'; task_name does not select the checkpoint type"
+            )
 
         logger.info(f"Stage: {stage.name}, task_type: {task_type}, model: {stage.model_class}")
 

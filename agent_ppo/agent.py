@@ -155,6 +155,11 @@ class Agent(BaseAgent):
             logger=self.logger,
             monitor=self.monitor,
             learning_rate=stage.lr,
+            min_learning_rate=stage.min_learning_rate,
+            max_learning_rate=stage.max_learning_rate,
+            entropy_coef=stage.entropy_coef,
+            desired_kl=stage.desired_kl,
+            schedule=stage.schedule,
             num_mini_batches=stage.num_mini_batches,
             num_learning_epochs=stage.num_learning_epochs,
         )
@@ -341,6 +346,12 @@ class Agent(BaseAgent):
             self.logger.info(
                 f"save model {model_file_path} successfully, size={file_size} bytes"
             )
+            if self.stage.name == "locomotion":
+                platform_alias = os.path.join(path, f"model.ckpt-{str(id)}.pkl")
+                torch.save(self.model.state_dict(), platform_alias)
+                self.logger.info(
+                    f"save platform alias {platform_alias} successfully"
+                )
 
         # Side model: 训练 lbc_loco 时同时落一份 locomotion 形态的 ckpt。
         # 将冻结的 teacher_encoder + teacher_actor 重组为 encoder.*/actor.* 命名，
@@ -400,14 +411,15 @@ class Agent(BaseAgent):
     def _load_flat(self, path, id):
         """Load single-model checkpoint."""
         ckpt_name = getattr(self.stage, "ckpt_name", "") or ""
+        candidates = []
         if ckpt_name:
-            model_file_path = os.path.join(path, f"{ckpt_name}-{str(id)}.pkl")
-        else:
-            model_file_path = os.path.join(path, f"model.ckpt-{str(id)}.pkl")
+            candidates.append(os.path.join(path, f"{ckpt_name}-{str(id)}.pkl"))
+        candidates.append(os.path.join(path, f"model.ckpt-{str(id)}.pkl"))
+        model_file_path = next((p for p in candidates if os.path.exists(p)), None)
 
-        if not os.path.exists(model_file_path):
+        if model_file_path is None:
             raise FileNotFoundError(
-                f"No flat checkpoint found: {model_file_path}"
+                f"No flat checkpoint found, tried: {candidates}"
             )
         if self.cur_model_name == model_file_path:
             self.logger.info(f"current model is {model_file_path}, so skip load model")

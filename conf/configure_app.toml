@@ -52,7 +52,7 @@ model_file_sync_per_minutes = 1
 
 # he number of model updates pushed per learner iteration, and the maximum number of updates each actor can fetch at once (cap: 50).
 # Learner每次推送模型参数文件，以及Actor每次获取模型参数文件的数量（上限：50）
-modelpool_max_save_model_count = 1
+modelpool_max_save_model_count = 20
 
 # Whether to enable the preload model function. If enabled (true), the model specified by preload_model_id will be loaded as the initial model in the preload_model_dir directory; if disabled (false), no preloading will be performed.
 # 是否启用预加载模型功能，若开启(true)，将在preload_model_dir目录下加载由preload_model_id指定的模型作为初始模型；若关闭(false)，则不进行预加载。

@@ -38,6 +38,8 @@ class AlgorithmPPO:
         value_loss_coef: float = 1.0,
         entropy_coef: float = 0.01,
         learning_rate: float = 1e-3,
+        min_learning_rate: float = 1e-5,
+        max_learning_rate: float = 1e-3,
         max_grad_norm: float = 1.0,
         use_clipped_value_loss: bool = True,
         normalize_value_loss: bool = True,
@@ -103,6 +105,8 @@ class AlgorithmPPO:
         self.value_loss_coef = value_loss_coef
         self.entropy_coef = entropy_coef
         self.learning_rate = learning_rate
+        self.min_learning_rate = min_learning_rate
+        self.max_learning_rate = max(max_learning_rate, min_learning_rate)
         self.max_grad_norm = max_grad_norm
         self.use_clipped_value_loss = use_clipped_value_loss
         self.normalize_value_loss = normalize_value_loss
@@ -384,9 +388,9 @@ class AlgorithmPPO:
             kl_mean = torch.mean(kl)
 
             if kl_mean > self.desired_kl * 2.0:
-                self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+                self.learning_rate = max(self.min_learning_rate, self.learning_rate / 1.5)
             elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+                self.learning_rate = min(self.max_learning_rate, self.learning_rate * 1.5)
 
             for param_group in self.optimizer.param_groups:
                 param_group["lr"] = self.learning_rate
@@ -448,11 +452,16 @@ class AlgorithmPPO:
         """
         now = time.time()
         if now - self.last_report_monitor_time >= 60:
+            entropy_term = -self.entropy_coef * mean_entropy_loss
             monitor_data = {
                 "policy_loss": mean_surrogate_loss,
                 "value_loss": mean_value_loss,
-                "entropy_loss": mean_entropy_loss,
-                "total_loss": mean_surrogate_loss + mean_value_loss + mean_entropy_loss,
+                "entropy_loss": entropy_term,
+                "total_loss": (
+                    mean_surrogate_loss
+                    + self.value_loss_coef * mean_value_loss
+                    + entropy_term
+                ),
                 "learning_rate": self.learning_rate,
             }
             if self.monitor:
