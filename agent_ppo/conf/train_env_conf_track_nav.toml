@@ -55,12 +55,12 @@ pos = [0.0, 0.0, 0.35] # 初始机身位置；z=0.35 米，避免出生太低或
 resampling_time = [2.5, 4.0] # 官方命令重采样间隔；这里每 2.5-4.0 秒换一次。
 
 [commands.limit] # 官方速度命令限制。
-lin_vel_x = [0.0, 0.8] # x 前进速度命令上限；官方限制最大 0.8。
+lin_vel_x = [0.0, 0.3] # 真机低速训练上限；让策略在训练中适应 0.3m/s，而非部署时硬裁剪。
 lin_vel_y = [-0.3, 0.3] # y 横向速度命令限制；保留官方范围。
-ang_vel_z = [-1.5, 1.5] # yaw 角速度命令限制；保留官方转向范围。
+ang_vel_z = [-0.4, 0.4] # 与真机 UWB 控制器的 yaw 命令上限一致。
 
 [commands.ranges] # 实际训练采样的命令范围。
-lin_vel_x = [0.8, 0.8] # 固定发 0.8m/s 前进命令，让速度锚点稳定。
+lin_vel_x = [0.20, 0.30] # 在真机安全速度内随机采样，避免策略只适应单一速度。
 lin_vel_y = [0.0, 0.0] # 固定不发横移命令，避免学螃蟹步。
 ang_vel_yaw = [0.0, 0.0] # 固定不发原地转向命令，转向主要靠目标/墙奖励学。
 
@@ -69,10 +69,10 @@ enabled = false # 关闭手写导航器；当前要求纯 RL 学 Track。
 
 [rl_navigation] # PPO workflow 里的阶段速度锚点配置。
 phase_command_enabled = true # 开启阶段速度锚点，会覆盖 obs/command 里的前进速度锚点。
-pre_maze_lin_vel_x = [0.8, 0.8] # 进入迷宫前的默认前进速度锚点。
-slope_lin_vel_x = [0.8, 0.8] # 坡面阶段速度锚点；当前和官方上限一致。
-stairs_lin_vel_x = [0.8, 0.8] # 楼梯阶段速度锚点；当前不再额外降速。
-maze_lin_vel_x = [0.8, 0.8] # 迷宫阶段速度锚点；当前仍要求保持前进压力。
+pre_maze_lin_vel_x = [0.25, 0.30] # 开阔路段保持低速前进。
+slope_lin_vel_x = [0.20, 0.28] # 坡面降低速度，减少姿态冲击。
+stairs_lin_vel_x = [0.16, 0.24] # 台阶使用更保守的速度锚点。
+maze_lin_vel_x = [0.12, 0.22] # 迷宫近障碍区域进一步降速。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
 terrain_phase_speed_enabled = true # 开启地形识别后可给坡/楼梯/平地不同速度锚点。
@@ -87,7 +87,7 @@ terrain_stair_delta_threshold = 0.10 # 楼梯高度变化最小阈值。
 terrain_stair_second_diff_threshold = 0.055 # 楼梯二阶高度差阈值；用于识别一阶一阶的台阶。
 terrain_slope_sign_consistency_threshold = 0.55 # 坡面高度变化方向一致性阈值；越高越像连续坡。
 eval_command_override = true # 评估时也强制使用稳定速度命令，避免被平台随机命令干扰。
-eval_command = [0.8, 0.0, 0.0] # 评估时给 policy 看到的命令：向前 0.8，不横移，不转向。
+eval_command = [0.3, 0.0, 0.0] # 评估与真机上限一致，避免评估仍诱导高速动作。
 
 # -----------------------------------------------------------------------------
 # Locomotion preservation
@@ -96,18 +96,18 @@ eval_command = [0.8, 0.0, 0.0] # 评估时给 policy 看到的命令：向前 0.
 [rewards.track_lin_vel_xy] # 线速度跟随奖励：让实际 vx/vy 靠近命令速度。
 weight = 1.25 # 权重中等；保留速度主线，但不压过姿态/电量评分拟合。
 [rewards.track_lin_vel_xy.params] # 线速度跟随参数。
-std = 0.22 # 速度误差容忍度；越小越严格追踪 0.8。
+std = 0.15 # 低速目标下收紧跟踪误差，重点学稳而不是追求高速。
 command_name = "base_velocity" # 使用 Isaac Lab 的 base_velocity 命令。
 
 [rewards.command_speed_advantage] # 前进速度优势奖励：低于命令惩罚，高于命令小幅奖励。
-weight = 1.80 # 权重较高；防止模型为了姿态/省电变慢。
+weight = 0.0 # 关闭超命令速度奖励，避免策略主动冲过 0.3m/s。
 [rewards.command_speed_advantage.params] # 前进速度优势参数。
 command_name = "base_velocity" # 使用 base_velocity 里的 x 速度命令。
 deadband = 0.00 # 速度差没有死区；低一点就会被看见。
 surplus_scale = 0.35 # 超过命令速度后的奖励缩放；越小越容易给满奖励。
 lag_scale = 0.75 # 低于命令速度后的惩罚缩放；越大惩罚越温和。
 max_surplus = 1.00 # 超速奖励最多计算 1.0m/s 的优势，防止无限冲刺。
-max_lag = 0.80 # 落后惩罚最多计算 0.8m/s。
+max_lag = 0.30 # 与新的最大前进速度一致。
 lag_penalty_scale = 1.25 # 低速惩罚倍率；大于 1 表示低速比超速更不划算。
 min_command = 0.10 # 命令速度超过 0.1 才启用此项。
 
@@ -124,7 +124,7 @@ weight = -0.35 # 惩罚身体上下乱跳；已降权，避免完全压制上楼
 weight = -0.35 # 惩罚机身横滚/俯仰抖动；已降权，避免和 pose_score_formula 重复太重。
 
 [rewards.joint_acc] # 关节加速度惩罚。
-weight = -4.0e-7 # 抑制关节快速抽动；权重很小，只做平滑辅助。
+weight = -1.2e-6 # 加强关节加速度约束，降低快速抽动。
 
 [rewards.energy] # 原始能耗惩罚。
 weight = -7.0e-5 # 直接惩罚 torque*joint_vel；已降权，主能耗信号交给 energy_score_formula。
@@ -144,10 +144,28 @@ weight = -0.25 # 保持合理高度；已降权，避免把狗压成保守慢走
 target_height = 0.38 # 目标机身高度 0.38m，接近 Go2 标准站姿。
 
 [rewards.action_rate] # 动作一阶变化惩罚。
-weight = -0.014 # 防止 action 每步突变；轻量平滑。
+weight = -0.030 # 加强动作一阶变化约束。
 
 [rewards.action_smoothness] # 动作二阶变化惩罚。
-weight = -0.016 # 防止动作高频抖动；轻量平滑。
+weight = -0.024 # 加强动作二阶平滑约束。
+
+[rewards.action_delta_limit] # 超过期望单步关节动作变化时才惩罚。
+weight = -0.35
+[rewards.action_delta_limit.params]
+max_delta = 0.18 # 归一化 action 的单步软上限，不在部署端硬裁剪。
+
+[rewards.base_speed_limit] # 实际机身速度超过真机目标时惩罚。
+weight = -5.0
+[rewards.base_speed_limit.params]
+max_forward_speed = 0.30
+max_lateral_speed = 0.12
+max_yaw_rate = 0.50 # 限制实际机身转速，防止小命令产生高速原地旋转。
+
+[rewards.tilt_limit] # 超过安全侧倾角后快速惩罚，重点抑制转向侧翻。
+weight = -12.0
+[rewards.tilt_limit.params]
+max_roll_rad = 0.30 # 约 17 度，严格限制转向时的侧倾。
+max_pitch_rad = 0.55 # 约 32 度，为正常上下坡和台阶保留俯仰空间。
 
 [rewards.undesired_contacts] # 非期望身体接触惩罚。
 weight = -0.18 # 大腿/身体等不该碰地时扣分；辅助安全项。
@@ -209,7 +227,7 @@ weight = -0.10 # 脚接触地面还横向滑动会扣分；轻量防打滑。
 weight = -0.04 # 脚撞台阶/墙会扣分；权重很低，避免太保守。
 
 [rewards.dof_vel] # 关节速度惩罚。
-weight = -1.2e-4 # 抑制关节速度过大；轻量保护电量和姿态。
+weight = -3.0e-4 # 进一步抑制关节高速运动，缩小真机冲击。
 
 [rewards.base_lateral_vel] # 侧向速度误差惩罚。
 weight = -0.16 # 当前 vy 命令为 0，所以主要惩罚侧滑/螃蟹步。
@@ -257,7 +275,7 @@ posture_weight = 0.55 # 综合引导中姿态比例；当前更偏向姿态评�
 [rewards.forward_heading_velocity] # 朝自身前方移动奖励。
 weight = 0.42 # 轻量鼓励头朝前走；已降权，避免低速前进奖励压住主速度。
 [rewards.forward_heading_velocity.params] # 朝前移动参数。
-target_speed = 0.58 # 达到 0.58m/s 左右即可获得较多此项奖励。
+target_speed = 0.30 # 前进奖励在真机最大速度处封顶。
 max_reward = 1.0 # 此项单步奖励上限。
 
 [rewards.backward_penalty] # 后退惩罚。
@@ -273,7 +291,7 @@ std = 0.75 # 目标方向误差容忍度；越小越要求正对目标。
 [rewards.goal_velocity_projection] # 朝目标方向的速度投影奖励。
 weight = 2.20 # 重要导航速度奖励；鼓励实际速度朝终点方向。
 [rewards.goal_velocity_projection.params] # 目标速度投影参数。
-max_speed = 0.80 # 投影速度按 0.8m/s 封顶，和官方速度锚点一致。
+max_speed = 0.30 # 目标方向速度奖励不再鼓励超过真机上限。
 
 [rewards.goal_backtrack_penalty] # 远离目标惩罚。
 weight = -2.0 # 距离目标越来越远会扣分。

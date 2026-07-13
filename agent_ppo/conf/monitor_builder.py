@@ -386,6 +386,18 @@ def build_monitor():
             .add_metric(metrics_name="lbc_distill_loss",
                         expr="avg(lbc_distill_loss{})")
             .end_panel()
+        .add_panel(name="加权蒸馏总损失", name_en="lbc_total_loss", type="line")
+            .add_metric(metrics_name="lbc_total_loss",
+                        expr="avg(lbc_total_loss{})")
+            .end_panel()
+        .add_panel(name="动作蒸馏误差", name_en="lbc_action_mse", type="line")
+            .add_metric(metrics_name="lbc_action_mse",
+                        expr="avg(lbc_action_mse{})")
+            .end_panel()
+        .add_panel(name="特征方向损失", name_en="lbc_cosine_loss", type="line")
+            .add_metric(metrics_name="lbc_cosine_loss",
+                        expr="avg(lbc_cosine_loss{})")
+            .end_panel()
         .add_panel(name="特征距离", name_en="lbc_l2_distance", type="line")
             .add_metric(metrics_name="lbc_l2_distance",
                         expr="avg(lbc_l2_distance{})")

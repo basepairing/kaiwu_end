@@ -57,11 +57,13 @@ ang_vel_yaw = [0.0, 0.0]
 enabled = false
 
 [track_lbc_loco]
-learning_rate = 3.0e-5
-lr_min = 3.0e-6
+learning_rate = 1.0e-4
+lr_min = 1.0e-5
 max_iterations = 10000
 max_grad_norm = 1.0
-temporal_consistency_weight = 0.10
+action_consistency_weight = 2.0
+latent_cosine_weight = 0.25
+temporal_consistency_weight = 0.05
 # LBC iterations are much faster than PPO episodes. These values preserve the
 # teammate run's roughly 2-3 minute dashboard/checkpoint cadence without
 # exceeding the platform's two-saves-per-minute limit.
@@ -69,42 +71,43 @@ log_interval = 20
 save_interval = 50
 save_time_interval_seconds = 180
 num_steps_per_env = 64
-# Resume a complete Track-LBC checkpoint. Student ownership is sampled in
-# persistent 1-5 second blocks so the LSTM experiences genuine closed loops.
+# A fresh student first learns entirely on teacher-driven trajectories, then
+# receives progressively longer closed-loop ownership through DAgger.
 student_drive = false
 dagger_training = true
-dagger_start_ratio = 0.15
-dagger_end_ratio = 0.85
-dagger_ramp_iterations = 1500
-dagger_min_block_steps = 50
-dagger_max_block_steps = 250
+dagger_warmup_iterations = 100
+dagger_start_ratio = 0.0
+dagger_end_ratio = 1.0
+dagger_ramp_iterations = 900
+dagger_min_block_steps = 25
+dagger_max_block_steps = 150
 
 [lbc_real_sensor_augmentation]
 enabled = true
 
 [lbc_real_sensor_augmentation.depth]
-# Base camera augmentation is still applied by nav_observation_utils. These
-# terms add temporally correlated failures observed in the real logs.
-pixel_dropout_prob = 0.02
-gaussian_noise_scale = 0.01
-block_occlusion_prob = 0.05
+# First learn the clean camera-to-action mapping strongly. Real-sensor burst
+# augmentation belongs in a later resume run after closed-loop convergence.
+pixel_dropout_prob = 0.0
+gaussian_noise_scale = 0.0
+block_occlusion_prob = 0.0
 block_height = [12, 48]
 block_width = [20, 96]
-stale_burst_start_prob = 0.008
+stale_burst_start_prob = 0.0
 stale_burst_steps = [2, 8]
-zero_burst_start_prob = 0.001
+zero_burst_start_prob = 0.0
 zero_burst_steps = [2, 6]
 
 [lbc_real_sensor_augmentation.uwb]
-bearing_noise_std_rad = 0.035
-distance_noise_std_m = 0.08
-stale_burst_start_prob = 0.006
+bearing_noise_std_rad = 0.0
+distance_noise_std_m = 0.0
+stale_burst_start_prob = 0.0
 stale_burst_steps = [2, 10]
-jump_burst_start_prob = 0.002
+jump_burst_start_prob = 0.0
 jump_burst_steps = [3, 15]
 jump_bearing_max_rad = 0.8
 jump_distance_max_m = 0.8
-dropout_burst_start_prob = 0.001
+dropout_burst_start_prob = 0.0
 dropout_burst_steps = [2, 8]
 
 [lbc_real_sensor_augmentation.uwb_command]

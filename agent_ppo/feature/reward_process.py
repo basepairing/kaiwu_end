@@ -395,6 +395,45 @@ class RewardProcess(RewardProcessBase):
         self.env._smooth_prev_prev = prev.clone()
         return torch.sum(torch.square(accel), dim=1)
 
+    def _reward_action_delta_limit(self, max_delta: float = 0.18):
+        """Penalize only per-step action changes above the desired limit."""
+        curr = self.env.action_manager.action
+        prev = self.env.action_manager.prev_action
+        excess = torch.relu(torch.abs(curr - prev) - max(float(max_delta), 0.0))
+        return torch.sum(torch.square(excess), dim=1)
+
+    def _reward_base_speed_limit(
+        self,
+        max_forward_speed: float = 0.30,
+        max_lateral_speed: float = 0.12,
+        max_yaw_rate: float = 0.50,
+    ):
+        """Penalize measured planar and yaw speed above real-robot limits."""
+        asset = self._get_robot_asset()
+        velocity = asset.data.root_lin_vel_b
+        forward_excess = torch.relu(torch.abs(velocity[:, 0]) - max(float(max_forward_speed), 0.0))
+        lateral_excess = torch.relu(torch.abs(velocity[:, 1]) - max(float(max_lateral_speed), 0.0))
+        yaw_excess = torch.relu(
+            torch.abs(asset.data.root_ang_vel_b[:, 2]) - max(float(max_yaw_rate), 0.0)
+        )
+        return (
+            torch.square(forward_excess)
+            + torch.square(lateral_excess)
+            + torch.square(yaw_excess)
+        )
+
+    def _reward_tilt_limit(
+        self,
+        max_roll_rad: float = 0.30,
+        max_pitch_rad: float = 0.55,
+    ):
+        """Penalize unsafe roll while retaining pitch room for slopes/stairs."""
+        asset = self._get_robot_asset()
+        roll, pitch = self._quat_to_roll_pitch(asset.data.root_quat_w)
+        roll_excess = torch.relu(torch.abs(roll) - max(float(max_roll_rad), 0.0))
+        pitch_excess = torch.relu(torch.abs(pitch) - max(float(max_pitch_rad), 0.0))
+        return torch.square(roll_excess) + torch.square(pitch_excess)
+
     def _reward_energy(self):
         """Energy penalty: sum of |torque  joint_velocity|.
 

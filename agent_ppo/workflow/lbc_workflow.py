@@ -99,6 +99,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     dagger_ramp_iterations = max(
         1, int(lbc_conf.get("dagger_ramp_iterations", 500))
     )
+    dagger_warmup_iterations = max(
+        0, int(lbc_conf.get("dagger_warmup_iterations", 0))
+    )
     dagger_min_block_steps = max(
         1, int(lbc_conf.get("dagger_min_block_steps", 50))
     )
@@ -113,12 +116,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             "Select model.ckpt-track-lbc-loco-* (or its model.ckpt-* alias), "
             "not the original TrackNav teacher checkpoint."
         )
-    if dagger_training and not getattr(algorithm, "student_checkpoint_loaded", False):
-        raise RuntimeError(
-            "[LBC] dagger_training=true is resume-only and requires a complete "
-            "Track-LBC student checkpoint. Select the teammate's trained "
-            "model.ckpt-track-lbc-loco-* model as the platform preload."
-        )
+    fresh_student = not getattr(algorithm, "student_checkpoint_loaded", False)
 
     # LR override：toml 优先于 conf.py 的 stage.lr。
     override_lr = lbc_conf.get("learning_rate")
@@ -135,7 +133,17 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     temporal_consistency_weight = max(
         0.0, float(lbc_conf.get("temporal_consistency_weight", 0.0))
     )
-    algorithm.configure_temporal_consistency(temporal_consistency_weight)
+    action_consistency_weight = max(
+        0.0, float(lbc_conf.get("action_consistency_weight", 0.0))
+    )
+    latent_cosine_weight = max(
+        0.0, float(lbc_conf.get("latent_cosine_weight", 0.0))
+    )
+    algorithm.configure_distillation_losses(
+        action_weight=action_consistency_weight,
+        cosine_weight=latent_cosine_weight,
+        temporal_weight=temporal_consistency_weight,
+    )
 
     lr_scheduler = None
     if training_enabled:
@@ -153,10 +161,13 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"num_steps_per_env={num_steps_per_env}, "
         f"student_drive={student_drive}, "
         f"dagger_training={dagger_training}, "
+        f"fresh_student={fresh_student}, "
+        f"teacher_warmup={dagger_warmup_iterations}iter, "
         f"dagger_ratio={dagger_start_ratio:.2f}->{dagger_end_ratio:.2f}/"
         f"{dagger_ramp_iterations}iter, "
         f"dagger_blocks={dagger_min_block_steps}-{dagger_max_block_steps}steps, "
-        f"temporal_weight={temporal_consistency_weight:.3f}, "
+        f"loss_weights=latent:1/action:{action_consistency_weight:.2f}/"
+        f"cos:{latent_cosine_weight:.2f}/temporal:{temporal_consistency_weight:.2f}, "
         f"init_lr={algorithm.optimizer.param_groups[0]['lr']:.2e}, "
         f"lr_scheduler={f'cosine(eta_min={lr_min:.0e})' if lr_scheduler else 'none'}"
     )
@@ -195,8 +206,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     # 指标 windows
     metric_windows = {
         "grad_norm": deque(maxlen=log_interval),
+        "total_loss": deque(maxlen=log_interval),
         "mse_loss": deque(maxlen=log_interval),
         "l2_distance": deque(maxlen=log_interval),
+        "action_mse_loss": deque(maxlen=log_interval),
+        "cosine_loss": deque(maxlen=log_interval),
         "temporal_loss": deque(maxlen=log_interval),
         "cos_sim": deque(maxlen=log_interval),
         "student_std": deque(maxlen=log_interval),
@@ -239,13 +253,17 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         global_iteration = iteration_offset + iteration
         algorithm.current_iteration = global_iteration
         ep_start = time.time()
-        progress = min(1.0, iteration / dagger_ramp_iterations)
-        student_drive_ratio = (
-            dagger_start_ratio
-            + (dagger_end_ratio - dagger_start_ratio) * progress
-            if dagger_training
-            else float(student_drive)
-        )
+        if dagger_training:
+            if global_iteration < dagger_warmup_iterations:
+                student_drive_ratio = 0.0
+            else:
+                dagger_iteration = global_iteration - dagger_warmup_iterations
+                progress = min(1.0, dagger_iteration / dagger_ramp_iterations)
+                student_drive_ratio = dagger_start_ratio + (
+                    dagger_end_ratio - dagger_start_ratio
+                ) * progress
+        else:
+            student_drive_ratio = float(student_drive)
 
         for _step in range(num_steps_per_env):
             obs, step_metrics = _lbc_step(
@@ -276,8 +294,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             cur_lr = algorithm.optimizer.param_groups[0]["lr"]
             dt = time.time() - ep_start
 
+            mean_total_loss = _avg(metric_windows["total_loss"])
             mean_mse = _avg(metric_windows["mse_loss"])
             mean_l2 = _avg(metric_windows["l2_distance"])
+            mean_action_mse = _avg(metric_windows["action_mse_loss"])
+            mean_cosine_loss = _avg(metric_windows["cosine_loss"])
             mean_temporal = _avg(metric_windows["temporal_loss"])
             mean_cos = _avg(metric_windows["cos_sim"])
             mean_s_std = _avg(metric_windows["student_std"])
@@ -307,7 +328,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"[LBC-Loco] local_iter={iteration+1}/{max_iterations}  "
                 f"global_iter={global_iteration+1}  "
                 f"angle={angle_deg:.2f}deg  cos={mean_cos:.4f}  "
-                f"mse={mean_mse:.5f}  l2={mean_l2:.4f}  "
+                f"loss={mean_total_loss:.5f} latent_mse={mean_mse:.5f}  "
+                f"action_mse={mean_action_mse:.5f} cos_loss={mean_cosine_loss:.5f} "
+                f"l2={mean_l2:.4f}  "
                 f"temporal={mean_temporal:.5f}  "
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
@@ -331,8 +354,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_iteration": global_iteration + 1,
                                 "lbc_angle_deg": angle_deg,
                                 "lbc_cos_sim": mean_cos,
+                                "lbc_total_loss": mean_total_loss,
                                 "lbc_distill_loss": mean_mse,
                                 "lbc_l2_distance": mean_l2,
+                                "lbc_action_mse": mean_action_mse,
+                                "lbc_cosine_loss": mean_cosine_loss,
                                 "lbc_temporal_loss": mean_temporal,
                                 "lbc_student_std": mean_s_std,
                                 "lbc_teacher_std": mean_t_std,

@@ -81,6 +81,8 @@ class AlgorithmLBC:
         self.current_iteration = 0
         self.total_steps = 0
         self.student_checkpoint_loaded = False
+        self.action_consistency_weight = 0.0
+        self.latent_cosine_weight = 0.0
         self.temporal_consistency_weight = 0.0
         self._previous_teacher_latent = None
         self._previous_student_latent = None
@@ -104,6 +106,17 @@ class AlgorithmLBC:
         self._previous_teacher_latent = None
         self._previous_student_latent = None
         self._temporal_valid = None
+
+    def configure_distillation_losses(
+        self,
+        action_weight: float = 0.0,
+        cosine_weight: float = 0.0,
+        temporal_weight: float = 0.0,
+    ) -> None:
+        """Configure latent, action and temporal teacher-student supervision."""
+        self.action_consistency_weight = max(0.0, float(action_weight))
+        self.latent_cosine_weight = max(0.0, float(cosine_weight))
+        self.configure_temporal_consistency(temporal_weight)
 
     def _split_obs(self, obs) -> Dict[str, torch.Tensor]:
         """将 flat tensor obs 切分为 dict；dict 则直接返回。
@@ -236,8 +249,11 @@ class AlgorithmLBC:
             )
             actions = self.teacher_actor(actor_input)
             return actions, {
+                "total_loss": loss_dict["loss"].item(),
                 "mse_loss": loss_dict["mse_loss"].item(),
                 "l2_distance": loss_dict["l2_distance"].item(),
+                "action_mse_loss": loss_dict["action_mse_loss"].item(),
+                "cosine_loss": loss_dict["cosine_loss"].item(),
                 "temporal_loss": loss_dict["temporal_loss"].item(),
                 "grad_norm": 0.0,
                 "cos_sim": F.cosine_similarity(
@@ -293,6 +309,24 @@ class AlgorithmLBC:
         with torch.no_grad():
             l2_distance = per_sample_sq.sqrt().mean()
 
+        # Directly match the final joint actions. The actor is frozen, but the
+        # student branch keeps gradients with respect to its latent input.
+        teacher_actor_input = self._build_actor_input(
+            obs["proprio"], teacher_latent, obs.get("goal")
+        )
+        student_actor_input = self._build_actor_input(
+            obs["proprio"], student_latent, obs.get("goal")
+        )
+        with torch.no_grad():
+            teacher_actions = self.teacher_actor(teacher_actor_input)
+        student_actions = self.teacher_actor(student_actor_input)
+        action_mse_loss = (
+            (student_actions - teacher_actions).pow(2).mean(dim=-1).mean()
+        )
+        cosine_loss = (
+            1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
+        ).mean()
+
         temporal_loss = student_latent.new_zeros(())
         if (
             self.temporal_consistency_weight > 0.0
@@ -312,15 +346,24 @@ class AlgorithmLBC:
         self._temporal_valid = torch.ones(
             student_latent.shape[0], dtype=torch.bool, device=student_latent.device
         )
-        total_loss = mse_loss + self.temporal_consistency_weight * temporal_loss
+        total_loss = (
+            mse_loss
+            + self.action_consistency_weight * action_mse_loss
+            + self.latent_cosine_weight * cosine_loss
+            + self.temporal_consistency_weight * temporal_loss
+        )
 
         return {
             "loss": total_loss,
             "mse_loss": mse_loss,
             "l2_distance": l2_distance,
+            "action_mse_loss": action_mse_loss,
+            "cosine_loss": cosine_loss,
             "temporal_loss": temporal_loss,
             "teacher_latent": teacher_latent.detach(),
             "student_latent": student_latent.detach(),
+            "teacher_actions": teacher_actions.detach(),
+            "student_actions": student_actions.detach(),
         }
 
     def update(
@@ -339,21 +382,9 @@ class AlgorithmLBC:
         as the distillation loss. This keeps the recurrent hidden state aligned
         with environment time while DAgger visits student-induced states.
         """
-        obs_parts = self._split_obs(obs)
-        loss_dict = self.compute_latent_loss(obs_parts, masks)
-        with torch.no_grad():
-            teacher_input = self._build_actor_input(
-                obs_parts["proprio"],
-                loss_dict["teacher_latent"],
-                obs_parts.get("goal"),
-            )
-            student_input = self._build_actor_input(
-                obs_parts["proprio"],
-                loss_dict["student_latent"],
-                obs_parts.get("goal"),
-            )
-            teacher_actions = self.teacher_actor(teacher_input)
-            student_actions = self.teacher_actor(student_input)
+        loss_dict = self.compute_latent_loss(obs, masks)
+        teacher_actions = loss_dict["teacher_actions"]
+        student_actions = loss_dict["student_actions"]
         metrics = self._apply_latent_update(loss_dict)
         return teacher_actions, student_actions, metrics
 
@@ -383,8 +414,11 @@ class AlgorithmLBC:
             student_norm = s_lat.norm(dim=-1).mean().item()
 
         return {
+            "total_loss": loss.item(),
             "mse_loss": mse_val,
             "l2_distance": l2_dist,
+            "action_mse_loss": loss_dict["action_mse_loss"].item(),
+            "cosine_loss": loss_dict["cosine_loss"].item(),
             "temporal_loss": loss_dict["temporal_loss"].item(),
             "grad_norm": grad_norm.item(),
             "cos_sim": cos_sim,
