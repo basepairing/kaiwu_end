@@ -94,6 +94,12 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     student_drive = bool(lbc_conf.get("student_drive", False))
     dagger_training = bool(lbc_conf.get("dagger_training", False))
+    require_student_checkpoint = bool(
+        lbc_conf.get("require_student_checkpoint", False)
+    )
+    dagger_schedule_from_resume = bool(
+        lbc_conf.get("dagger_schedule_from_resume", False)
+    )
     dagger_start_ratio = float(lbc_conf.get("dagger_start_ratio", 0.25))
     dagger_end_ratio = float(lbc_conf.get("dagger_end_ratio", 1.0))
     dagger_ramp_iterations = max(
@@ -110,6 +116,14 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         int(lbc_conf.get("dagger_max_block_steps", 250)),
     )
     training_enabled = not student_drive or dagger_training
+    if require_student_checkpoint and not getattr(
+        algorithm, "student_checkpoint_loaded", False
+    ):
+        raise RuntimeError(
+            "[LBC] This run must preload the teammate's complete Track-LBC "
+            "checkpoint (model.ckpt-lbc-* or its model.ckpt-* alias); a "
+            "TrackNav teacher checkpoint is not sufficient."
+        )
     if student_drive and not getattr(algorithm, "student_checkpoint_loaded", False):
         raise RuntimeError(
             "[LBC] student_drive=true requires a Track-LBC student checkpoint. "
@@ -161,6 +175,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"num_steps_per_env={num_steps_per_env}, "
         f"student_drive={student_drive}, "
         f"dagger_training={dagger_training}, "
+        f"require_student_checkpoint={require_student_checkpoint}, "
+        f"dagger_schedule_from_resume={dagger_schedule_from_resume}, "
         f"fresh_student={fresh_student}, "
         f"teacher_warmup={dagger_warmup_iterations}iter, "
         f"dagger_ratio={dagger_start_ratio:.2f}->{dagger_end_ratio:.2f}/"
@@ -254,10 +270,13 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         algorithm.current_iteration = global_iteration
         ep_start = time.time()
         if dagger_training:
-            if global_iteration < dagger_warmup_iterations:
+            schedule_iteration = (
+                iteration if dagger_schedule_from_resume else global_iteration
+            )
+            if schedule_iteration < dagger_warmup_iterations:
                 student_drive_ratio = 0.0
             else:
-                dagger_iteration = global_iteration - dagger_warmup_iterations
+                dagger_iteration = schedule_iteration - dagger_warmup_iterations
                 progress = min(1.0, dagger_iteration / dagger_ramp_iterations)
                 student_drive_ratio = dagger_start_ratio + (
                     dagger_end_ratio - dagger_start_ratio
