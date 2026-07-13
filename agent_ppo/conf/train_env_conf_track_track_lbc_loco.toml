@@ -71,10 +71,10 @@ log_interval = 20
 save_interval = 50
 save_time_interval_seconds = 180
 num_steps_per_env = 64
-# A fresh student first learns entirely on teacher-driven trajectories, then
-# receives progressively longer closed-loop ownership through DAgger.
-student_drive = false
-dagger_training = true
+# Closed-loop evaluation: the trained student drives every environment while
+# all optimizer updates stay disabled, so scores reflect deployment behavior.
+student_drive = true
+dagger_training = false
 dagger_warmup_iterations = 100
 dagger_start_ratio = 0.0
 dagger_end_ratio = 1.0
