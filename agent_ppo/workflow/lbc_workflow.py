@@ -94,6 +94,12 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     student_drive = bool(lbc_conf.get("student_drive", False))
     dagger_training = bool(lbc_conf.get("dagger_training", False))
+    sequence_training = bool(lbc_conf.get("sequence_training", False))
+    sequence_replay_envs = max(
+        1, min(agent.num_envs, int(lbc_conf.get("sequence_replay_envs", 4)))
+    )
+    tbptt_steps = max(2, int(lbc_conf.get("tbptt_steps", 8)))
+    sequence_epochs = max(1, int(lbc_conf.get("sequence_epochs", 1)))
     require_student_checkpoint = bool(
         lbc_conf.get("require_student_checkpoint", False)
     )
@@ -115,7 +121,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         dagger_min_block_steps,
         int(lbc_conf.get("dagger_max_block_steps", 250)),
     )
-    training_enabled = not student_drive or dagger_training
+    if sequence_training and dagger_training:
+        raise RuntimeError(
+            "[LBC] sequence_training and dagger_training are mutually exclusive"
+        )
+    training_enabled = sequence_training or not student_drive or dagger_training
     if require_student_checkpoint and not getattr(
         algorithm, "student_checkpoint_loaded", False
     ):
@@ -129,6 +139,13 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             "[LBC] student_drive=true requires a Track-LBC student checkpoint. "
             "Select model.ckpt-track-lbc-loco-* (or its model.ckpt-* alias), "
             "not the original TrackNav teacher checkpoint."
+        )
+    if sequence_training and not getattr(
+        algorithm, "student_checkpoint_loaded", False
+    ):
+        raise RuntimeError(
+            "[LBC] sequence_training requires a complete Track-LBC student "
+            "checkpoint as platform preload."
         )
     fresh_student = not getattr(algorithm, "student_checkpoint_loaded", False)
 
@@ -175,6 +192,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"num_steps_per_env={num_steps_per_env}, "
         f"student_drive={student_drive}, "
         f"dagger_training={dagger_training}, "
+        f"sequence_training={sequence_training}, "
+        f"sequence_replay_envs={sequence_replay_envs}, "
+        f"tbptt_steps={tbptt_steps}, sequence_epochs={sequence_epochs}, "
         f"require_student_checkpoint={require_student_checkpoint}, "
         f"dagger_schedule_from_resume={dagger_schedule_from_resume}, "
         f"fresh_student={fresh_student}, "
@@ -284,8 +304,24 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         else:
             student_drive_ratio = float(student_drive)
 
+        sequence_obs_frames = []
+        sequence_done_frames = []
+        replay_env_ids = None
+        if sequence_training:
+            replay_env_ids = torch.randperm(
+                agent.num_envs, device=agent.device
+            )[:sequence_replay_envs]
+
         for _step in range(num_steps_per_env):
-            obs, step_metrics = _lbc_step(
+            if sequence_training:
+                # Store exactly what the frozen student saw. Float16 keeps a
+                # 64-frame replay small while preserving normalized depth.
+                sequence_obs_frames.append(
+                    obs.index_select(0, replay_env_ids)
+                    .detach()
+                    .to(device="cpu", dtype=torch.float16)
+                )
+            obs, step_metrics, dones = _lbc_step(
                 env,
                 agent,
                 algorithm,
@@ -296,9 +332,56 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 drive_scheduler=drive_scheduler,
                 sensor_augmenter=sensor_augmenter,
             )
+            if sequence_training:
+                sequence_done_frames.append(
+                    dones.index_select(0, replay_env_ids).detach().to("cpu")
+                )
             for key, window in metric_windows.items():
+                if sequence_training and key in {
+                    "grad_norm",
+                    "total_loss",
+                    "mse_loss",
+                    "l2_distance",
+                    "action_mse_loss",
+                    "cosine_loss",
+                    "temporal_loss",
+                    "cos_sim",
+                    "student_std",
+                    "teacher_std",
+                }:
+                    continue
                 if key in step_metrics:
                     window.append(step_metrics[key])
+
+        if sequence_training:
+            replay_obs = torch.stack(sequence_obs_frames, dim=1)
+            replay_dones = torch.stack(sequence_done_frames, dim=1).bool()
+            for _epoch in range(sequence_epochs):
+                replay_hidden = None
+                for start in range(0, num_steps_per_env, tbptt_steps):
+                    end = min(start + tbptt_steps, num_steps_per_env)
+                    chunk_obs = replay_obs[:, start:end].to(
+                        device=agent.device,
+                        dtype=torch.float32,
+                    )
+                    chunk_dones = replay_dones[:, start:end].to(agent.device)
+                    update_metrics, replay_hidden = algorithm.update_sequence(
+                        chunk_obs,
+                        chunk_dones,
+                        hidden_state=replay_hidden,
+                    )
+                    if replay_hidden is not None:
+                        keep = (~chunk_dones[:, -1]).to(
+                            replay_hidden[0].dtype
+                        ).view(1, -1, 1)
+                        replay_hidden = tuple(state * keep for state in replay_hidden)
+                    for key, window in metric_windows.items():
+                        if key in update_metrics:
+                            window.append(update_metrics[key])
+            # Parameters changed after collection, so the live recurrent state
+            # must not be carried into the next frozen rollout.
+            algorithm.reset_student_rollout_state(agent.num_envs)
+            agent.learn(list_sample_data=None)
 
         # LR scheduler 步进
         if lr_scheduler is not None:
@@ -428,7 +511,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     total_time = time.time() - loop_start
     logger.info(
         f"[LBC-Loco] "
-        f"{'DAgger training' if dagger_training else ('Training' if training_enabled else 'Student-drive eval')} "
+        f"{'Sequence training' if sequence_training else ('DAgger training' if dagger_training else ('Training' if training_enabled else 'Student-drive eval'))} "
         f"finished in {total_time:.1f}s, total steps={algorithm.total_steps}"
     )
 
@@ -493,7 +576,7 @@ def _lbc_step(
     dones = torch.logical_or(
         torch.as_tensor(terminated).to(device),
         torch.as_tensor(truncated).to(device),
-    )
+    ).view(-1)
     if dones.any():
         algorithm.reset_student_hidden_states(dones)
 
@@ -507,4 +590,4 @@ def _lbc_step(
     hidden_metrics = algorithm.student_hidden_state_metrics()
     step_metrics.update(hidden_metrics)
 
-    return next_obs, step_metrics
+    return next_obs, step_metrics, dones

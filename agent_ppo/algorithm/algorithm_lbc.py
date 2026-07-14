@@ -388,6 +388,123 @@ class AlgorithmLBC:
         metrics = self._apply_latent_update(loss_dict)
         return teacher_actions, student_actions, metrics
 
+    def compute_sequence_loss(
+        self,
+        obs_sequence: torch.Tensor,
+        dones: torch.Tensor,
+        hidden_state=None,
+    ) -> Dict[str, Any]:
+        """Compute distillation losses on a frozen student rollout.
+
+        ``obs_sequence`` uses [B, T, observation_dim]. The vision LSTM is
+        unrolled across T while terminal transitions reset only their own
+        recurrent state. The live inference hidden state is never modified.
+        """
+        if obs_sequence.ndim != 3:
+            raise ValueError(
+                f"Expected sequence observations [B,T,D], got {tuple(obs_sequence.shape)}"
+            )
+        batch_size, sequence_length, obs_dim = obs_sequence.shape
+        if dones.shape != (batch_size, sequence_length):
+            raise ValueError(
+                f"Expected dones {(batch_size, sequence_length)}, got {tuple(dones.shape)}"
+            )
+
+        flat_obs = self._split_obs(obs_sequence.reshape(-1, obs_dim))
+        proprio = flat_obs["proprio"].reshape(batch_size, sequence_length, -1)
+        height_scan = self._require_height_scan(flat_obs).reshape(
+            batch_size, sequence_length, -1
+        )
+        depth_image = flat_obs["depth_image"].reshape(
+            batch_size, sequence_length, *self.depth_shape
+        )
+        goal = flat_obs.get("goal")
+        if goal is not None:
+            goal = goal.reshape(batch_size, sequence_length, -1)
+
+        with torch.no_grad():
+            teacher_latent = self.teacher_encoder(
+                height_scan.reshape(-1, self.scan_dim)
+            ).reshape(batch_size, sequence_length, -1)
+
+        student_latent, final_hidden = self.vision_encoder.forward_sequence(
+            depth_images=depth_image,
+            proprio=proprio,
+            dones=dones,
+            hidden_state=hidden_state,
+        )
+
+        per_sample_sq = (student_latent - teacher_latent).pow(2).sum(dim=-1)
+        mse_loss = per_sample_sq.mean()
+        with torch.no_grad():
+            l2_distance = per_sample_sq.sqrt().mean()
+
+        flat_proprio = proprio.reshape(-1, proprio.shape[-1])
+        flat_goal = None if goal is None else goal.reshape(-1, goal.shape[-1])
+        teacher_actor_input = self._build_actor_input(
+            flat_proprio,
+            teacher_latent.reshape(-1, teacher_latent.shape[-1]),
+            flat_goal,
+        )
+        student_actor_input = self._build_actor_input(
+            flat_proprio,
+            student_latent.reshape(-1, student_latent.shape[-1]),
+            flat_goal,
+        )
+        with torch.no_grad():
+            teacher_actions = self.teacher_actor(teacher_actor_input)
+        student_actions = self.teacher_actor(student_actor_input)
+        action_mse_loss = (student_actions - teacher_actions).pow(2).mean()
+        cosine_loss = (
+            1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
+        ).mean()
+
+        temporal_loss = student_latent.new_zeros(())
+        if self.temporal_consistency_weight > 0.0 and sequence_length > 1:
+            valid = ~dones[:, :-1].bool()
+            if valid.any():
+                teacher_delta = teacher_latent[:, 1:] - teacher_latent[:, :-1]
+                student_delta = student_latent[:, 1:] - student_latent[:, :-1]
+                temporal_error = (student_delta - teacher_delta).pow(2).sum(dim=-1)
+                temporal_loss = temporal_error[valid].mean()
+
+        total_loss = (
+            mse_loss
+            + self.action_consistency_weight * action_mse_loss
+            + self.latent_cosine_weight * cosine_loss
+            + self.temporal_consistency_weight * temporal_loss
+        )
+        return {
+            "loss": total_loss,
+            "mse_loss": mse_loss,
+            "l2_distance": l2_distance,
+            "action_mse_loss": action_mse_loss,
+            "cosine_loss": cosine_loss,
+            "temporal_loss": temporal_loss,
+            "teacher_latent": teacher_latent.detach().reshape(-1, self.latent_dim),
+            "student_latent": student_latent.detach().reshape(-1, self.latent_dim),
+            "teacher_actions": teacher_actions.detach(),
+            "student_actions": student_actions.detach(),
+            "final_hidden": final_hidden,
+        }
+
+    def update_sequence(self, obs_sequence, dones, hidden_state=None):
+        """Apply one truncated-BPTT update and return the next chunk state."""
+        loss_dict = self.compute_sequence_loss(obs_sequence, dones, hidden_state)
+        final_hidden = loss_dict["final_hidden"]
+        metrics = self._apply_latent_update(loss_dict)
+        return metrics, final_hidden
+
+    def reset_student_rollout_state(self, batch_size: int) -> None:
+        """Reset live recurrent and one-step metric state after weight updates."""
+        self.vision_encoder.reset_hidden_state(
+            batch_size=batch_size,
+            device=self.device,
+        )
+        self._previous_teacher_latent = None
+        self._previous_student_latent = None
+        self._temporal_valid = None
+
     def _apply_latent_update(self, loss_dict) -> Dict[str, float]:
         """Backpropagate a previously computed latent distillation loss."""
         loss = loss_dict["loss"]

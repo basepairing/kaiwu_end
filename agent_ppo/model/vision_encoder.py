@@ -167,6 +167,81 @@ class VisionEncoder(nn.Module):
 
         return features
 
+    def forward_sequence(
+        self,
+        depth_images: torch.Tensor,
+        proprio: torch.Tensor,
+        dones: torch.Tensor = None,
+        hidden_state: Tuple[torch.Tensor, torch.Tensor] = None,
+    ):
+        """Encode a replayed trajectory without touching the live hidden state.
+
+        Args:
+            depth_images: [B, T, H, W, C] or [B, T, C, H, W].
+            proprio: [B, T, proprio_dim].
+            dones: [B, T], where dones[:, t] resets state before t + 1.
+            hidden_state: optional truncated-BPTT state from the previous chunk.
+
+        Returns:
+            L2-normalized latents [B, T, output_dim] and detached final state.
+        """
+        if depth_images.ndim != 5 or proprio.ndim != 3:
+            raise ValueError(
+                "Sequence inputs must be depth [B,T,...] and proprio [B,T,D], "
+                f"got {tuple(depth_images.shape)} and {tuple(proprio.shape)}"
+            )
+        batch_size, sequence_length = depth_images.shape[:2]
+        if proprio.shape[:2] != (batch_size, sequence_length):
+            raise ValueError("Depth and proprio sequence dimensions do not match")
+        if dones is not None and dones.shape != (batch_size, sequence_length):
+            raise ValueError(
+                f"Expected dones {(batch_size, sequence_length)}, got {tuple(dones.shape)}"
+            )
+
+        if not self.use_lstm:
+            flat_depth = depth_images.reshape(-1, *depth_images.shape[2:])
+            flat_proprio = proprio.reshape(-1, proprio.shape[-1])
+            cnn_features = self.cnn(flat_depth)
+            features = self.mlp(torch.cat([cnn_features, flat_proprio], dim=-1))
+            features = features.reshape(batch_size, sequence_length, -1)
+            return F.normalize(features, p=2.0, dim=-1), None
+
+        device = depth_images.device
+        if hidden_state is None:
+            hidden_state = (
+                torch.zeros(
+                    self.rnn_num_layers,
+                    batch_size,
+                    self.rnn_hidden_dim,
+                    device=device,
+                ),
+                torch.zeros(
+                    self.rnn_num_layers,
+                    batch_size,
+                    self.rnn_hidden_dim,
+                    device=device,
+                ),
+            )
+        else:
+            hidden_state = tuple(state.to(device=device) for state in hidden_state)
+
+        outputs = []
+        h, c = hidden_state
+        for step in range(sequence_length):
+            if step > 0 and dones is not None:
+                keep = (~dones[:, step - 1].bool()).to(h.dtype).view(1, -1, 1)
+                h = h * keep
+                c = c * keep
+
+            cnn_features = self.cnn(depth_images[:, step])
+            rnn_input = torch.cat([cnn_features, proprio[:, step]], dim=-1)
+            rnn_output, (h, c) = self.rnn(rnn_input.unsqueeze(1), (h, c))
+            outputs.append(self.rnn_output_layer(rnn_output[:, 0]))
+
+        features = F.normalize(torch.stack(outputs, dim=1), p=2.0, dim=-1)
+        final_state = (h.detach(), c.detach())
+        return features, final_state
+
     def get_output_dim(self) -> int:
         return self.rnn_output_dim
 
