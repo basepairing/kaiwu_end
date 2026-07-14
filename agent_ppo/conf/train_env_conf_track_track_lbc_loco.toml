@@ -71,11 +71,11 @@ log_interval = 20
 save_interval = 50
 save_time_interval_seconds = 180
 num_steps_per_env = 64
-# Frozen-rollout sequence distillation: the student drives without online
-# correction, then selected trajectories are replayed with truncated BPTT.
+# Pure student closed-loop evaluation: the pretrained student drives every
+# environment while all optimizer updates and sequence replay are disabled.
 student_drive = true
 dagger_training = false
-sequence_training = true
+sequence_training = false
 sequence_replay_envs = 4
 tbptt_steps = 8
 sequence_epochs = 1
