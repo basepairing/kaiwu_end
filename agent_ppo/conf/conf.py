@@ -161,20 +161,29 @@ class StairInvFineTuneConfig(LocomotionConfig):
 
 
 class TrackNavConfig(LocomotionConfig):
-    """Track navigation fine-tune using the existing Encoder policy."""
+    """Conservative safety fine-tune for an existing TrackNav policy."""
 
     name = "nav"
     task_type = "track"
+    # Keep TrackNav checkpoints distinct from LBC student checkpoints while
+    # retaining a platform-probe-compatible one-segment suffix.
+    ckpt_name = "model.ckpt-nav"
     num_goal_obs = 3
-    lr = 1.5e-5
-    num_learning_epochs = 3
+    # Use fixed, tiny updates and anchor every actor step to the preloaded
+    # TrackNav policy so safety tuning cannot cumulatively erase navigation.
+    lr = 2.0e-6
+    schedule = "fixed"
+    num_learning_epochs = 1
     num_mini_batches = 4
     num_steps_per_env = 48
-    entropy_coef = 0.0008
-    desired_kl = 0.003
+    clip_param = 0.05
+    entropy_coef = 0.0001
+    desired_kl = 0.0005
     init_noise_std = 0.80
     min_normalized_std = [0.05, 0.025, 0.05] * 4
-    max_normalized_std = [0.24, 0.14, 0.24] * 4
+    max_normalized_std = [0.18, 0.10, 0.18] * 4
+    action_anchor_coef = 0.75
+    action_anchor_ema = 0.01
     model_save_interval = 20
 
 
@@ -267,7 +276,7 @@ class Config:
 
     # Explicit stage selector for both training and evaluation.
     # 训练和评估均显式使用该阶段，避免环境名称误改模型结构。
-    CURRENT = TrackLBCLocoConfig
+    CURRENT = TrackNavConfig
 
     @staticmethod
     def load_conf(logger):

@@ -8,6 +8,7 @@ Author: Tencent AI Arena Authors
 """
 
 
+import copy
 import os
 
 import numpy as np
@@ -342,6 +343,7 @@ class Agent(BaseAgent):
             clip_param=getattr(stage, "clip_param", 0.2),
             entropy_coef=getattr(stage, "entropy_coef", 0.01),
             desired_kl=getattr(stage, "desired_kl", 0.01),
+            schedule=getattr(stage, "schedule", "adaptive"),
             num_mini_batches=stage.num_mini_batches,
             num_learning_epochs=stage.num_learning_epochs,
         )
@@ -626,14 +628,47 @@ class Agent(BaseAgent):
     def _load_flat(self, path, id):
         """Load single-model checkpoint."""
         ckpt_name = getattr(self.stage, "ckpt_name", "") or ""
+        checkpoint_id = str(id)
+        candidate_names = []
         if ckpt_name:
-            model_file_path = os.path.join(path, f"{ckpt_name}-{str(id)}.pkl")
-        else:
-            model_file_path = os.path.join(path, f"model.ckpt-{str(id)}.pkl")
+            candidate_names.append(f"{ckpt_name}-{checkpoint_id}.pkl")
 
-        if not os.path.exists(model_file_path):
+        if getattr(self.stage, "task_type", "standard") == "track":
+            candidate_names.extend(
+                [
+                    f"model.ckpt-track-nav-{checkpoint_id}.pkl",
+                    f"model.ckpt-{checkpoint_id}.pkl",
+                    f"model.ckpt-locomotion-{checkpoint_id}.pkl",
+                ]
+            )
+        else:
+            candidate_names.extend(
+                [
+                    f"model.ckpt-{checkpoint_id}.pkl",
+                    f"model.ckpt-locomotion-{checkpoint_id}.pkl",
+                ]
+            )
+
+        # Preserve order while removing duplicate aliases.
+        candidate_paths = []
+        for name in candidate_names:
+            candidate = os.path.join(path, name)
+            if candidate not in candidate_paths:
+                candidate_paths.append(candidate)
+
+        model_file_path = next(
+            (candidate for candidate in candidate_paths if os.path.isfile(candidate)),
+            None,
+        )
+        if model_file_path is None:
+            available = []
+            if os.path.isdir(path):
+                available = sorted(
+                    name for name in os.listdir(path) if name.endswith(".pkl")
+                )
             raise FileNotFoundError(
-                f"No flat checkpoint found: {model_file_path}"
+                "No flat checkpoint found. "
+                f"Tried: {candidate_paths}. Available pkl files: {available}"
             )
         if self.cur_model_name == model_file_path:
             self.logger.info(f"current model is {model_file_path}, so skip load model")
@@ -641,6 +676,14 @@ class Agent(BaseAgent):
 
         pretrained = torch.load(model_file_path, map_location=self.device)
         current_state = self.model.state_dict()
+        if not isinstance(pretrained, dict) or not any(
+            key in pretrained for key in current_state
+        ):
+            raise ValueError(
+                f"Checkpoint is not a flat {self.stage.name} policy: "
+                f"{model_file_path}. Do not preload an LBC student checkpoint "
+                "for PPO safety fine-tuning."
+            )
 
         if self._ckpt_exact_match(pretrained, current_state):
             self.model.load_state_dict(pretrained)
@@ -649,7 +692,21 @@ class Agent(BaseAgent):
             self._load_model_partial(self.model, pretrained, model_file_path)
 
         self._enforce_action_std_bounds()
+        self._install_action_anchor_policy()
         self.cur_model_name = model_file_path
+
+    def _install_action_anchor_policy(self):
+        coef = float(getattr(self.stage, "action_anchor_coef", 0.0))
+        if coef <= 0.0 or not hasattr(self, "algorithm"):
+            return
+
+        reference_model = copy.deepcopy(self.model).to(self.device)
+        self.algorithm.set_reference_policy(reference_model, action_anchor_coef=coef)
+        if self.logger is not None:
+            self.logger.info(
+                f"[PPO] fixed pretrained-policy anchor enabled, coef={coef}, "
+                f"ema={getattr(self.stage, 'action_anchor_ema', 0.0)}"
+            )
 
     def _enforce_action_std_bounds(self):
         min_std_cfg = getattr(self.stage, "min_normalized_std", None)
