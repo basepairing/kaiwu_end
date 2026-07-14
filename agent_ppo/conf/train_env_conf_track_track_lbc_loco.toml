@@ -71,12 +71,12 @@ log_interval = 20
 save_interval = 50
 save_time_interval_seconds = 180
 num_steps_per_env = 64
-# Resume the teammate's complete Track-LBC student, then keep correcting it
-# with the frozen teacher while the student owns increasingly long rollouts.
-student_drive = false
-dagger_training = true
+# Pure student closed-loop evaluation: the student drives every environment
+# while optimizer updates stay disabled. Real-sensor augmentation remains on.
+student_drive = true
+dagger_training = false
 require_student_checkpoint = true
-dagger_schedule_from_resume = true
+dagger_schedule_from_resume = false
 dagger_warmup_iterations = 50
 dagger_start_ratio = 0.15
 dagger_end_ratio = 0.85
