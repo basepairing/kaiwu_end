@@ -194,30 +194,23 @@ def _to_sample_array(tensor):
     return tensor.detach().cpu().numpy()
 
 
-def _is_remote_agent(agent):
-    class_path = f"{agent.__class__.__module__}.{agent.__class__.__name__}".lower()
-    if "remote" in class_path:
-        return True
-    if "local" in class_path:
-        return False
-
-    try:
-        from common_python.config.config_control import CONFIG
-    except Exception:
-        return False
-    return str(getattr(CONFIG, "wrapper_type", "")).lower() == "remote"
-
-
 def _learn_or_send_sample_data(agent, sample_data, logger):
-    """Dispatch remote rollouts to learner; retain local-mode compatibility."""
-    if _is_remote_agent(agent):
+    """Prefer Kaiwu transport; only a real LocalAgent learns in-process.
+
+    The platform passes the user-defined ``Agent`` class to AISRV, so class
+    names and ``wrapper_type`` cannot reliably distinguish remote execution.
+    The transport method itself is the authoritative capability check.
+    """
+    sender = getattr(agent, "send_sample_data", None)
+    if callable(sender):
         try:
-            agent.send_sample_data(sample_data)
+            sender(sample_data)
             logger.info(f"[PPO] sent {len(sample_data)} samples to learner")
             return
-        except RuntimeError as exc:
+        except (RuntimeError, NotImplementedError) as exc:
             message = str(exc)
-            if "LocalAgent" not in message and "单机模式" not in message:
+            local_markers = ("LocalAgent", "local mode", "单机模式")
+            if not any(marker in message for marker in local_markers):
                 raise
             logger.warning(f"[PPO] sample send unavailable; fallback to local learn: {exc}")
 
