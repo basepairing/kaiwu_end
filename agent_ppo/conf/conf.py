@@ -134,7 +134,10 @@ class RobustTrackConfig(StageConfig):
     name = "robust_track"
     task_type = "track"
     algorithm = "ppo"
-    ckpt_name = "model.ckpt-robust-track"
+    # Keep the checkpoint suffix to one alphabetic segment.  The platform
+    # health probe only extracts IDs from model.ckpt-[a-z]*-[0-9].* names.
+    # This matches the pre-rebuild TrackNav checkpoint convention.
+    ckpt_name = "model.ckpt-nav"
     num_goal_obs = 7
     critic_use_encoder = False
 
@@ -154,7 +157,9 @@ class RobustTrackConfig(StageConfig):
     schedule = "adaptive"
     init_noise_std = 0.8
     min_normalized_std = [0.08, 0.04, 0.08] * 4
-    model_save_interval = 100
+    # A 2048-env PPO update is expensive; keep model progress comfortably
+    # inside the platform watchdog window.
+    model_save_interval = 20
 
 
 class LBCLocoConfig(StageConfig):

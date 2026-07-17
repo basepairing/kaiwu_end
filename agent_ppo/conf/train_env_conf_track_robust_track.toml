@@ -51,11 +51,24 @@ lin_vel_y = [0.0, 0.0]
 ang_vel_yaw = [0.0, 0.0]
 
 # Training-only actor perturbation.  The critic always receives clean state.
-# update 0-24: clean; 25-99: clean/mild; 100-249: +medium; >=250: 5% hard.
+# A phase can advance only after both its minimum update and a sustained
+# competence gate are satisfied.  Dense motion regression rolls it back.
 [robustness]
 enabled = true
 goal_dims = 3
-phase_updates = [25, 100, 250]
+phase_min_updates = [300, 900, 2400]
+phase_min_dwell_updates = [300, 300, 600]
+ema_alpha = 0.05
+promotion_patience = 40
+regression_patience = 80
+regression_grace_updates = 120
+regression_ratio = 0.55
+
+# Thresholds for clean->mild, mild->medium, and medium->hard.
+promotion_path_progress = [0.30, 0.50, 0.65]
+promotion_track_reward = [0.015, 0.020, 0.025]
+promotion_reach_goal = [0.010, 0.015, 0.020]
+promotion_settled_goal = [0.0, 0.0, 0.001]
 
 # A weak walking bootstrap only.  Navigation is optimized by path_progress.
 [rewards.track_lin_vel_xy]

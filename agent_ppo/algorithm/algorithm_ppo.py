@@ -212,7 +212,7 @@ class AlgorithmPPO:
 
         self.storage.compute_returns(last_values, self.gamma, self.lam)
 
-    def learn(self, list_sample_data=None) -> tuple:
+    def learn(self) -> tuple:
         """
         Train the policy using PPO algorithm
         使用PPO算法训练策略
@@ -229,17 +229,11 @@ class AlgorithmPPO:
 
         # Get mini-batch generator
         # 获取mini-batch生成器
-        has_sample_data = list_sample_data is not None and len(list_sample_data) > 0
-        if has_sample_data:
-            generator = self._mini_batch_generator_from_sample_data(list_sample_data)
-        else:
-            generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
 
         # Training loop over mini-batches
         # mini-batch训练循环
-        num_updates = 0
         for sample_idx, sample in enumerate(generator):
-            num_updates += 1
             # Unpack sample data
             # 解包样本数据
             (
@@ -353,7 +347,7 @@ class AlgorithmPPO:
 
         # Average losses
         # 平均损失
-        num_updates = max(1, num_updates)
+        num_updates = self.num_learning_epochs * self.num_mini_batches
         mean_value_loss /= num_updates
         mean_surrogate_loss /= num_updates
         mean_entropy_loss /= num_updates
@@ -364,63 +358,6 @@ class AlgorithmPPO:
 
         self.train_step += 1
         return mean_surrogate_loss, mean_value_loss, mean_entropy_loss
-
-    def _mini_batch_generator_from_sample_data(self, list_sample_data):
-        """Build PPO mini-batches from transitions received by remote learner."""
-        flattened = self._stack_sample_data(list_sample_data)
-        batch_size = flattened["observations"].shape[0]
-        if batch_size <= 0:
-            return
-
-        mini_batch_size = max(1, batch_size // self.num_mini_batches)
-        for _ in range(self.num_learning_epochs):
-            indices = torch.randperm(batch_size, requires_grad=False, device=self.device)
-            for start in range(0, batch_size, mini_batch_size):
-                batch_idx = indices[start : start + mini_batch_size]
-                yield (
-                    flattened["observations"][batch_idx],
-                    flattened["critic_observations"][batch_idx],
-                    flattened["actions"][batch_idx],
-                    flattened["values"][batch_idx],
-                    flattened["advantages"][batch_idx],
-                    flattened["returns"][batch_idx],
-                    flattened["old_actions_log_prob"][batch_idx],
-                    flattened["old_mu"][batch_idx],
-                    flattened["old_sigma"][batch_idx],
-                    (None, None),
-                    None,
-                )
-
-    def _stack_sample_data(self, list_sample_data):
-        field_map = {
-            "observations": "obs",
-            "critic_observations": "critic_obs",
-            "actions": "actions",
-            "values": "values",
-            "advantages": "advantages",
-            "returns": "returns",
-            "old_actions_log_prob": "old_actions_log_prob",
-            "old_mu": "old_mu",
-            "old_sigma": "old_sigma",
-        }
-        return {
-            flat_name: self._stack_sample_field(list_sample_data, sample_name)
-            for flat_name, sample_name in field_map.items()
-        }
-
-    def _stack_sample_field(self, list_sample_data, field_name):
-        tensors = []
-        for sample in list_sample_data:
-            value = getattr(sample, field_name)
-            if isinstance(value, torch.Tensor):
-                tensor = value.detach().to(device=self.device, dtype=torch.float32)
-            else:
-                tensor = torch.as_tensor(value, dtype=torch.float32, device=self.device)
-            if tensor.dim() == 0:
-                tensor = tensor.view(1)
-            tensors.append(tensor)
-        stacked = torch.stack(tensors, dim=0)
-        return torch.nan_to_num(stacked, nan=0.0, posinf=0.0, neginf=0.0)
 
     def _update_learning_rate(
         self,

@@ -12,7 +12,7 @@ from common_python.utils.common_func import Frame
 import os
 import time
 from agent_ppo.conf.conf import Config
-from agent_ppo.feature.definition import RolloutStorage, SampleData, sample_process
+from agent_ppo.feature.definition import RolloutStorage
 from tools.utils import load_reward_keys_from_monitor_config
 import torch
 from collections import deque, defaultdict
@@ -129,6 +129,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         num_envs=agent.num_envs,
         num_actions=agent.num_actions,
         device=agent.device,
+        logger=logger,
     )
 
     last_obs, last_critic_obs = torch.clone(obs), torch.clone(critic_obs)
@@ -137,10 +138,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     # Main Training Loop
     # 主训练循环
+    # Keep training until the platform sends a manual stop signal.
     while True:
         logger.info(f"Episode {episode} start, usr_conf is {usr_conf}")
         start_time = time.time()
-        robustness.set_update(episode)
 
         # Phase 1: Data Collection
         # 阶段1：数据收集
@@ -161,12 +162,15 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         )
 
         episode += 1
+        # Advance robustness only after sustained competence; rollback is also
+        # evaluated here before the next rollout receives stronger noise.
+        robustness.observe_update(episode, ep_infos)
 
         # Phase 2: Policy Update
         # 阶段2：策略更新
-        sample_data = _build_sample_data_from_storage(storage)
-        if sample_data:
-            _learn_or_send_sample_data(agent, sample_data, logger)
+        # The current platform uses LocalAgent: AISRV and learner live in the
+        # same training process, so PPO must update directly from storage.
+        agent.learn(list_sample_data=None)
         # Reset buffer pointer for next data collection
         # 重置 buffer 指针，为下一轮数据收集做准备
         storage.clear()
@@ -184,58 +188,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
         # Phase 4: Model Saving
         # 阶段4：模型保存
-        if episode % agent.save_interval == 0:
-            agent.save_model()
+        if episode == 1 or episode % agent.save_interval == 0:
+            logger.info(f"Saving checkpoint at episode {episode}")
+            agent.save_model(id=str(episode))
 
     env.close()
-
-
-def _to_sample_array(tensor):
-    return tensor.detach().cpu().numpy()
-
-
-def _learn_or_send_sample_data(agent, sample_data, logger):
-    """Prefer Kaiwu transport; only a real LocalAgent learns in-process.
-
-    The platform passes the user-defined ``Agent`` class to AISRV, so class
-    names and ``wrapper_type`` cannot reliably distinguish remote execution.
-    The transport method itself is the authoritative capability check.
-    """
-    sender = getattr(agent, "send_sample_data", None)
-    if callable(sender):
-        try:
-            sender(sample_data)
-            logger.info(f"[PPO] sent {len(sample_data)} samples to learner")
-            return
-        except (RuntimeError, NotImplementedError) as exc:
-            message = str(exc)
-            local_markers = ("LocalAgent", "local mode", "单机模式")
-            if not any(marker in message for marker in local_markers):
-                raise
-            logger.warning(f"[PPO] sample send unavailable; fallback to local learn: {exc}")
-
-    agent.learn(list_sample_data=sample_data)
-    logger.info(f"[PPO] local learn on {len(sample_data)} samples")
-
-
-def _build_sample_data_from_storage(storage):
-    flattened = storage._flatten_buffers()
-    samples = []
-    for index in range(flattened["observations"].shape[0]):
-        samples.append(
-            SampleData(
-                obs=_to_sample_array(flattened["observations"][index]),
-                critic_obs=_to_sample_array(flattened["critic_observations"][index]),
-                actions=_to_sample_array(flattened["actions"][index]),
-                values=_to_sample_array(flattened["values"][index]),
-                advantages=_to_sample_array(flattened["advantages"][index]),
-                returns=_to_sample_array(flattened["returns"][index]),
-                old_actions_log_prob=_to_sample_array(flattened["old_actions_log_prob"][index]),
-                old_mu=_to_sample_array(flattened["old_mu"][index]),
-                old_sigma=_to_sample_array(flattened["old_sigma"][index]),
-            )
-        )
-    return sample_process(samples)
 
 
 def _extract_metric_value(ep_info, key, device):

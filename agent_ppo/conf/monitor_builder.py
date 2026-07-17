@@ -131,6 +131,22 @@ def build_monitor():
         .add_panel(name="Action gain error", name_en="robustness_gain_error", type="line")
             .add_metric(metrics_name="robustness_gain_error", expr="avg(robustness_gain_error{})")
             .end_panel()
+        .add_panel(name="进度能力均值", name_en="robustness_ema_path_progress", type="line")
+            .add_metric(metrics_name="robustness_ema_path_progress",
+                        expr="avg(robustness_ema_path_progress{})")
+            .end_panel()
+        .add_panel(name="跟踪能力均值", name_en="robustness_ema_track_reward", type="line")
+            .add_metric(metrics_name="robustness_ema_track_reward",
+                        expr="avg(robustness_ema_track_reward{})")
+            .end_panel()
+        .add_panel(name="升级连续轮数", name_en="robustness_promotion_streak", type="line")
+            .add_metric(metrics_name="robustness_promotion_streak",
+                        expr="avg(robustness_promotion_streak{})")
+            .end_panel()
+        .add_panel(name="回退连续轮数", name_en="robustness_regression_streak", type="line")
+            .add_metric(metrics_name="robustness_regression_streak",
+                        expr="avg(robustness_regression_streak{})")
+            .end_panel()
         .end_group()
         .build()
     )
