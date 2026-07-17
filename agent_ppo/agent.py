@@ -287,7 +287,7 @@ class Agent(BaseAgent):
         """
         if self.is_lbc:
             return None
-        return self.algorithm.learn()
+        return self.algorithm.learn(list_sample_data)
 
     def predict(self, list_obs_data):
         """
