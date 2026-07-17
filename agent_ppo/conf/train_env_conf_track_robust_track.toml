@@ -64,6 +64,15 @@ weight = 0.35
 std = 0.25
 command_name = "base_velocity"
 
+# Required by the platform's ang_vel_cmd_levels curriculum.  Keep the weight
+# tiny because the real navigation objective, not a zero-yaw command, decides
+# when the robot should turn toward UWB.
+[rewards.track_ang_vel_z]
+weight = 0.01
+[rewards.track_ang_vel_z.params]
+std = 0.50
+command_name = "base_velocity"
+
 [rewards.path_progress]
 weight = 4.0
 [rewards.path_progress.params]

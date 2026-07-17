@@ -118,7 +118,7 @@ def build_monitor():
             .add_metric(metrics_name="reward_termination", expr="avg(reward_termination{})")
             .end_panel()
         .end_group()
-        .add_group(group_name="Sim-to-real curriculum", group_name_en="robustness")
+        .add_group(group_name="鲁棒性课程", group_name_en="robustness")
         .add_panel(name="Robustness phase", name_en="robustness_phase", type="line")
             .add_metric(metrics_name="robustness_phase", expr="avg(robustness_phase{})")
             .end_panel()
