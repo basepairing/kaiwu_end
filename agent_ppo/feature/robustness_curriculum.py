@@ -27,7 +27,11 @@ class RobustnessCurriculum:
         self.action_gain = torch.ones(self.num_envs, self.num_actions, device=self.device)
         self.delay_enabled = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.previous_action = torch.zeros(self.num_envs, self.num_actions, device=self.device)
-        self.previous_goal = None
+        # Keep persistent buffers created outside torch.inference_mode().  The
+        # rollout loop only copies values into them; replacing them with
+        # `tensor.clone()` inside inference mode would turn them into inference
+        # tensors that cannot be updated by the next curriculum phase.
+        self.previous_goal = torch.zeros(self.num_envs, self.goal_dims, device=self.device)
         self._last_stats = {}
         self.set_update(0, force=True)
 
@@ -85,8 +89,7 @@ class RobustnessCurriculum:
     def reset(self, dones):
         mask = dones.to(self.device).bool().reshape(-1)
         self._resample(mask)
-        if self.previous_goal is not None:
-            self.previous_goal[mask] = 0.0
+        self.previous_goal[mask] = 0.0
 
     def augment_observation(self, obs):
         if not self.enabled or obs.shape[1] < self.goal_dims:
@@ -94,8 +97,11 @@ class RobustnessCurriculum:
         out = obs.clone()
         start = out.shape[1] - 7
         goal = out[:, start : start + self.goal_dims]
-        if self.previous_goal is None or self.previous_goal.shape != goal.shape:
-            self.previous_goal = goal.clone()
+        if self.previous_goal.shape != goal.shape:
+            raise RuntimeError(
+                f"Robustness goal buffer shape {tuple(self.previous_goal.shape)} "
+                f"does not match actor goal shape {tuple(goal.shape)}"
+            )
 
         # Feature contract: local x/10, local y/10, distance/20.
         x, y = goal[:, 0] * 10.0, goal[:, 1] * 10.0
@@ -118,7 +124,7 @@ class RobustnessCurriculum:
         stale = torch.rand(self.num_envs, device=self.device) < stale_p
         noisy = torch.where(stale.unsqueeze(1), self.previous_goal, noisy)
         out[:, start : start + self.goal_dims] = noisy
-        self.previous_goal = noisy.clone()
+        self.previous_goal.copy_(noisy)
         self._last_stats = {
             "robustness_phase": float(self.phase),
             "robustness_stale_ratio": stale.float().mean().item(),
@@ -132,7 +138,7 @@ class RobustnessCurriculum:
             return action
         gained = action * self.action_gain
         executed = torch.where(self.delay_enabled.unsqueeze(1), self.previous_action, gained)
-        self.previous_action = gained.clone()
+        self.previous_action.copy_(gained)
         return executed
 
     def stats(self):
