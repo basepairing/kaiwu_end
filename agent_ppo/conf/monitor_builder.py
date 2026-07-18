@@ -422,6 +422,11 @@ def build_monitor():
             .add_metric(metrics_name="reward_feet_clearance", expr="avg(reward_feet_clearance{})")
             .add_metric(metrics_name="reward_feet_swing_forward", expr="avg(reward_feet_swing_forward{})")
             .end_panel()
+        .add_panel(name="地形自适应动作", name_en="terrain_adaptive_motion", type="line")
+            .add_metric(metrics_name="reward_flat_speed_lag", expr="avg(reward_flat_speed_lag{})")
+            .add_metric(metrics_name="reward_adaptive_action_rate", expr="avg(reward_adaptive_action_rate{})")
+            .add_metric(metrics_name="reward_adaptive_lin_vel_z", expr="avg(reward_adaptive_lin_vel_z{})")
+            .end_panel()
         .end_group()
 
         # TrackNav-LBC camera distillation diagnostics.

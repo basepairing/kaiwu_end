@@ -44,6 +44,28 @@ class RewardProcess(RewardProcessBase):
         error = cmd[:, :2] - asset.data.root_lin_vel_b[:, :2]
         return torch.exp(-torch.sum(torch.square(error), dim=1) / max(std * std, 1e-6))
 
+    def _reward_flat_speed_lag(
+        self,
+        command_name: str = "base_velocity",
+        deadband: float = 0.02,
+        max_lag: float = 0.20,
+        min_command: float = 0.10,
+    ):
+        """Penalize sluggish flat-ground response without rewarding overspeed.
+
+        The stair gate removes this pressure near risers, where a deliberate
+        foothold is preferable to charging forward.  On flat terrain this term
+        teaches the policy to retain commanded speed despite actuator lag.
+        """
+        asset = self._get_robot_asset()
+        cmd_vx = self._tracking_command(command_name)[:, 0]
+        actual_vx = asset.data.root_lin_vel_b[:, 0]
+        lag = torch.clamp(cmd_vx - actual_vx - float(deadband), min=0.0, max=float(max_lag))
+        flat_gate = 1.0 - self._stair_context_gate()
+        return flat_gate * (cmd_vx > float(min_command)).float() * torch.square(
+            lag / max(float(max_lag), 1.0e-6)
+        )
+
     def _reward_command_speed_advantage(
         self,
         command_name: str = "base_velocity",
@@ -419,7 +441,7 @@ class RewardProcess(RewardProcessBase):
         term_mgr = self.env.termination_manager
         return term_mgr.terminated | term_mgr.time_outs
 
-    def _reward_action_smoothness(self):
+    def _reward_action_smoothness(self, stair_relief: float = 0.65):
         """2nd-order action smoothness penalty (squared action acceleration).
 
 
@@ -432,21 +454,49 @@ class RewardProcess(RewardProcessBase):
             self.env._smooth_prev_prev = prev.clone()
         accel = curr - 2.0 * prev + self.env._smooth_prev_prev
         self.env._smooth_prev_prev = prev.clone()
-        return torch.sum(torch.square(accel), dim=1)
+        cost = torch.sum(torch.square(accel), dim=1)
+        relief = 1.0 - torch.clamp(self._stair_context_gate() * float(stair_relief), 0.0, 0.90)
+        return cost * relief
 
-    def _reward_action_delta_limit(self, max_delta: float = 0.18):
+    def _reward_action_delta_limit(self, max_delta: float = 0.18, stair_max_delta: float = 0.34):
         """Penalize only per-step action changes above the desired limit."""
         curr = self.env.action_manager.action
         prev = self.env.action_manager.prev_action
-        excess = torch.relu(torch.abs(curr - prev) - max(float(max_delta), 0.0))
+        gate = self._stair_context_gate().unsqueeze(1)
+        limit = float(max_delta) + gate * (float(stair_max_delta) - float(max_delta))
+        excess = torch.relu(torch.abs(curr - prev) - torch.clamp(limit, min=0.0))
         return torch.sum(torch.square(excess), dim=1)
 
-    def _reward_action_magnitude_limit(self, soft_limit: float = 2.5, hard_limit: float = 3.5):
+    def _reward_action_magnitude_limit(
+        self,
+        soft_limit: float = 2.5,
+        hard_limit: float = 3.5,
+        stair_soft_limit: float = 3.0,
+        stair_hard_limit: float = 3.8,
+    ):
         """Soft barrier against rare action tails that are unsafe on hardware."""
         action = self.env.action_manager.action
-        soft = torch.relu(torch.abs(action) - float(soft_limit))
-        hard = torch.relu(torch.abs(action) - float(hard_limit))
+        gate = self._stair_context_gate().unsqueeze(1)
+        soft_threshold = float(soft_limit) + gate * (float(stair_soft_limit) - float(soft_limit))
+        hard_threshold = float(hard_limit) + gate * (float(stair_hard_limit) - float(hard_limit))
+        soft = torch.relu(torch.abs(action) - soft_threshold)
+        hard = torch.relu(torch.abs(action) - hard_threshold)
         return torch.sum(torch.square(soft) + 3.0 * torch.square(hard), dim=1)
+
+    def _reward_adaptive_action_rate(self, stair_relief: float = 0.60):
+        """First-order action penalty with extra bandwidth on stairs."""
+        curr = self.env.action_manager.action
+        prev = self.env.action_manager.prev_action
+        cost = torch.sum(torch.square(curr - prev), dim=1)
+        relief = 1.0 - torch.clamp(self._stair_context_gate() * float(stair_relief), 0.0, 0.90)
+        return cost * relief
+
+    def _reward_adaptive_lin_vel_z(self, stair_relief: float = 0.80):
+        """Suppress flat-ground bouncing while allowing vertical stair motion."""
+        asset = self._get_robot_asset()
+        cost = torch.square(asset.data.root_lin_vel_b[:, 2])
+        relief = 1.0 - torch.clamp(self._stair_context_gate() * float(stair_relief), 0.0, 0.95)
+        return cost * relief
 
     def _reward_torque_margin(self, soft_ratio: float = 0.72, max_torque: float = 23.5):
         """Penalize sustained operation near the Go2 joint-torque envelope."""
@@ -526,14 +576,16 @@ class RewardProcess(RewardProcessBase):
         pitch_excess = torch.relu(torch.abs(pitch) - max(float(max_pitch_rad), 0.0))
         return torch.square(roll_excess) + torch.square(pitch_excess)
 
-    def _reward_energy(self):
+    def _reward_energy(self, stair_relief: float = 0.50):
         """Energy penalty: sum of |torque  joint_velocity|.
 
 
          energy
         """
         asset = self._get_robot_asset()
-        return torch.sum(torch.abs(asset.data.applied_torque * asset.data.joint_vel), dim=1)
+        power = torch.sum(torch.abs(asset.data.applied_torque * asset.data.joint_vel), dim=1)
+        relief = 1.0 - torch.clamp(self._stair_context_gate() * float(stair_relief), 0.0, 0.85)
+        return power * relief
 
     def _reward_energy_score_formula(self):
         """Platform-aligned energy score: exp(-0.01 * sum(|torque  joint_vel|)).
@@ -641,7 +693,7 @@ class RewardProcess(RewardProcessBase):
     # Gait quality rewards (Round-4 addition)
     # -----------------------------------------------------------------------
 
-    def _reward_dof_vel(self):
+    def _reward_dof_vel(self, stair_relief: float = 0.45):
         """Penalize large joint velocities (L2 norm of joint velocity vector).
 
          L2
@@ -649,7 +701,9 @@ class RewardProcess(RewardProcessBase):
         Ref: baseline gait regularization reward design.
         """
         asset = self._get_robot_asset()
-        return torch.sum(torch.square(asset.data.joint_vel), dim=1)
+        cost = torch.sum(torch.square(asset.data.joint_vel), dim=1)
+        relief = 1.0 - torch.clamp(self._stair_context_gate() * float(stair_relief), 0.0, 0.80)
+        return cost * relief
 
     def _reward_base_lateral_vel(self, command_name: str = "base_velocity"):
         """Penalize untracked lateral (Y-axis) velocity to prevent crab walking.
@@ -985,6 +1039,7 @@ class RewardProcess(RewardProcessBase):
         slip_scale: float = 0.18,
         stair_pitch_scale: float = 0.80,
         stair_slip_scale: float = 0.28,
+        stair_positive_boost: float = 0.65,
     ):
         """Goal progress gated by posture and foot grip.
 
@@ -1008,6 +1063,14 @@ class RewardProcess(RewardProcessBase):
         asset = self._get_robot_asset()
         roll, pitch = self._quat_to_roll_pitch(asset.data.root_quat_w)
         stair_gate = self._stair_context_gate()
+        # A safe forward step on stairs is rarer and more valuable than the
+        # same progress on flat ground.  Boost only positive progress so this
+        # cannot reward falling or sliding backwards.
+        progress = torch.where(
+            progress > 0.0,
+            progress * (1.0 + stair_gate * float(stair_positive_boost)),
+            progress,
+        )
         effective_pitch_scale = (
             float(pitch_scale)
             + stair_gate * (float(stair_pitch_scale) - float(pitch_scale))
@@ -1424,6 +1487,8 @@ class RewardProcess(RewardProcessBase):
         still_speed: float = 0.08,
         grace_steps: int = 25,
         ramp_steps: int = 75,
+        stair_grace_steps: int = 12,
+        stair_ramp_steps: int = 45,
         goal_radius: float = 0.8,
     ):
         """Increasing cost for sustained stalls, ignoring brief careful footholds."""
@@ -1440,8 +1505,11 @@ class RewardProcess(RewardProcessBase):
             self.env._real_stuck_steps + 1,
             torch.zeros_like(self.env._real_stuck_steps),
         )
-        excess = torch.relu(self.env._real_stuck_steps.float() - float(grace_steps))
-        return torch.clamp(excess / max(float(ramp_steps), 1.0), max=1.0)
+        stair_gate = self._stair_context_gate()
+        effective_grace = float(grace_steps) + stair_gate * (float(stair_grace_steps) - float(grace_steps))
+        effective_ramp = float(ramp_steps) + stair_gate * (float(stair_ramp_steps) - float(ramp_steps))
+        excess = torch.relu(self.env._real_stuck_steps.float() - effective_grace)
+        return torch.clamp(excess / torch.clamp(effective_ramp, min=1.0), max=1.0)
 
     def _reward_navigation_time(self):
         return torch.ones(self.env.num_envs, device=self.env.device)

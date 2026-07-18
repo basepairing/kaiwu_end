@@ -133,6 +133,14 @@ max_lag = 0.30 # 与新的最大前进速度一致。
 lag_penalty_scale = 1.25 # 低速惩罚倍率；大于 1 表示低速比超速更不划算。
 min_command = 0.10 # 命令速度超过 0.1 才启用此项。
 
+[rewards.flat_speed_lag] # 平地低速响应惩罚，不奖励超速且在楼梯前自动关闭。
+weight = -1.0
+[rewards.flat_speed_lag.params]
+command_name = "base_velocity"
+deadband = 0.02
+max_lag = 0.20
+min_command = 0.10
+
 [rewards.track_ang_vel_z] # yaw 角速度跟随奖励。
 weight = 0.05 # 权重很低；当前不希望它强行按命令转，因为命令 yaw 固定为 0。
 [rewards.track_ang_vel_z.params] # yaw 速度跟随参数。
@@ -140,7 +148,12 @@ std = 0.35 # yaw 误差容忍度。
 command_name = "base_velocity" # 使用 base_velocity 的 yaw 命令。
 
 [rewards.lin_vel_z] # 竖直速度惩罚。
-weight = -0.35 # 惩罚身体上下乱跳；已降权，避免完全压制上楼/越障需要的 z 运动。
+weight = 0.0 # 改由 adaptive_lin_vel_z 在楼梯上自动放宽。
+
+[rewards.adaptive_lin_vel_z]
+weight = -0.35
+[rewards.adaptive_lin_vel_z.params]
+stair_relief = 0.80
 
 [rewards.ang_vel_xy] # roll/pitch 角速度惩罚。
 weight = -0.35 # 惩罚机身横滚/俯仰抖动；已降权，避免和 pose_score_formula 重复太重。
@@ -150,6 +163,8 @@ weight = -1.2e-6 # 加强关节加速度约束，降低快速抽动。
 
 [rewards.energy] # 原始能耗惩罚。
 weight = -7.0e-5 # 直接惩罚 torque*joint_vel；已降权，主能耗信号交给 energy_score_formula。
+[rewards.energy.params]
+stair_relief = 0.50 # 台阶上允许短时发力，平地仍保持原能耗约束。
 
 [rewards.energy_score_formula] # 官方能耗评分拟合奖励。
 weight = 0.0 # 关闭逐帧评分拟合，避免站稳省电却不完赛的局部最优。
@@ -166,21 +181,31 @@ weight = -0.25 # 保持合理高度；已降权，避免把狗压成保守慢走
 target_height = 0.38 # 目标机身高度 0.38m，接近 Go2 标准站姿。
 
 [rewards.action_rate] # 动作一阶变化惩罚。
-weight = -0.012 # 保留硬件友好性，但允许碎石/台阶上的快速恢复动作。
+weight = 0.0 # 改由 adaptive_action_rate 按地形分配动作带宽。
+
+[rewards.adaptive_action_rate]
+weight = -0.012
+[rewards.adaptive_action_rate.params]
+stair_relief = 0.60
 
 [rewards.action_smoothness] # 动作二阶变化惩罚。
 weight = -0.008 # 降低过度平滑造成的恢复迟钝。
+[rewards.action_smoothness.params]
+stair_relief = 0.65
 
 [rewards.action_delta_limit] # 超过期望单步关节动作变化时才惩罚。
 weight = -0.08
 [rewards.action_delta_limit.params]
 max_delta = 0.22 # 给必要的踏步与失衡恢复留出动作带宽。
+stair_max_delta = 0.34 # 楼梯触阶后允许更快抬腿/收腿。
 
 [rewards.action_magnitude_limit]
 weight = -0.08
 [rewards.action_magnitude_limit.params]
 soft_limit = 2.5
 hard_limit = 3.5
+stair_soft_limit = 3.0
+stair_hard_limit = 3.8
 
 [rewards.torque_margin]
 weight = -0.18
@@ -275,6 +300,8 @@ weight = -0.04 # 脚撞台阶/墙会扣分；权重很低，避免太保守。
 
 [rewards.dof_vel] # 关节速度惩罚。
 weight = -3.0e-4 # 进一步抑制关节高速运动，缩小真机冲击。
+[rewards.dof_vel.params]
+stair_relief = 0.45
 
 [rewards.base_lateral_vel] # 侧向速度误差惩罚。
 weight = -0.16 # 当前 vy 命令为 0，所以主要惩罚侧滑/螃蟹步。
@@ -283,7 +310,7 @@ weight = -0.16 # 当前 vy 命令为 0，所以主要惩罚侧滑/螃蟹步。
 weight = -0.25 # 鼓励步态节奏对称；已降权，避免过分限制跑跳。
 
 [rewards.feet_clearance] # 摆动脚清障奖励。
-weight = 0.20 # 修正净空坐标后强化抬腿；到达目标即封顶，避免追求过高动作。
+weight = 0.26 # 台阶触边失败仍明显，适度增强已修正的净空学习信号。
 [rewards.feet_clearance.params] # 摆动脚清障参数。
 command_name = "base_velocity" # 有速度命令时才启用清障奖励。
 target_height = 0.075 # 平地保持自然净空，台阶再按扫描高度追加。
@@ -298,7 +325,7 @@ near_x_end = 10 # 高度扫描前向区域结束。
 delta_quantile = 0.85 # 用高度变化的 85% 分位估计前方障碍高度。
 
 [rewards.feet_swing_forward] # 摆动脚向前奖励。
-weight = 0.04 # 修正到机身坐标系后温和鼓励跨过阶沿，不强迫过大步幅。
+weight = 0.06 # 在机身坐标系中适度加强前伸，减少原地高抬腿顶阶。
 [rewards.feet_swing_forward.params] # 摆动脚向前参数。
 command_name = "base_velocity" # 有前进命令时才启用。
 target_forward = 0.12 # 比原值略增，给真机跟踪滞后留余量但不放大关节饱和。
@@ -356,6 +383,7 @@ pitch_scale = 0.55
 slip_scale = 0.18
 stair_pitch_scale = 0.80 # 楼梯允许必要的大俯仰，不让进展奖励在台阶上消失。
 stair_slip_scale = 0.28 # 容忍落脚瞬间的短暂滑动，但仍抑制持续打滑。
+stair_positive_boost = 0.65 # 楼梯上的安全正向进展额外加权，直接反制贴阶磨蹭。
 
 [rewards.stair_transition_stability]
 weight = -0.35 # 只在楼梯及其交界抑制侧滑、侧倾、突转和硬着陆。
@@ -487,4 +515,6 @@ min_command = 0.10
 still_speed = 0.08
 grace_steps = 25
 ramp_steps = 75
+stair_grace_steps = 12 # 台阶前约0.24秒无进展即开始施压。
+stair_ramp_steps = 45 # 约0.9秒内将持续卡阶惩罚拉满。
 goal_radius = 0.8
