@@ -87,6 +87,10 @@ class TrackSim2RealAugmenter:
             ids = torch.nonzero(mask, as_tuple=False).squeeze(-1)
             count = int(ids.numel())
             s = max(self.strength, 0.05 if self.update == 0 else 0.0)
+            actuator_s = s * max(
+                0.0,
+                min(float(self.config.get("actuator_strength_scale", 0.55)), 1.0),
+            )
 
             yaw_max = float(self.config.get("uwb_bearing_bias_rad", 0.05)) * s
             scale_max = float(self.config.get("uwb_distance_scale_error", 0.04)) * s
@@ -99,14 +103,31 @@ class TrackSim2RealAugmenter:
             self.proprio_bias[ids, 9:21] = torch.randn(count, 12, device=self.device) * (0.004 * s)
             self.proprio_bias[ids, 21:33] = torch.randn(count, 12, device=self.device) * (0.035 * s)
 
-            global_gain = self._uniform((count, 1), 1.0 - 0.04 * s, 1.0 + 0.04 * s)
-            joint_gain = self._uniform((count, self.num_actions), 1.0 - 0.06 * s, 1.0 + 0.06 * s)
+            # Actuator uncertainty is episode-constant, matching calibration and
+            # bus latency better than frame-to-frame jitter.  It has a separate
+            # scale because one full control-frame delay is much more damaging
+            # to a gait than the same nominal amount of sensor noise.
+            global_gain = self._uniform(
+                (count, 1), 1.0 - 0.04 * actuator_s, 1.0 + 0.04 * actuator_s
+            )
+            joint_gain = self._uniform(
+                (count, self.num_actions),
+                1.0 - 0.06 * actuator_s,
+                1.0 + 0.06 * actuator_s,
+            )
             self.action_gain[ids] = global_gain * joint_gain
-            self.action_bias[ids] = self._uniform((count, self.num_actions), -0.015 * s, 0.015 * s)
-            delay_probability = min(float(self.config.get("action_delay_probability", 0.35)) * s, 0.65)
+            self.action_bias[ids] = self._uniform(
+                (count, self.num_actions), -0.015 * actuator_s, 0.015 * actuator_s
+            )
+            delay_probability = min(
+                float(self.config.get("action_delay_probability", 0.35)) * actuator_s,
+                0.35,
+            )
             self.action_delay[ids] = (torch.rand(count, device=self.device) < delay_probability).long()
             self.response_alpha[ids] = self._uniform(
-                (count, 1), 0.0, float(self.config.get("response_alpha_max", 0.12)) * s
+                (count, 1),
+                0.0,
+                float(self.config.get("response_alpha_max", 0.12)) * actuator_s,
             )
             proprio_delay_probability = min(float(self.config.get("proprio_delay_probability", 0.10)) * s, 0.30)
             self.proprio_delay_mask[ids] = torch.rand(count, device=self.device) < proprio_delay_probability
@@ -223,6 +244,10 @@ class TrackSim2RealAugmenter:
                 "sim2real_action_delay_ratio": self.action_delay.float().mean(),
                 "sim2real_action_gain_error": torch.abs(self.action_gain - 1.0).mean(),
                 "sim2real_action_response_lag": self.response_alpha.mean(),
+                "sim2real_actuator_strength": action.new_tensor(
+                    float(self.strength)
+                    * max(0.0, min(float(self.config.get("actuator_strength_scale", 0.55)), 1.0))
+                ),
             }
             return executed, metrics
 

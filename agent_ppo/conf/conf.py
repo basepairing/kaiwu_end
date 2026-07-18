@@ -184,11 +184,11 @@ class TrackNavConfig(LocomotionConfig):
     max_normalized_std = [0.18, 0.10, 0.18] * 4
     # Let the policy learn recovery behaviour while bounding cumulative drift
     # from the platform-preloaded navigation policy.
-    action_anchor_coef = 0.35
-    action_anchor_ema = 0.001
-    reference_kl_coef = 0.05
-    hard_reference_kl = 0.04
-    target_update_kl = 0.001
+    action_anchor_coef = 0.42
+    action_anchor_ema = 0.0015
+    reference_kl_coef = 0.08
+    hard_reference_kl = 0.03
+    target_update_kl = 0.0008
     model_save_interval = 20
 
 

@@ -47,18 +47,19 @@ add_noise = true # 给观测加噪声，提升策略鲁棒性。
 # 训练侧时序随机化：只改变数值，不改变维度；原始观测仍为304维，Actor输入仍为80维。
 [sim2real]
 enabled = true
-clean_updates = 60
-ramp_updates = 600
-max_strength = 1.0
+clean_updates = 180 # 先让预训练步态在新奖励下稳定，再引入迁移扰动。
+ramp_updates = 1500 # 扰动缓慢增长，避免一小时后突然压垮步态。
+max_strength = 0.55 # 不再把所有误差同时拉满；保留可学习的鲁棒区间。
+actuator_strength_scale = 0.55 # 执行器扰动单独降档，最终一帧延迟环境约占7%。
 uwb_bearing_bias_rad = 0.05
 uwb_distance_scale_error = 0.04
 uwb_stale_probability = 0.003
 uwb_dropout_probability = 0.0005
 height_scan_noise_std = 0.008
-height_scan_stale_probability = 0.008
-proprio_delay_probability = 0.10
+height_scan_stale_probability = 0.006
+proprio_delay_probability = 0.08
 action_delay_probability = 0.25
-response_alpha_max = 0.12
+response_alpha_max = 0.10
 
 [init_state] # 初始状态配置。
 pos = [0.0, 0.0, 0.35] # 初始机身位置；z=0.35 米，避免出生太低或太高。
@@ -85,13 +86,13 @@ enabled = false # 关闭手写导航器；当前要求纯 RL 学 Track。
 
 [rl_navigation] # PPO workflow 里的阶段速度锚点配置。
 phase_command_enabled = true # 开启阶段速度锚点，会覆盖 obs/command 里的前进速度锚点。
-pre_maze_lin_vel_x = [0.25, 0.30] # 开阔路段保持低速前进。
+pre_maze_lin_vel_x = [0.20, 0.26] # 非迷宫统一采用真机稳态速度，降低速度超调。
 slope_lin_vel_x = [0.20, 0.28] # 坡面降低速度，减少姿态冲击。
 stairs_lin_vel_x = [0.16, 0.24] # 台阶使用更保守的速度锚点。
 maze_lin_vel_x = [0.12, 0.22] # 迷宫近障碍区域进一步降速。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
-terrain_phase_speed_enabled = true # 开启地形识别后可给坡/楼梯/平地不同速度锚点。
+terrain_phase_speed_enabled = false # 当前坡面被大量误判为楼梯，先停用分类调速，仅保留诊断曲线。
 terrain_row_start = 3 # 高度扫描网格中用于识别地形的起始行。
 terrain_row_end = 13 # 高度扫描网格中用于识别地形的结束行。
 terrain_front_cols = 8# 只看前方 8 列高度扫描，判断接下来是坡还是楼梯。
@@ -110,7 +111,7 @@ eval_command = [0.3, 0.0, 0.0] # 评估与真机上限一致，避免评估仍�
 # 这些奖励保留基本运动能力，但多数辅助项已经降权，主信号让给评分拟合。
 # -----------------------------------------------------------------------------
 [rewards.track_lin_vel_xy] # 线速度跟随奖励：让实际 vx/vy 靠近命令速度。
-weight = 0.80 # 保留基础步态跟踪，但不再让仿真评分项主导实机策略。
+weight = 1.25 # 恢复速度锚定，抑制实际0.48m/s远高于0.23m/s命令的超调。
 [rewards.track_lin_vel_xy.params] # 线速度跟随参数。
 std = 0.15 # 低速目标下收紧跟踪误差，重点学稳而不是追求高速。
 command_name = "base_velocity" # 使用 Isaac Lab 的 base_velocity 命令。
@@ -189,7 +190,7 @@ force_threshold = 100.0
 force_scale = 180.0
 
 [rewards.base_speed_limit] # 实际机身速度超过真机目标时惩罚。
-weight = -5.0
+weight = -8.0 # 加强真机速度上限，避免扰动训练演化成高速冲刺策略。
 [rewards.base_speed_limit.params]
 max_forward_speed = 0.30
 max_lateral_speed = 0.12

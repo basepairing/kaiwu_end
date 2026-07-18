@@ -414,6 +414,7 @@ def build_monitor():
         .add_panel(name="执行器时序误差", name_en="sim2real_actuator", type="line")
             .add_metric(metrics_name="sim2real_action_delay_ratio", expr="avg(sim2real_action_delay_ratio{})")
             .add_metric(metrics_name="sim2real_action_gain_error", expr="avg(sim2real_action_gain_error{})")
+            .add_metric(metrics_name="sim2real_actuator_strength", expr="avg(sim2real_actuator_strength{})")
             .end_panel()
         .end_group()
 
