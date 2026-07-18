@@ -129,5 +129,5 @@ slow_distance = 1.00
 turn_in_place_angle_rad = 1.0472
 
 [camera.depth_camera]
-offset_pos = [0.486886, 0.024533, 0.079897]
-offset_rot = [0.995199, -0.001619, 0.097217, 0.011225]
+offset_pos = [0.377246, 0.025511, 0.022645]
+offset_rot = [0.944077, 0.026107, 0.321230, -0.069630]

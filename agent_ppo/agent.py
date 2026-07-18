@@ -781,14 +781,50 @@ class Agent(BaseAgent):
             P2 (首训): model.ckpt-locomotion-{id}.pkl → 按前缀拆分教师
             miss: FileNotFoundError
         """
+        checkpoint_id = str(id)
         ckpt_name = getattr(self.stage, "ckpt_name", "model.ckpt-lbc-loco")
-        main_path = f"{path}/{ckpt_name}-{str(id)}.pkl"
-        alias_path = f"{path}/model.ckpt-{str(id)}.pkl"
-        teacher_paths = [
-            alias_path,
-            f"{path}/model.ckpt-track-nav-{str(id)}.pkl",
-            f"{path}/model.ckpt-locomotion-{str(id)}.pkl",
-        ]
+        extensions = ("pkl", "pth", "pt")
+
+        def _paths_for_prefix(prefix):
+            return [
+                os.path.join(path, f"{prefix}-{checkpoint_id}.{ext}")
+                for ext in extensions
+            ]
+
+        def _dedupe(paths):
+            return list(dict.fromkeys(paths))
+
+        # Platform products retain the prefix used when they were saved.
+        # Current TrackNav uses model.ckpt-nav, older runs used
+        # model.ckpt-track-nav/model.ckpt, so also discover any product that
+        # ends in the selected model ID.
+        discovered_paths = []
+        available_files = []
+        if os.path.isdir(path):
+            available_files = sorted(os.listdir(path))
+            id_suffixes = tuple(
+                f"{separator}{checkpoint_id}.{ext}"
+                for separator in ("-", "_")
+                for ext in extensions
+            )
+            discovered_paths = [
+                os.path.join(path, name)
+                for name in available_files
+                if name.lower().endswith(id_suffixes)
+            ]
+
+        main_paths = _dedupe(
+            _paths_for_prefix(ckpt_name)
+            + _paths_for_prefix("model.ckpt")
+            + discovered_paths
+        )
+        teacher_paths = _dedupe(
+            _paths_for_prefix("model.ckpt-nav")
+            + _paths_for_prefix("model.ckpt-track-nav")
+            + _paths_for_prefix("model.ckpt")
+            + _paths_for_prefix("model.ckpt-locomotion")
+            + discovered_paths
+        )
 
         def _is_lbc_checkpoint(candidate):
             if not os.path.exists(candidate):
@@ -801,16 +837,24 @@ class Agent(BaseAgent):
                 and checkpoint.get("format") == self.algorithm_name
             )
 
+        def _first_lbc_checkpoint(candidates):
+            return next(
+                (
+                    candidate
+                    for candidate in candidates
+                    if os.path.isfile(candidate) and _is_lbc_checkpoint(candidate)
+                ),
+                None,
+            )
+
         # Eval 路径：模拟真机视角
         is_eval = getattr(self, "is_eval", False)
         if is_eval:
-            vision_path = main_path if os.path.exists(main_path) else None
-            if vision_path is None and _is_lbc_checkpoint(alias_path):
-                vision_path = alias_path
+            vision_path = _first_lbc_checkpoint(main_paths)
             if vision_path is None:
                 raise FileNotFoundError(
                     f"[LBC-Loco eval] Required vision ckpt not found; tried "
-                    f"{main_path} and {alias_path}. "
+                    f"{main_paths}. Available files: {available_files}. "
                     f"Eval mode simulates real-robot deployment and cannot fall back to "
                     f"teacher-only ckpt."
                 )
@@ -819,7 +863,8 @@ class Agent(BaseAgent):
             return
 
         # 训练期路径 P1: 续训 main ckpt
-        if os.path.exists(main_path):
+        main_path = _first_lbc_checkpoint(main_paths)
+        if main_path is not None:
             self.algorithm.load(
                 main_path,
                 expected_format=self.algorithm_name,
@@ -828,19 +873,6 @@ class Agent(BaseAgent):
             self.cur_model_name = main_path
             self.logger.info(
                 f"[LBC-Loco] Loaded main ckpt {main_path} "
-                f"(iter={self.algorithm.current_iteration})"
-            )
-            return
-
-        if _is_lbc_checkpoint(alias_path):
-            self.algorithm.load(
-                alias_path,
-                expected_format=self.algorithm_name,
-                load_optimizer=True,
-            )
-            self.cur_model_name = alias_path
-            self.logger.info(
-                f"[LBC-Loco] Loaded platform-alias student ckpt {alias_path} "
                 f"(iter={self.algorithm.current_iteration})"
             )
             return
@@ -865,8 +897,9 @@ class Agent(BaseAgent):
 
         raise FileNotFoundError(
             f"[LBC-Loco] No ckpt found in {path}/: "
-            f"tried {main_path}/{alias_path} (resume) and "
-            f"{teacher_paths} (first-train teacher)."
+            f"tried {main_paths} (resume) and "
+            f"{teacher_paths} (first-train teacher). "
+            f"Available files: {available_files}."
         )
 
     def _load_lbc_loco_for_eval(self, vision_path):
