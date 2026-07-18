@@ -378,7 +378,18 @@ class RewardProcess(RewardProcessBase):
                 failure = failure & ~term_mgr.get_term("goal_reached")
         except Exception:
             pass
-        return failure.float()
+        # RewardManager multiplies terms by step_dt.  Divide event terms here so
+        # their TOML weight is an episode-level penalty instead of a tiny
+        # one-frame penalty (e.g. -45 means -45, not -0.9 at dt=0.02).
+        return failure.float() / self._step_dt()
+
+    def _step_dt(self) -> float:
+        """Return the control step used by RewardManager."""
+        return max(float(getattr(self.env, "step_dt", 0.02)), 1.0e-6)
+
+    def _done_mask(self):
+        term_mgr = self.env.termination_manager
+        return term_mgr.terminated | term_mgr.time_outs
 
     def _reward_action_smoothness(self):
         """2nd-order action smoothness penalty (squared action acceleration).
@@ -401,6 +412,59 @@ class RewardProcess(RewardProcessBase):
         prev = self.env.action_manager.prev_action
         excess = torch.relu(torch.abs(curr - prev) - max(float(max_delta), 0.0))
         return torch.sum(torch.square(excess), dim=1)
+
+    def _reward_action_magnitude_limit(self, soft_limit: float = 2.5, hard_limit: float = 3.5):
+        """Soft barrier against rare action tails that are unsafe on hardware."""
+        action = self.env.action_manager.action
+        soft = torch.relu(torch.abs(action) - float(soft_limit))
+        hard = torch.relu(torch.abs(action) - float(hard_limit))
+        return torch.sum(torch.square(soft) + 3.0 * torch.square(hard), dim=1)
+
+    def _reward_torque_margin(self, soft_ratio: float = 0.72, max_torque: float = 23.5):
+        """Penalize sustained operation near the Go2 joint-torque envelope."""
+        asset = self._get_robot_asset()
+        ratio = torch.abs(asset.data.applied_torque) / max(float(max_torque), 1.0e-6)
+        excess = torch.relu(ratio - float(soft_ratio)) / max(1.0 - float(soft_ratio), 1.0e-6)
+        return torch.clamp(torch.mean(torch.square(excess), dim=1), max=1.0)
+
+    def _reward_touchdown_impact(self, force_threshold: float = 100.0, force_scale: float = 180.0):
+        """Bounded penalty for hard foot impacts on stairs, stones and drops."""
+        sensor_cfg = self._get_foot_sensor_cfg()
+        contact_sensor = self.env.scene.sensors[sensor_cfg.name]
+        force = contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
+        peak = torch.linalg.norm(force, dim=-1).max(dim=1)[0]
+        impact = torch.relu(peak - float(force_threshold)) / max(float(force_scale), 1.0e-6)
+        return torch.clamp(impact, max=1.0).mean(dim=1)
+
+    def _reward_tilt_recovery(
+        self,
+        trigger_roll: float = 0.22,
+        trigger_pitch: float = 0.35,
+        recovery_scale: float = 0.08,
+    ):
+        """Reward reducing tilt only after the robot becomes noticeably unsafe."""
+        asset = self._get_robot_asset()
+        roll, pitch = self._quat_to_roll_pitch(asset.data.root_quat_w)
+        tilt = torch.abs(roll) + torch.abs(pitch)
+        if not hasattr(self.env, "_real_prev_tilt") or self.env._real_prev_tilt.shape != tilt.shape:
+            self.env._real_prev_tilt = tilt.clone()
+            self.env._real_prev_tilt_valid = torch.zeros_like(tilt, dtype=torch.bool)
+        previous = self.env._real_prev_tilt
+        dangerous = (torch.abs(roll) > float(trigger_roll)) | (torch.abs(pitch) > float(trigger_pitch))
+        recovery = torch.clamp(
+            (previous - tilt) / (self._step_dt() * max(float(recovery_scale), 1.0e-6)),
+            -1.0,
+            1.0,
+        )
+        done = self._done_mask()
+        recovery = torch.where(
+            self.env._real_prev_tilt_valid & dangerous & ~done,
+            recovery,
+            torch.zeros_like(recovery),
+        )
+        self.env._real_prev_tilt = tilt.clone()
+        self.env._real_prev_tilt_valid = ~done
+        return recovery
 
     def _reward_base_speed_limit(
         self,
@@ -680,6 +744,66 @@ class RewardProcess(RewardProcessBase):
         scan = scanner.data.pos_w[:, 2:3] - scanner.data.ray_hits_w[..., 2]
         return scan.view(self.env.num_envs, 16, 16)
 
+    def _stair_context_gate(
+        self,
+        body_y_start: int = 3,
+        body_y_end: int = 13,
+        near_x_start: int = 1,
+        near_x_end: int = 9,
+        step_threshold: float = 0.075,
+        second_diff_threshold: float = 0.045,
+        lateral_std_threshold: float = 0.20,
+        temperature: float = 0.025,
+    ):
+        """Return a soft gate for stairs and their immediate transitions.
+
+        Stair risers have repeated depth-axis height jumps that are nearly
+        uniform across the track width.  Using a soft gate keeps the reward
+        continuous at the flat/stair boundary and avoids treating maze walls
+        or isolated stones as stairs.
+        """
+        raw_step_key = getattr(self.env, "common_step_counter", None)
+        step_key = int(raw_step_key) if raw_step_key is not None else None
+        if (
+            step_key is not None
+            and getattr(self.env, "_stair_gate_step", None) == step_key
+            and hasattr(self.env, "_stair_gate_cache")
+        ):
+            return self.env._stair_gate_cache
+
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+
+        y0 = max(int(body_y_start), 0)
+        y1 = min(int(body_y_end), grid.shape[1])
+        x0 = max(int(near_x_start), 0)
+        x1 = min(int(near_x_end), grid.shape[2])
+        sector = grid[:, y0:y1, x0:x1]
+        if sector.shape[1] == 0 or sector.shape[2] <= 1:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+
+        dx = sector[:, :, 1:] - sector[:, :, :-1]
+        step_strength = torch.quantile(dx.abs().flatten(1), 0.85, dim=1)
+        if dx.shape[2] > 1:
+            second_diff = (dx[:, :, 1:] - dx[:, :, :-1]).abs().mean(dim=(1, 2))
+        else:
+            second_diff = torch.zeros_like(step_strength)
+        lateral_std = sector.std(dim=1, unbiased=False).mean(dim=1)
+
+        temp = max(float(temperature), 1.0e-6)
+        edge_score = torch.maximum(
+            step_strength - float(step_threshold),
+            second_diff - float(second_diff_threshold),
+        )
+        edge_gate = torch.sigmoid(edge_score / temp)
+        uniform_gate = torch.sigmoid((float(lateral_std_threshold) - lateral_std) / temp)
+        gate = edge_gate * uniform_gate
+        if step_key is not None:
+            self.env._stair_gate_step = step_key
+            self.env._stair_gate_cache = gate
+        return gate
+
     def _goal_vector_body(self):
         local_goal, dist = self._goal_delta_body()
         denom = torch.clamp(dist, min=1e-6).unsqueeze(1)
@@ -808,6 +932,101 @@ class RewardProcess(RewardProcessBase):
         projection = torch.sum(body_xy * goal_dir, dim=1)
         return torch.clamp(projection / max(max_speed, 1e-6), min=-1.0, max=1.0) * (dist > 0.6).float()
 
+    def _reward_safe_path_progress(
+        self,
+        max_speed: float = 0.60,
+        negative_scale: float = 0.15,
+        roll_scale: float = 0.30,
+        pitch_scale: float = 0.55,
+        slip_scale: float = 0.18,
+        stair_pitch_scale: float = 0.80,
+        stair_slip_scale: float = 0.28,
+    ):
+        """Goal progress gated by posture and foot grip.
+
+        Unsafe rushing cannot compensate for slipping or excessive tilt, while
+        short negative progress remains cheap enough for maze detours.
+        """
+        _, distance = self._goal_delta_body()
+        if not hasattr(self.env, "_safe_prev_goal_dist") or self.env._safe_prev_goal_dist.shape != distance.shape:
+            self.env._safe_prev_goal_dist = distance.clone()
+            self.env._safe_prev_goal_valid = torch.zeros_like(distance, dtype=torch.bool)
+        done = self._done_mask()
+        progress = (self.env._safe_prev_goal_dist - distance) / self._step_dt()
+        progress = torch.where(progress < 0.0, progress * float(negative_scale), progress)
+        progress = torch.clamp(progress, -float(max_speed), float(max_speed))
+        progress = torch.where(
+            self.env._safe_prev_goal_valid & ~done,
+            progress,
+            torch.zeros_like(progress),
+        )
+
+        asset = self._get_robot_asset()
+        roll, pitch = self._quat_to_roll_pitch(asset.data.root_quat_w)
+        stair_gate = self._stair_context_gate()
+        effective_pitch_scale = (
+            float(pitch_scale)
+            + stair_gate * (float(stair_pitch_scale) - float(pitch_scale))
+        )
+        posture_gate = torch.exp(
+            -torch.square(roll / max(float(roll_scale), 1.0e-6))
+            -torch.square(pitch / torch.clamp(effective_pitch_scale, min=1.0e-6))
+        )
+        slip = self._reward_feet_slide()
+        effective_slip_scale = (
+            float(slip_scale)
+            + stair_gate * (float(stair_slip_scale) - float(slip_scale))
+        )
+        grip_gate = torch.exp(-slip / torch.clamp(effective_slip_scale, min=1.0e-6))
+
+        self.env._safe_prev_goal_dist = distance.clone()
+        self.env._safe_prev_goal_valid = ~done
+        return progress * posture_gate * grip_gate
+
+    def _reward_stair_transition_stability(
+        self,
+        lateral_deadband: float = 0.06,
+        lateral_scale: float = 0.18,
+        roll_deadband: float = 0.12,
+        roll_scale: float = 0.24,
+        yaw_deadband: float = 0.30,
+        yaw_scale: float = 0.55,
+        impact_weight: float = 0.35,
+    ):
+        """Penalize sideways drift and impact only around stair transitions.
+
+        Pitch is intentionally not penalized here: a pronounced pitch response
+        is necessary for climbing and descending.  The term instead targets
+        the failure modes that transfer poorly to hardware: lateral slip,
+        roll, abrupt yaw and hard landings at the first/last stair edge.
+        """
+        gate = self._stair_context_gate()
+        asset = self._get_robot_asset()
+        roll, _ = self._quat_to_roll_pitch(asset.data.root_quat_w)
+        lateral = torch.relu(torch.abs(asset.data.root_lin_vel_b[:, 1]) - float(lateral_deadband))
+        lateral = torch.square(lateral / max(float(lateral_scale), 1.0e-6))
+        roll_excess = torch.relu(torch.abs(roll) - float(roll_deadband))
+        roll_excess = torch.square(roll_excess / max(float(roll_scale), 1.0e-6))
+        yaw = torch.relu(torch.abs(asset.data.root_ang_vel_b[:, 2]) - float(yaw_deadband))
+        yaw = torch.square(yaw / max(float(yaw_scale), 1.0e-6))
+        impact = self._reward_touchdown_impact()
+        penalty = lateral + roll_excess + yaw + float(impact_weight) * impact
+        return gate * torch.clamp(penalty, max=3.0)
+
+    def _reward_goal_braking(
+        self,
+        slow_radius: float = 1.5,
+        stop_radius: float = 0.6,
+        max_decel: float = 0.30,
+    ):
+        """Penalize entering the goal region too fast to stop safely."""
+        asset = self._get_robot_asset()
+        _, distance, direction = self._goal_vector_body()
+        radial_speed = torch.sum(asset.data.root_lin_vel_b[:, :2] * direction, dim=1)
+        remaining = torch.clamp(distance - float(stop_radius), min=0.0)
+        allowed = torch.sqrt(2.0 * max(float(max_decel), 1.0e-6) * remaining)
+        return (distance < float(slow_radius)).float() * torch.square(torch.relu(radial_speed - allowed))
+
     def _reward_goal_backtrack_penalty(self, deadband: float = 0.02):
         """Penalize velocity whose projection moves away from the target."""
         robot = self._get_robot_asset()
@@ -829,7 +1048,11 @@ class RewardProcess(RewardProcessBase):
         robot_pos = robot.data.root_pos_w[:, :2]
         goal_pos = self.env.goal_positions[:, :2]
         dist = torch.norm(goal_pos - robot_pos, dim=1)
-        return (dist < threshold).float()
+        inside = dist < threshold
+        previous = getattr(self.env, "_task_complete_inside", torch.zeros_like(inside))
+        event = inside & ~previous
+        self.env._task_complete_inside = torch.where(self._done_mask(), torch.zeros_like(inside), inside)
+        return event.float() / self._step_dt()
 
     def _reward_wall_proximity(
         self,
@@ -1150,6 +1373,31 @@ class RewardProcess(RewardProcessBase):
         cmd_speed = torch.linalg.norm(cmd[:, :2], dim=1)
         body_speed = torch.linalg.norm(robot.data.root_lin_vel_b[:, :2], dim=1)
         return ((cmd_speed > min_command) & (body_speed < still_speed) & (dist > 0.8)).float()
+
+    def _reward_stuck_duration(
+        self,
+        min_command: float = 0.10,
+        still_speed: float = 0.08,
+        grace_steps: int = 25,
+        ramp_steps: int = 75,
+        goal_radius: float = 0.8,
+    ):
+        """Increasing cost for sustained stalls, ignoring brief careful footholds."""
+        asset = self._get_robot_asset()
+        _, distance = self._goal_delta_body()
+        command = self._tracking_command("base_velocity")
+        commanded = torch.linalg.norm(command[:, :2], dim=1) > float(min_command)
+        stopped = torch.linalg.norm(asset.data.root_lin_vel_b[:, :2], dim=1) < float(still_speed)
+        active = commanded & stopped & (distance > float(goal_radius)) & ~self._done_mask()
+        if not hasattr(self.env, "_real_stuck_steps") or self.env._real_stuck_steps.shape != distance.shape:
+            self.env._real_stuck_steps = torch.zeros_like(distance, dtype=torch.long)
+        self.env._real_stuck_steps = torch.where(
+            active,
+            self.env._real_stuck_steps + 1,
+            torch.zeros_like(self.env._real_stuck_steps),
+        )
+        excess = torch.relu(self.env._real_stuck_steps.float() - float(grace_steps))
+        return torch.clamp(excess / max(float(ramp_steps), 1.0), max=1.0)
 
     def _reward_navigation_time(self):
         return torch.ones(self.env.num_envs, device=self.env.device)

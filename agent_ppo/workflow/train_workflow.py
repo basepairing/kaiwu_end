@@ -18,6 +18,8 @@ from tools.utils import load_reward_keys_from_monitor_config
 import torch
 from collections import deque, defaultdict
 
+from agent_ppo.feature.track_sim2real import TrackSim2RealAugmenter
+
 
 class VelocityStageCurriculum:
     """Performance-based velocity curriculum for command range expansion.
@@ -429,10 +431,27 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             "uses pure-RL maze navigation. No local planner will override commands."
         )
 
+    sim2real_augmenter = None
+    sim2real_conf = usr_conf.get("sim2real", {})
+    if bool(sim2real_conf.get("enabled", False)):
+        sim2real_augmenter = TrackSim2RealAugmenter(
+            num_envs=agent.num_envs,
+            num_actions=agent.num_actions,
+            device=agent.device,
+            config=sim2real_conf,
+            logger=logger,
+        )
+        logger.info(
+            "[Sim2Real] actor-only sensor randomization and actuator dynamics enabled; "
+            "critic observations remain clean"
+        )
+
     # Main Training Loop
     while True:
         logger.info(f"Episode {episode} start, usr_conf is {usr_conf}")
         start_time = time.time()
+        if sim2real_augmenter is not None:
+            sim2real_augmenter.set_update(episode)
 
         # Phase 1: Data Collection
         last_obs, last_critic_obs, storage_stats = collect_rollout_batch(
@@ -450,6 +469,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             lenbuffer,
             usr_conf,
             nav_controller=nav_controller,
+            sim2real_augmenter=sim2real_augmenter,
         )
 
         episode += 1
@@ -467,6 +487,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             cur_episode_length.zero_()
             if nav_controller is not None:
                 nav_controller.reset(agent.num_envs, agent.device)
+            if sim2real_augmenter is not None:
+                sim2real_augmenter.reset_all()
 
         # framework=True allows the business workflow to trigger the learner
         # directly without passing an external sample batch.
@@ -1372,6 +1394,7 @@ def collect_rollout_batch(
     lenbuffer,
     usr_conf,
     nav_controller=None,
+    sim2real_augmenter=None,
 ):
     """Collect one fixed-length rollout batch and update episode statistics."""
     transition = RolloutStorage.Transition()
@@ -1395,9 +1418,16 @@ def collect_rollout_batch(
                 usr_conf,
                 logger,
             )
+            sim2real_obs_stats = {}
+            if sim2real_augmenter is not None:
+                # Corrupt actor input only.  Keeping privileged critic input clean
+                # implements asymmetric training and improves sample efficiency.
+                policy_obs, sim2real_obs_stats = sim2real_augmenter.apply_observation(policy_obs)
             for key, value in nav_stats.items():
                 nav_metric_values[key].append(value.float().mean())
             for key, value in phase_stats.items():
+                nav_metric_values[key].append(value.float().mean())
+            for key, value in sim2real_obs_stats.items():
                 nav_metric_values[key].append(value.float().mean())
 
             # Predict actions
@@ -1434,6 +1464,14 @@ def collect_rollout_batch(
             # Clip joint actions for env
             #
             command_actions = torch.clip(joint_actions, -6.0, 6.0).to(agent.device)
+            sim2real_action_stats = {}
+            if sim2real_augmenter is not None:
+                # PPO stores the sampled policy action while the simulator sees
+                # the imperfectly executed action, matching real actuator dynamics.
+                command_actions, sim2real_action_stats = sim2real_augmenter.apply_action(command_actions)
+                command_actions = torch.clip(command_actions, -6.0, 6.0)
+                for key, value in sim2real_action_stats.items():
+                    nav_metric_values[key].append(value.float().mean())
             if i == 0:
                 logger.info(f"clipped_action:{command_actions}")
 
@@ -1461,6 +1499,8 @@ def collect_rollout_batch(
             )
             if nav_controller is not None:
                 nav_controller.reset(dones=dones)
+            if sim2real_augmenter is not None:
+                sim2real_augmenter.reset(dones)
             _reset_finished_phase_command_state(env, dones)
 
             # Update episode statistics (always, regardless of decimation)

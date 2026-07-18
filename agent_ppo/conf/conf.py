@@ -171,19 +171,24 @@ class TrackNavConfig(LocomotionConfig):
     num_goal_obs = 3
     # Use fixed, tiny updates and anchor every actor step to the preloaded
     # TrackNav policy so safety tuning cannot cumulatively erase navigation.
-    lr = 2.0e-6
+    lr = 5.0e-6
     schedule = "fixed"
     num_learning_epochs = 1
     num_mini_batches = 4
     num_steps_per_env = 48
-    clip_param = 0.05
-    entropy_coef = 0.0001
+    clip_param = 0.04
+    entropy_coef = 0.0
     desired_kl = 0.0005
     init_noise_std = 0.80
     min_normalized_std = [0.05, 0.025, 0.05] * 4
     max_normalized_std = [0.18, 0.10, 0.18] * 4
-    action_anchor_coef = 0.75
-    action_anchor_ema = 0.01
+    # Let the policy learn recovery behaviour while bounding cumulative drift
+    # from the platform-preloaded navigation policy.
+    action_anchor_coef = 0.35
+    action_anchor_ema = 0.001
+    reference_kl_coef = 0.05
+    hard_reference_kl = 0.04
+    target_update_kl = 0.001
     model_save_interval = 20
 
 

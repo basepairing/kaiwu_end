@@ -638,7 +638,6 @@ class Agent(BaseAgent):
                 [
                     f"model.ckpt-track-nav-{checkpoint_id}.pkl",
                     f"model.ckpt-{checkpoint_id}.pkl",
-                    f"model.ckpt-locomotion-{checkpoint_id}.pkl",
                 ]
             )
         else:
@@ -685,7 +684,15 @@ class Agent(BaseAgent):
                 "for PPO safety fine-tuning."
             )
 
-        if self._ckpt_exact_match(pretrained, current_state):
+        exact_match = self._ckpt_exact_match(pretrained, current_state)
+        if getattr(self.stage, "task_type", "standard") == "track" and not exact_match:
+            raise ValueError(
+                "TrackNav checkpoint shape mismatch. This stage requires the exact "
+                "304-observation/80-actor-input model; refusing a partial 77D locomotion "
+                f"load from {model_file_path}."
+            )
+
+        if exact_match:
             self.model.load_state_dict(pretrained)
             self.logger.info(f"load model {model_file_path} successfully (exact match)")
         else:
