@@ -46,9 +46,24 @@ class TrackSim2RealAugmenter:
         self.proprio_bias = torch.zeros(self.num_envs, self.PROPRIO_DIM, device=self.device)
         self.action_gain = torch.ones(self.num_envs, self.num_actions, device=self.device)
         self.action_bias = torch.zeros(self.num_envs, self.num_actions, device=self.device)
-        self.action_delay = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
-        self.response_alpha = torch.zeros(self.num_envs, 1, device=self.device)
-        self.action_history = torch.zeros(2, self.num_envs, self.num_actions, device=self.device)
+        # Real-robot diagnostics show different command-to-joint delays for the
+        # three Go2 joint groups (hip/thigh/calf).  Keep a per-joint delay and a
+        # deep enough history for the measured 40--80 ms range at 50 Hz.
+        self.action_delay_max_steps = max(
+            1, int(self.config.get("action_delay_history_steps", 4))
+        )
+        self.action_delay = torch.zeros(
+            self.num_envs, self.num_actions, dtype=torch.long, device=self.device
+        )
+        self.response_alpha = torch.zeros(
+            self.num_envs, self.num_actions, device=self.device
+        )
+        self.action_history = torch.zeros(
+            self.action_delay_max_steps + 1,
+            self.num_envs,
+            self.num_actions,
+            device=self.device,
+        )
         self.previous_executed_action = torch.zeros(self.num_envs, self.num_actions, device=self.device)
         self.last_goal = torch.zeros(self.num_envs, 3, device=self.device)
         self.last_scan = torch.zeros(self.num_envs, self.SCAN_END - self.SCAN_START, device=self.device)
@@ -87,10 +102,12 @@ class TrackSim2RealAugmenter:
             ids = torch.nonzero(mask, as_tuple=False).squeeze(-1)
             count = int(ids.numel())
             s = max(self.strength, 0.05 if self.update == 0 else 0.0)
-            actuator_s = s * max(
+            actuator_scale = max(
                 0.0,
                 min(float(self.config.get("actuator_strength_scale", 0.55)), 1.0),
             )
+            curriculum_ratio = min(s / max(self.max_strength, 1.0e-6), 1.0)
+            actuator_s = curriculum_ratio * actuator_scale
 
             yaw_max = float(self.config.get("uwb_bearing_bias_rad", 0.05)) * s
             scale_max = float(self.config.get("uwb_distance_scale_error", 0.04)) * s
@@ -110,25 +127,48 @@ class TrackSim2RealAugmenter:
             global_gain = self._uniform(
                 (count, 1), 1.0 - 0.04 * actuator_s, 1.0 + 0.04 * actuator_s
             )
-            joint_gain = self._uniform(
-                (count, self.num_actions),
-                1.0 - 0.06 * actuator_s,
-                1.0 + 0.06 * actuator_s,
+            group_gain_error = self._joint_group_values(
+                self.config.get("action_gain_error_by_group", [0.06, 0.08, 0.12]),
+                fallback=0.08,
             )
+            joint_gain = 1.0 + self._uniform(
+                (count, self.num_actions), -1.0, 1.0
+            ) * group_gain_error.unsqueeze(0) * actuator_s
             self.action_gain[ids] = global_gain * joint_gain
+            group_bias = self._joint_group_values(
+                self.config.get("action_bias_abs_by_group", [0.015, 0.020, 0.030]),
+                fallback=0.02,
+            )
             self.action_bias[ids] = self._uniform(
-                (count, self.num_actions), -0.015 * actuator_s, 0.015 * actuator_s
+                (count, self.num_actions), -1.0, 1.0
+            ) * group_bias.unsqueeze(0) * actuator_s
+            delay_probability = min(float(self.config.get("action_delay_probability", 0.35)) * actuator_s, 0.90)
+            group_max_delay = self._joint_group_values(
+                self.config.get("action_delay_max_steps_by_group", [3, 2, 4]),
+                fallback=float(self.action_delay_max_steps),
+            ).round().long().clamp_(0, self.action_delay_max_steps)
+            sampled_delay = 1 + torch.floor(
+                torch.rand(count, self.num_actions, device=self.device)
+                * group_max_delay.clamp(min=1).unsqueeze(0).float()
+            ).long()
+            if self.num_actions == 12:
+                # One actuator bus/leg tends to lag together; share the gate
+                # within each leg while retaining hip/thigh/calf delay lengths.
+                use_delay = (
+                    torch.rand(count, 4, 1, device=self.device) < delay_probability
+                ).expand(-1, -1, 3).reshape(count, 12)
+            else:
+                use_delay = torch.rand(count, self.num_actions, device=self.device) < delay_probability
+            self.action_delay[ids] = torch.where(
+                use_delay, sampled_delay, torch.zeros_like(sampled_delay)
             )
-            delay_probability = min(
-                float(self.config.get("action_delay_probability", 0.35)) * actuator_s,
-                0.35,
+            group_response = self._joint_group_values(
+                self.config.get("response_alpha_max_by_group", [0.14, 0.12, 0.22]),
+                fallback=float(self.config.get("response_alpha_max", 0.12)),
             )
-            self.action_delay[ids] = (torch.rand(count, device=self.device) < delay_probability).long()
             self.response_alpha[ids] = self._uniform(
-                (count, 1),
-                0.0,
-                float(self.config.get("response_alpha_max", 0.12)) * actuator_s,
-            )
+                (count, self.num_actions), 0.0, 1.0
+            ) * group_response.unsqueeze(0) * actuator_s
             proprio_delay_probability = min(float(self.config.get("proprio_delay_probability", 0.10)) * s, 0.30)
             self.proprio_delay_mask[ids] = torch.rand(count, device=self.device) < proprio_delay_probability
 
@@ -225,27 +265,52 @@ class TrackSim2RealAugmenter:
             }
             return obs, metrics
 
+    def _joint_group_values(self, values, fallback: float) -> torch.Tensor:
+        """Expand hip/thigh/calf settings to the policy action dimension."""
+        if not isinstance(values, (list, tuple)) or len(values) != 3:
+            values = [fallback, fallback, fallback]
+        groups = torch.tensor(values, device=self.device, dtype=torch.float32)
+        if self.num_actions == 12:
+            # Isaac/Go2 policy order is per-leg: hip, thigh, calf.  This is also
+            # consistent with reward joint indices hip=[0,3,6,9].
+            return groups.repeat(4)
+        # Keep the augmenter usable for non-Go2 action spaces.
+        boundaries = torch.div(
+            torch.arange(self.num_actions, device=self.device) * 3,
+            max(self.num_actions, 1),
+            rounding_mode="floor",
+        ).clamp_(max=2)
+        return groups[boundaries]
+
     def apply_action(self, action: torch.Tensor) -> tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         if not self.enabled or self.strength <= 0.0:
             zero = action.new_tensor(0.0)
             return action, {
                 "sim2real_action_delay_ratio": zero,
+                "sim2real_action_delay_mean_frames": zero,
+                "sim2real_action_delay_nonzero_ratio": zero,
                 "sim2real_action_gain_error": zero,
             }
         with torch.inference_mode(False), torch.no_grad():
             target = action.detach().clone() * self.action_gain + self.action_bias
-            self.action_history[1].copy_(self.action_history[0])
+            self.action_history[1:].copy_(self.action_history[:-1].clone())
             self.action_history[0].copy_(target)
-            env_ids = torch.arange(self.num_envs, device=self.device)
-            delayed_target = self.action_history[self.action_delay, env_ids]
+            env_ids = torch.arange(self.num_envs, device=self.device).unsqueeze(1)
+            action_ids = torch.arange(self.num_actions, device=self.device).unsqueeze(0)
+            delayed_target = self.action_history[
+                self.action_delay, env_ids, action_ids
+            ]
             executed = (1.0 - self.response_alpha) * delayed_target + self.response_alpha * self.previous_executed_action
             self.previous_executed_action.copy_(executed)
             metrics = {
-                "sim2real_action_delay_ratio": self.action_delay.float().mean(),
+                # Preserve the historic ratio name for dashboard compatibility.
+                "sim2real_action_delay_ratio": (self.action_delay > 0).float().mean(),
+                "sim2real_action_delay_mean_frames": self.action_delay.float().mean(),
+                "sim2real_action_delay_nonzero_ratio": (self.action_delay > 0).float().mean(),
                 "sim2real_action_gain_error": torch.abs(self.action_gain - 1.0).mean(),
                 "sim2real_action_response_lag": self.response_alpha.mean(),
                 "sim2real_actuator_strength": action.new_tensor(
-                    float(self.strength)
+                    min(float(self.strength) / max(float(self.max_strength), 1.0e-6), 1.0)
                     * max(0.0, min(float(self.config.get("actuator_strength_scale", 0.55)), 1.0))
                 ),
             }

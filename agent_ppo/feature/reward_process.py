@@ -128,7 +128,18 @@ class RewardProcess(RewardProcessBase):
             .max(dim=1)[0]
         )
         swing = contact_forces <= 1.0
-        foot_height = asset.data.body_pos_w[:, asset_cfg.body_ids, 2] - asset.data.root_pos_w[:, 2].unsqueeze(1)
+        # Clearance must be measured from the support surface, not from the
+        # robot base.  The old ``foot_z - root_z`` value is normally negative
+        # (roughly -0.3 m on Go2), so a positive 0.1 m target was practically
+        # unreachable and the reward stayed near zero.  The highest contacting
+        # foot is a conservative local support-plane estimate at stair
+        # transitions and does not require privileged terrain coordinates.
+        foot_z = asset.data.body_pos_w[:, asset_cfg.body_ids, 2]
+        pos_inf = torch.full_like(foot_z, torch.inf)
+        support_z = torch.where(~swing, foot_z, pos_inf).min(dim=1).values
+        no_support = ~torch.isfinite(support_z)
+        support_z = torch.where(no_support, foot_z.min(dim=1).values, support_z)
+        foot_height = foot_z - support_z.unsqueeze(1)
         command = self._tracking_command(command_name)
         command_speed = torch.norm(command[:, :2], dim=1)
 
@@ -149,8 +160,12 @@ class RewardProcess(RewardProcessBase):
 
         speed_extra = speed_height_scale * torch.clamp(command_speed, 0.0, 1.0)
         dynamic_target_height = target_height + terrain_extra + speed_extra
-        height_error = (foot_height - dynamic_target_height.unsqueeze(1)) / max(std, 1e-6)
-        clearance_reward = torch.exp(-torch.square(height_error))
+        # A one-sided saturated score keeps a useful gradient throughout the
+        # clearance range and stops paying once the target is reached.  The old
+        # Gaussian was almost flat at zero exactly when a foot was far below
+        # the stair target, which made recovery from toe strikes difficult.
+        target = torch.clamp(dynamic_target_height.unsqueeze(1), min=max(std, 1e-3))
+        clearance_reward = torch.clamp(foot_height / target, min=0.0, max=1.0)
         is_moving = command_speed > 0.1
         return torch.sum(clearance_reward * swing.float(), dim=1) * is_moving.float() / max(len(asset_cfg.body_ids), 1)
 
@@ -179,7 +194,20 @@ class RewardProcess(RewardProcessBase):
             .max(dim=1)[0]
         )
         swing = contact_forces <= 1.0
-        foot_forward = asset.data.body_pos_w[:, asset_cfg.body_ids, 0] - asset.data.root_pos_w[:, 0].unsqueeze(1)
+        foot_delta_xy = (
+            asset.data.body_pos_w[:, asset_cfg.body_ids, :2]
+            - asset.data.root_pos_w[:, :2].unsqueeze(1)
+        )
+        quat = asset.data.root_quat_w
+        w, x, y, z = quat.unbind(dim=1)
+        cos_yaw = 1.0 - 2.0 * (y.square() + z.square())
+        sin_yaw = 2.0 * (w * z + x * y)
+        # World displacement rotated into the base-yaw frame.  Using world-x
+        # made this reward change meaning whenever the robot turned.
+        foot_forward = (
+            cos_yaw.unsqueeze(1) * foot_delta_xy[..., 0]
+            + sin_yaw.unsqueeze(1) * foot_delta_xy[..., 1]
+        )
         shortfall = torch.clamp(target_forward - foot_forward, min=0.0)
         forward_reward = torch.exp(-torch.square(shortfall / max(std, 1e-6)))
 
@@ -568,7 +596,23 @@ class RewardProcess(RewardProcessBase):
             target_height: Target base height in meters. /
         """
         asset = self._get_robot_asset()
-        return torch.square(asset.data.root_pos_w[:, 2] - target_height)
+        sensor_cfg = self._get_foot_sensor_cfg()
+        asset_cfg = self._get_foot_asset_cfg()
+        contact_sensor = self.env.scene.sensors[sensor_cfg.name]
+        contact_forces = (
+            contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
+            .norm(dim=-1)
+            .max(dim=1)[0]
+        )
+        foot_z = asset.data.body_pos_w[:, asset_cfg.body_ids, 2]
+        neg_inf = torch.full_like(foot_z, -torch.inf)
+        # Base height is relative to the supporting surface, not world z=0.
+        # The highest loaded foot is the local surface carrying the body while
+        # crossing a riser; this avoids punishing normal upward stair progress.
+        support_z = torch.where(contact_forces > 1.0, foot_z, neg_inf).max(dim=1).values
+        support_z = torch.where(torch.isfinite(support_z), support_z, foot_z.max(dim=1).values)
+        relative_height = asset.data.root_pos_w[:, 2] - support_z
+        return torch.square(relative_height - target_height)
 
     def _reward_hip_to_default(self):
         """Penalize hip joint deviation from default angle (squared sum).

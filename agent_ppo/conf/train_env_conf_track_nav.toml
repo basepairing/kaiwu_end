@@ -25,8 +25,8 @@ sub_terrains = ["pyramid_slope", "pyramid_slope_inv", "pyramid_stairs", "pyramid
 
 [terrain.level_mix] # 自定义难度混合配置，用来控制各难度采样比例。
 enabled = true # 开启难度混合，让训练不是只集中到某几个难度。
-levels = [0, 1, 3, 4, 5, 6, 7, 8, 9] # 参与训练的难度；这里跳过 2，保留 0/1/3-9。
-weights = [0.090, 0.090, 0.100, 0.110, 0.120, 0.130, 0.130, 0.120, 0.110] # 保留高难覆盖，同时增加低中难楼梯重复率，先把稳定通过学扎实。
+levels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] # 全难度覆盖，补回此前缺失的 level 2。
+weights = [0.10, 0.12, 0.14, 0.14, 0.13, 0.10, 0.08, 0.07, 0.06, 0.06] # 低中难楼梯形成主课程，同时持续回放高难避免过拟合。
 pool_size = 200 # 难度池大小；越大采样分布越平滑。
 
 [terrain.track] # Track 赛道结构配置。
@@ -47,10 +47,10 @@ add_noise = true # 给观测加噪声，提升策略鲁棒性。
 # 训练侧时序随机化：只改变数值，不改变维度；原始观测仍为304维，Actor输入仍为80维。
 [sim2real]
 enabled = true
-clean_updates = 180 # 先让预训练步态在新奖励下稳定，再引入迁移扰动。
-ramp_updates = 1500 # 扰动缓慢增长，避免一小时后突然压垮步态。
-max_strength = 0.55 # 不再把所有误差同时拉满；保留可学习的鲁棒区间。
-actuator_strength_scale = 0.55 # 执行器扰动单独降档，最终一帧延迟环境约占7%。
+clean_updates = 240 # 先让预训练步态适应修正后的抬脚奖励，再引入迁移扰动。
+ramp_updates = 2200 # 多帧滞后必须缓慢增长，避免课程切换压垮原有步态。
+max_strength = 0.72 # 覆盖真机观测到的执行误差，但仍保留约三成干净余量。
+actuator_strength_scale = 1.0 # 真机瓶颈是负载下执行跟踪，不再把执行器扰动二次降档。
 uwb_bearing_bias_rad = 0.05
 uwb_distance_scale_error = 0.04
 uwb_stale_probability = 0.003
@@ -58,8 +58,13 @@ uwb_dropout_probability = 0.0005
 height_scan_noise_std = 0.008
 height_scan_stale_probability = 0.006
 proprio_delay_probability = 0.08
-action_delay_probability = 0.25
-response_alpha_max = 0.10
+action_delay_probability = 0.75
+action_delay_history_steps = 4 # 50Hz 下覆盖 0--80ms 动作链路滞后。
+action_delay_max_steps_by_group = [3, 2, 4] # hip/thigh/calf，对齐真机约60/40/80ms。
+action_gain_error_by_group = [0.06, 0.08, 0.12] # 小腿负载误差最大，单独扩大随机化。
+action_bias_abs_by_group = [0.015, 0.020, 0.030]
+response_alpha_max_by_group = [0.18, 0.14, 0.30]
+response_alpha_max = 0.30 # 非12关节模型的兼容回退值。
 
 [init_state] # 初始状态配置。
 pos = [0.0, 0.0, 0.35] # 初始机身位置；z=0.35 米，避免出生太低或太高。
@@ -88,7 +93,7 @@ enabled = false # 关闭手写导航器；当前要求纯 RL 学 Track。
 phase_command_enabled = true # 开启阶段速度锚点，会覆盖 obs/command 里的前进速度锚点。
 pre_maze_lin_vel_x = [0.20, 0.26] # 非迷宫统一采用真机稳态速度，降低速度超调。
 slope_lin_vel_x = [0.20, 0.28] # 坡面降低速度，减少姿态冲击。
-stairs_lin_vel_x = [0.16, 0.24] # 台阶使用更保守的速度锚点。
+stairs_lin_vel_x = [0.16, 0.24] # 当前分类调速关闭，保留原配置供后续校准后启用。
 maze_lin_vel_x = [0.12, 0.22] # 迷宫近障碍区域进一步降速。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
@@ -278,13 +283,13 @@ weight = -0.16 # 当前 vy 命令为 0，所以主要惩罚侧滑/螃蟹步。
 weight = -0.25 # 鼓励步态节奏对称；已降权，避免过分限制跑跳。
 
 [rewards.feet_clearance] # 摆动脚清障奖励。
-weight = 0.11 # 适度加强楼梯清障，但仍用高斯目标限制无意义高抬腿。
+weight = 0.20 # 修正净空坐标后强化抬腿；到达目标即封顶，避免追求过高动作。
 [rewards.feet_clearance.params] # 摆动脚清障参数。
 command_name = "base_velocity" # 有速度命令时才启用清障奖励。
-target_height = 0.10 # 基础目标抬脚高度 0.10m。
-std = 0.06 # 抬脚高度误差容忍度。
-terrain_height_scale = 0.60 # 前方地形越高，目标脚高按此比例增加。
-max_terrain_extra_height = 0.10 # 地形带来的额外抬脚高度最多 0.10m。
+target_height = 0.075 # 平地保持自然净空，台阶再按扫描高度追加。
+std = 0.045 # 对净空不足更敏感。
+terrain_height_scale = 0.85 # 台阶边缘出现时主动提高摆脚目标。
+max_terrain_extra_height = 0.11 # 台阶总目标最高约18.5cm，给真机跟踪误差留裕量。
 speed_height_scale = 0.01 # 速度越快，目标脚高略微增加。
 body_y_start = 5 # 高度扫描横向区域起始。
 body_y_end = 11 # 高度扫描横向区域结束。
@@ -293,10 +298,10 @@ near_x_end = 10 # 高度扫描前向区域结束。
 delta_quantile = 0.85 # 用高度变化的 85% 分位估计前方障碍高度。
 
 [rewards.feet_swing_forward] # 摆动脚向前奖励。
-weight = 0.025 # 防止只抬脚不向前迈；权重很低。
+weight = 0.04 # 修正到机身坐标系后温和鼓励跨过阶沿，不强迫过大步幅。
 [rewards.feet_swing_forward.params] # 摆动脚向前参数。
 command_name = "base_velocity" # 有前进命令时才启用。
-target_forward = 0.11 # 期望摆动脚相对机身向前够 0.11m。
+target_forward = 0.12 # 比原值略增，给真机跟踪滞后留余量但不放大关节饱和。
 std = 0.08 # 脚前伸误差容忍度。
 min_command = 0.10 # 命令速度超过 0.1 才启用。
 
