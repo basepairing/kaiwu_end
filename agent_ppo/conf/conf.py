@@ -284,10 +284,9 @@ class Config:
 
     # Explicit stage selector for both training and evaluation.
     # 训练和评估均显式使用该阶段，避免环境名称误改模型结构。
-    # TrackNav teacher -> depth-camera student distillation.  The platform
-    # preloaded TrackNav checkpoint is split into the frozen scan encoder and
-    # actor; the vision student is initialized and trained by lbc_workflow.
-    CURRENT = TrackLBCLocoConfig
+    # Track PPO training/fine-tuning from the model selected on the platform.
+    # LBC distillation remains available by selecting TrackLBCLocoConfig.
+    CURRENT = TrackNavConfig
 
     @staticmethod
     def load_conf(logger):
