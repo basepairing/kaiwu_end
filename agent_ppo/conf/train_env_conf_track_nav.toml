@@ -47,10 +47,10 @@ add_noise = true # 给观测加噪声，提升策略鲁棒性。
 # 训练侧时序随机化：只改变数值，不改变维度；原始观测仍为304维，Actor输入仍为80维。
 [sim2real]
 enabled = true
-clean_updates = 240 # 先让预训练步态适应修正后的抬脚奖励，再引入迁移扰动。
-ramp_updates = 2200 # 多帧滞后必须缓慢增长，避免课程切换压垮原有步态。
-max_strength = 0.72 # 覆盖真机观测到的执行误差，但仍保留约三成干净余量。
-actuator_strength_scale = 1.0 # 真机瓶颈是负载下执行跟踪，不再把执行器扰动二次降档。
+clean_updates = 8 # 仅保留短暂热身，确保常规训练时能真正进入真机随机化课程。
+ramp_updates = 180 # 约数十分钟平滑升强，避免随机化突然破坏已有步态。
+max_strength = 0.60 # 覆盖主要真机误差，同时保留足够干净样本维持赛道能力。
+actuator_strength_scale = 0.75 # 执行器扰动略弱于传感器扰动，避免楼梯动作被过度延迟。
 uwb_bearing_bias_rad = 0.05
 uwb_distance_scale_error = 0.04
 uwb_stale_probability = 0.003
