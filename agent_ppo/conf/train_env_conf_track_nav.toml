@@ -328,8 +328,8 @@ delta_quantile = 0.85 # 用高度变化的 85% 分位估计前方障碍高度。
 weight = 0.06 # 在机身坐标系中适度加强前伸，减少原地高抬腿顶阶。
 [rewards.feet_swing_forward.params] # 摆动脚向前参数。
 command_name = "base_velocity" # 有前进命令时才启用。
-target_forward = 0.12 # 比原值略增，给真机跟踪滞后留余量但不放大关节饱和。
-std = 0.08 # 脚前伸误差容忍度。
+target_forward = 0.25 # 摆动脚相对机身的前摆速度目标(m/s)，不再奖励静态前脚位置。
+std = 0.08 # 保留兼容参数；当前饱和式前摆速度奖励不使用该值。
 min_command = 0.10 # 命令速度超过 0.1 才启用。
 
 [rewards.score_guidance] # 综合评分引导奖励。
@@ -515,6 +515,6 @@ min_command = 0.10
 still_speed = 0.08
 grace_steps = 25
 ramp_steps = 75
-stair_grace_steps = 12 # 台阶前约0.24秒无进展即开始施压。
-stair_ramp_steps = 45 # 约0.9秒内将持续卡阶惩罚拉满。
+stair_grace_steps = 30 # 台阶前允许约0.6秒调整落脚，避免为躲惩罚而顶撞阶沿。
+stair_ramp_steps = 70 # 随后约1.4秒平滑加压，仍会惩罚真正卡死。
 goal_radius = 0.8

@@ -144,11 +144,9 @@ class RewardProcess(RewardProcessBase):
         contact_sensor = self.env.scene.sensors[sensor_cfg.name]
         asset = self.env.scene[asset_cfg.name]
 
-        contact_forces = (
-            contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
-            .norm(dim=-1)
-            .max(dim=1)[0]
-        )
+        # Current force exposes lift-off immediately; a history maximum keeps a
+        # lifted foot marked as contacting during the crucial early swing.
+        contact_forces = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1)
         swing = contact_forces <= 1.0
         # Clearance must be measured from the support surface, not from the
         # robot base.  The old ``foot_z - root_z`` value is normally negative
@@ -157,10 +155,10 @@ class RewardProcess(RewardProcessBase):
         # foot is a conservative local support-plane estimate at stair
         # transitions and does not require privileged terrain coordinates.
         foot_z = asset.data.body_pos_w[:, asset_cfg.body_ids, 2]
-        pos_inf = torch.full_like(foot_z, torch.inf)
-        support_z = torch.where(~swing, foot_z, pos_inf).min(dim=1).values
+        neg_inf = torch.full_like(foot_z, -torch.inf)
+        support_z = torch.where(~swing, foot_z, neg_inf).max(dim=1).values
         no_support = ~torch.isfinite(support_z)
-        support_z = torch.where(no_support, foot_z.min(dim=1).values, support_z)
+        support_z = torch.where(no_support, foot_z.max(dim=1).values, support_z)
         foot_height = foot_z - support_z.unsqueeze(1)
         command = self._tracking_command(command_name)
         command_speed = torch.norm(command[:, :2], dim=1)
@@ -210,15 +208,13 @@ class RewardProcess(RewardProcessBase):
         contact_sensor = self.env.scene.sensors[sensor_cfg.name]
         asset = self.env.scene[asset_cfg.name]
 
-        contact_forces = (
-            contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
-            .norm(dim=-1)
-            .max(dim=1)[0]
-        )
+        contact_forces = contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1)
         swing = contact_forces <= 1.0
-        foot_delta_xy = (
-            asset.data.body_pos_w[:, asset_cfg.body_ids, :2]
-            - asset.data.root_pos_w[:, :2].unsqueeze(1)
+        # Reward actual forward swing relative to the trunk.  Absolute foot x
+        # rewarded front feet even while stationary and disadvantaged rear feet.
+        foot_rel_vel_w = (
+            asset.data.body_lin_vel_w[:, asset_cfg.body_ids, :2]
+            - asset.data.root_lin_vel_w[:, :2].unsqueeze(1)
         )
         quat = asset.data.root_quat_w
         w, x, y, z = quat.unbind(dim=1)
@@ -226,12 +222,13 @@ class RewardProcess(RewardProcessBase):
         sin_yaw = 2.0 * (w * z + x * y)
         # World displacement rotated into the base-yaw frame.  Using world-x
         # made this reward change meaning whenever the robot turned.
-        foot_forward = (
-            cos_yaw.unsqueeze(1) * foot_delta_xy[..., 0]
-            + sin_yaw.unsqueeze(1) * foot_delta_xy[..., 1]
+        foot_forward_speed = (
+            cos_yaw.unsqueeze(1) * foot_rel_vel_w[..., 0]
+            + sin_yaw.unsqueeze(1) * foot_rel_vel_w[..., 1]
         )
-        shortfall = torch.clamp(target_forward - foot_forward, min=0.0)
-        forward_reward = torch.exp(-torch.square(shortfall / max(std, 1e-6)))
+        forward_reward = torch.clamp(
+            foot_forward_speed / max(float(target_forward), 1.0e-3), min=0.0, max=1.0
+        )
 
         command = self._tracking_command(command_name)
         has_forward_command = command[:, 0] > min_command
