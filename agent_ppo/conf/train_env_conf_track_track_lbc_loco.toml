@@ -64,6 +64,12 @@ max_grad_norm = 1.0
 action_consistency_weight = 2.0
 latent_cosine_weight = 0.25
 temporal_consistency_weight = 0.05
+action_bound_weight = 0.15
+action_slew_weight = 0.20
+action_soft_limit = 2.7
+# Up-weight high-amplitude teacher actions, which mostly occur on stairs and
+# during recovery, without changing the observation or checkpoint format.
+hard_sample_weight = 1.5
 # LBC iterations are much faster than PPO episodes. These values preserve the
 # teammate run's roughly 2-3 minute dashboard/checkpoint cadence without
 # exceeding the platform's two-saves-per-minute limit.
@@ -105,25 +111,29 @@ zero_burst_start_prob = 0.0
 zero_burst_steps = [2, 6]
 
 [lbc_real_sensor_augmentation.uwb]
-bearing_noise_std_rad = 0.0
-distance_noise_std_m = 0.0
-stale_burst_start_prob = 0.0
-stale_burst_steps = [2, 10]
-jump_burst_start_prob = 0.0
-jump_burst_steps = [3, 15]
+update_interval_steps = [8, 12]
+bearing_noise_std_rad = 0.025
+distance_noise_std_m = 0.05
+stale_burst_start_prob = 0.001
+stale_burst_steps = [20, 40]
+jump_burst_start_prob = 0.0003
+jump_burst_steps = [2, 5]
 jump_bearing_max_rad = 0.8
 jump_distance_max_m = 0.8
-dropout_burst_start_prob = 0.0
-dropout_burst_steps = [2, 8]
+dropout_burst_start_prob = 0.0002
+dropout_burst_steps = [5, 15]
 
 [lbc_real_sensor_augmentation.uwb_command]
 # Match the real robot's outer UWB controller instead of distilling at a fixed
 # 0.8 m/s command that deployment never uses.
 enabled = true
-max_vx = 0.30
+max_vx = 0.50
 max_vy = 0.00
 max_wz = 0.40
 yaw_kp = 0.80
+rough_min_vx = 0.22
+rough_edge_start = 0.045
+rough_edge_end = 0.12
 stop_distance = 0.35
 slow_distance = 1.00
 turn_in_place_angle_rad = 1.0472

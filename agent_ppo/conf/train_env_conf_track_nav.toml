@@ -309,6 +309,13 @@ weight = -0.16 # 当前 vy 命令为 0，所以主要惩罚侧滑/螃蟹步。
 [rewards.air_time_variance_penalty] # 四只脚腾空时间方差惩罚。
 weight = -0.25 # 鼓励步态节奏对称；已降权，避免过分限制跑跳。
 
+[rewards.flat_trot_pattern]
+weight = -0.30
+[rewards.flat_trot_pattern.params]
+command_name = "base_velocity"
+min_command = 0.12
+stair_relief = 0.95
+
 [rewards.feet_clearance] # 摆动脚清障奖励。
 weight = 0.26 # 台阶触边失败仍明显，适度增强已修正的净空学习信号。
 [rewards.feet_clearance.params] # 摆动脚清障参数。

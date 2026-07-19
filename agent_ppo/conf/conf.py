@@ -287,7 +287,7 @@ class Config:
     # TrackNav teacher -> depth-camera student distillation.  The platform
     # preloaded TrackNav checkpoint is split into the frozen scan encoder and
     # actor; the vision student is initialized and trained by lbc_workflow.
-    CURRENT = TrackNavConfig
+    CURRENT = TrackLBCLocoConfig
 
     @staticmethod
     def load_conf(logger):

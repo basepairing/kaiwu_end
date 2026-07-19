@@ -747,6 +747,41 @@ class RewardProcess(RewardProcessBase):
         last_air_time = contact_sensor.data.last_air_time[:, sensor_cfg.body_ids]
         return torch.var(torch.clamp(last_air_time, max=0.5), dim=1)
 
+    def _reward_flat_trot_pattern(
+        self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.12,
+        stair_relief: float = 0.95,
+    ):
+        """Penalize non-diagonal two-foot support while moving on flat ground.
+
+        A normal trot alternates FL+RR and FR+RL.  This term targets pacing,
+        front-pair hopping and the observed front-leg catch-up pattern, but is
+        almost disabled on stairs so the policy may place each foot freely.
+        """
+        sensor_cfg = self._get_foot_sensor_cfg()
+        contact_sensor = self.env.scene.sensors[sensor_cfg.name]
+        contact_forces = (
+            contact_sensor.data.net_forces_w_history[:, :, sensor_cfg.body_ids, :]
+            .norm(dim=-1)
+            .max(dim=1)[0]
+        )
+        contacts = contact_forces > 1.0
+        if contacts.shape[1] < 4:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+
+        exactly_two = contacts[:, :4].sum(dim=1) == 2
+        diagonal = (contacts[:, 0] & contacts[:, 3]) | (
+            contacts[:, 1] & contacts[:, 2]
+        )
+        moving = torch.linalg.norm(
+            self._tracking_command(command_name)[:, :2], dim=1
+        ) > float(min_command)
+        flat_gate = 1.0 - torch.clamp(
+            self._stair_context_gate() * float(stair_relief), 0.0, 1.0
+        )
+        return (exactly_two & ~diagonal & moving).float() * flat_gate
+
     def _reward_pivot_turning(
         self,
         lin_vel_threshold: float = 0.2,

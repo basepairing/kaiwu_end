@@ -170,10 +170,18 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     latent_cosine_weight = max(
         0.0, float(lbc_conf.get("latent_cosine_weight", 0.0))
     )
+    action_bound_weight = max(0.0, float(lbc_conf.get("action_bound_weight", 0.0)))
+    action_slew_weight = max(0.0, float(lbc_conf.get("action_slew_weight", 0.0)))
+    action_soft_limit = float(lbc_conf.get("action_soft_limit", 2.7))
+    hard_sample_weight = max(0.0, float(lbc_conf.get("hard_sample_weight", 0.0)))
     algorithm.configure_distillation_losses(
         action_weight=action_consistency_weight,
         cosine_weight=latent_cosine_weight,
         temporal_weight=temporal_consistency_weight,
+        action_bound_weight=action_bound_weight,
+        action_slew_weight=action_slew_weight,
+        action_soft_limit=action_soft_limit,
+        hard_sample_weight=hard_sample_weight,
     )
 
     lr_scheduler = None
@@ -248,6 +256,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "action_mse_loss": deque(maxlen=log_interval),
         "cosine_loss": deque(maxlen=log_interval),
         "temporal_loss": deque(maxlen=log_interval),
+        "action_bound_loss": deque(maxlen=log_interval),
+        "action_slew_loss": deque(maxlen=log_interval),
         "cos_sim": deque(maxlen=log_interval),
         "student_std": deque(maxlen=log_interval),
         "teacher_std": deque(maxlen=log_interval),
@@ -259,8 +269,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "uwb_stale_ratio": deque(maxlen=log_interval),
         "uwb_jump_ratio": deque(maxlen=log_interval),
         "uwb_dropout_ratio": deque(maxlen=log_interval),
+        "uwb_hold_ratio": deque(maxlen=log_interval),
         "uwb_cmd_vx": deque(maxlen=log_interval),
         "uwb_cmd_abs_wz": deque(maxlen=log_interval),
+        "terrain_rough_ratio": deque(maxlen=log_interval),
+        "terrain_vx_limit": deque(maxlen=log_interval),
         "lstm_hidden_norm": deque(maxlen=log_interval),
         "lstm_cell_norm": deque(maxlen=log_interval),
         "student_action_abs": deque(maxlen=log_interval),
@@ -345,6 +358,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                     "action_mse_loss",
                     "cosine_loss",
                     "temporal_loss",
+                    "action_bound_loss",
+                    "action_slew_loss",
                     "cos_sim",
                     "student_std",
                     "teacher_std",
@@ -402,6 +417,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             mean_action_mse = _avg(metric_windows["action_mse_loss"])
             mean_cosine_loss = _avg(metric_windows["cosine_loss"])
             mean_temporal = _avg(metric_windows["temporal_loss"])
+            mean_action_bound = _avg(metric_windows["action_bound_loss"])
+            mean_action_slew = _avg(metric_windows["action_slew_loss"])
             mean_cos = _avg(metric_windows["cos_sim"])
             mean_s_std = _avg(metric_windows["student_std"])
             mean_t_std = _avg(metric_windows["teacher_std"])
@@ -414,8 +431,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             mean_uwb_jump = _avg(metric_windows["uwb_jump_ratio"])
             mean_uwb_stale = _avg(metric_windows["uwb_stale_ratio"])
             mean_uwb_dropout = _avg(metric_windows["uwb_dropout_ratio"])
+            mean_uwb_hold = _avg(metric_windows["uwb_hold_ratio"])
             mean_cmd_vx = _avg(metric_windows["uwb_cmd_vx"])
             mean_cmd_abs_wz = _avg(metric_windows["uwb_cmd_abs_wz"])
+            mean_terrain_rough = _avg(metric_windows["terrain_rough_ratio"])
+            mean_terrain_vx_limit = _avg(metric_windows["terrain_vx_limit"])
             mean_hidden_norm = _avg(metric_windows["lstm_hidden_norm"])
             mean_cell_norm = _avg(metric_windows["lstm_cell_norm"])
             mean_student_action = _avg(metric_windows["student_action_abs"])
@@ -434,6 +454,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"action_mse={mean_action_mse:.5f} cos_loss={mean_cosine_loss:.5f} "
                 f"l2={mean_l2:.4f}  "
                 f"temporal={mean_temporal:.5f}  "
+                f"action_bound={mean_action_bound:.5f} action_slew={mean_action_slew:.5f}  "
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
                 f"student_drive_ratio={mean_drive_ratio:.3f}  "
@@ -442,6 +463,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"depth_block={mean_depth_block:.3f}  "
                 f"uwb_jump={mean_uwb_jump:.3f} uwb_stale={mean_uwb_stale:.3f} "
                 f"uwb_drop={mean_uwb_dropout:.3f}  "
+                f"uwb_hold={mean_uwb_hold:.3f}  "
                 f"cmd_vx={mean_cmd_vx:.3f} cmd_abs_wz={mean_cmd_abs_wz:.3f}  "
                 f"lstm_h={mean_hidden_norm:.3f} lstm_c={mean_cell_norm:.3f}  "
                 f"action_s/t={mean_student_action:.3f}/{mean_teacher_action:.3f} "
@@ -462,6 +484,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_action_mse": mean_action_mse,
                                 "lbc_cosine_loss": mean_cosine_loss,
                                 "lbc_temporal_loss": mean_temporal,
+                                "lbc_action_bound_loss": mean_action_bound,
+                                "lbc_action_slew_loss": mean_action_slew,
                                 "lbc_student_std": mean_s_std,
                                 "lbc_teacher_std": mean_t_std,
                                 "lbc_grad_norm": mean_grad,
@@ -474,8 +498,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_uwb_jump": mean_uwb_jump,
                                 "lbc_uwb_stale": mean_uwb_stale,
                                 "lbc_uwb_dropout": mean_uwb_dropout,
+                                "lbc_uwb_hold": mean_uwb_hold,
                                 "lbc_uwb_cmd_vx": mean_cmd_vx,
                                 "lbc_uwb_cmd_abs_wz": mean_cmd_abs_wz,
+                                "lbc_terrain_rough_ratio": mean_terrain_rough,
+                                "lbc_terrain_vx_limit": mean_terrain_vx_limit,
                                 "lbc_lstm_hidden_norm": mean_hidden_norm,
                                 "lbc_lstm_cell_norm": mean_cell_norm,
                                 "lbc_student_action_abs": mean_student_action,

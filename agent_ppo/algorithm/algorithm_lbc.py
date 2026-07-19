@@ -84,8 +84,14 @@ class AlgorithmLBC:
         self.action_consistency_weight = 0.0
         self.latent_cosine_weight = 0.0
         self.temporal_consistency_weight = 0.0
+        self.action_bound_weight = 0.0
+        self.action_slew_weight = 0.0
+        self.action_soft_limit = 2.7
+        self.hard_sample_weight = 0.0
         self._previous_teacher_latent = None
         self._previous_student_latent = None
+        self._previous_teacher_action = None
+        self._previous_student_action = None
         self._temporal_valid = None
 
         # Logging buffers
@@ -112,11 +118,33 @@ class AlgorithmLBC:
         action_weight: float = 0.0,
         cosine_weight: float = 0.0,
         temporal_weight: float = 0.0,
+        action_bound_weight: float = 0.0,
+        action_slew_weight: float = 0.0,
+        action_soft_limit: float = 2.7,
+        hard_sample_weight: float = 0.0,
     ) -> None:
         """Configure latent, action and temporal teacher-student supervision."""
         self.action_consistency_weight = max(0.0, float(action_weight))
         self.latent_cosine_weight = max(0.0, float(cosine_weight))
+        self.action_bound_weight = max(0.0, float(action_bound_weight))
+        self.action_slew_weight = max(0.0, float(action_slew_weight))
+        self.action_soft_limit = max(0.5, float(action_soft_limit))
+        self.hard_sample_weight = max(0.0, float(hard_sample_weight))
+        self._previous_teacher_action = None
+        self._previous_student_action = None
         self.configure_temporal_consistency(temporal_weight)
+
+    def _weighted_action_mse(self, student_actions, teacher_actions):
+        """Focus imitation on large teacher motions used on stairs/recovery."""
+        error = (student_actions - teacher_actions).pow(2).mean(dim=-1)
+        demand = teacher_actions.detach().abs().amax(dim=-1)
+        hard = torch.clamp((demand - 0.8) / 1.2, 0.0, 1.0)
+        weights = 1.0 + self.hard_sample_weight * hard
+        return (error * weights).sum() / weights.sum().clamp_min(1.0)
+
+    def _action_bound_loss(self, student_actions):
+        excess = F.relu(student_actions.abs() - self.action_soft_limit)
+        return excess.pow(2).mean()
 
     def _split_obs(self, obs) -> Dict[str, torch.Tensor]:
         """将 flat tensor obs 切分为 dict；dict 则直接返回。
@@ -255,6 +283,8 @@ class AlgorithmLBC:
                 "action_mse_loss": loss_dict["action_mse_loss"].item(),
                 "cosine_loss": loss_dict["cosine_loss"].item(),
                 "temporal_loss": loss_dict["temporal_loss"].item(),
+                "action_bound_loss": loss_dict["action_bound_loss"].item(),
+                "action_slew_loss": loss_dict["action_slew_loss"].item(),
                 "grad_norm": 0.0,
                 "cos_sim": F.cosine_similarity(
                     student_latent, teacher_latent, dim=-1
@@ -320,16 +350,16 @@ class AlgorithmLBC:
         with torch.no_grad():
             teacher_actions = self.teacher_actor(teacher_actor_input)
         student_actions = self.teacher_actor(student_actor_input)
-        action_mse_loss = (
-            (student_actions - teacher_actions).pow(2).mean(dim=-1).mean()
-        )
+        action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
+        action_bound_loss = self._action_bound_loss(student_actions)
         cosine_loss = (
             1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
         ).mean()
 
         temporal_loss = student_latent.new_zeros(())
+        action_slew_loss = student_latent.new_zeros(())
         if (
-            self.temporal_consistency_weight > 0.0
+            (self.temporal_consistency_weight > 0.0 or self.action_slew_weight > 0.0)
             and self._previous_teacher_latent is not None
             and self._previous_student_latent is not None
             and self._temporal_valid is not None
@@ -340,9 +370,19 @@ class AlgorithmLBC:
                 student_delta = student_latent - self._previous_student_latent
                 temporal_per_sample = (student_delta - teacher_delta).pow(2).sum(dim=-1)
                 temporal_loss = temporal_per_sample[valid].mean()
+                if (
+                    self._previous_teacher_action is not None
+                    and self._previous_student_action is not None
+                ):
+                    teacher_action_delta = teacher_actions - self._previous_teacher_action
+                    student_action_delta = student_actions - self._previous_student_action
+                    slew_error = (student_action_delta - teacher_action_delta).pow(2).mean(dim=-1)
+                    action_slew_loss = slew_error[valid].mean()
 
         self._previous_teacher_latent = teacher_latent.detach()
         self._previous_student_latent = student_latent.detach()
+        self._previous_teacher_action = teacher_actions.detach()
+        self._previous_student_action = student_actions.detach()
         self._temporal_valid = torch.ones(
             student_latent.shape[0], dtype=torch.bool, device=student_latent.device
         )
@@ -351,6 +391,8 @@ class AlgorithmLBC:
             + self.action_consistency_weight * action_mse_loss
             + self.latent_cosine_weight * cosine_loss
             + self.temporal_consistency_weight * temporal_loss
+            + self.action_bound_weight * action_bound_loss
+            + self.action_slew_weight * action_slew_loss
         )
 
         return {
@@ -360,6 +402,8 @@ class AlgorithmLBC:
             "action_mse_loss": action_mse_loss,
             "cosine_loss": cosine_loss,
             "temporal_loss": temporal_loss,
+            "action_bound_loss": action_bound_loss,
+            "action_slew_loss": action_slew_loss,
             "teacher_latent": teacher_latent.detach(),
             "student_latent": student_latent.detach(),
             "teacher_actions": teacher_actions.detach(),
@@ -454,25 +498,39 @@ class AlgorithmLBC:
         with torch.no_grad():
             teacher_actions = self.teacher_actor(teacher_actor_input)
         student_actions = self.teacher_actor(student_actor_input)
-        action_mse_loss = (student_actions - teacher_actions).pow(2).mean()
+        action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
+        action_bound_loss = self._action_bound_loss(student_actions)
         cosine_loss = (
             1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
         ).mean()
 
         temporal_loss = student_latent.new_zeros(())
-        if self.temporal_consistency_weight > 0.0 and sequence_length > 1:
+        action_slew_loss = student_latent.new_zeros(())
+        if (
+            (self.temporal_consistency_weight > 0.0 or self.action_slew_weight > 0.0)
+            and sequence_length > 1
+        ):
             valid = ~dones[:, :-1].bool()
             if valid.any():
                 teacher_delta = teacher_latent[:, 1:] - teacher_latent[:, :-1]
                 student_delta = student_latent[:, 1:] - student_latent[:, :-1]
                 temporal_error = (student_delta - teacher_delta).pow(2).sum(dim=-1)
                 temporal_loss = temporal_error[valid].mean()
+                teacher_action_seq = teacher_actions.reshape(batch_size, sequence_length, -1)
+                student_action_seq = student_actions.reshape(batch_size, sequence_length, -1)
+                action_delta_error = (
+                    (student_action_seq[:, 1:] - student_action_seq[:, :-1])
+                    - (teacher_action_seq[:, 1:] - teacher_action_seq[:, :-1])
+                ).pow(2).mean(dim=-1)
+                action_slew_loss = action_delta_error[valid].mean()
 
         total_loss = (
             mse_loss
             + self.action_consistency_weight * action_mse_loss
             + self.latent_cosine_weight * cosine_loss
             + self.temporal_consistency_weight * temporal_loss
+            + self.action_bound_weight * action_bound_loss
+            + self.action_slew_weight * action_slew_loss
         )
         return {
             "loss": total_loss,
@@ -481,6 +539,8 @@ class AlgorithmLBC:
             "action_mse_loss": action_mse_loss,
             "cosine_loss": cosine_loss,
             "temporal_loss": temporal_loss,
+            "action_bound_loss": action_bound_loss,
+            "action_slew_loss": action_slew_loss,
             "teacher_latent": teacher_latent.detach().reshape(-1, self.latent_dim),
             "student_latent": student_latent.detach().reshape(-1, self.latent_dim),
             "teacher_actions": teacher_actions.detach(),
@@ -503,6 +563,8 @@ class AlgorithmLBC:
         )
         self._previous_teacher_latent = None
         self._previous_student_latent = None
+        self._previous_teacher_action = None
+        self._previous_student_action = None
         self._temporal_valid = None
 
     def _apply_latent_update(self, loss_dict) -> Dict[str, float]:
@@ -537,6 +599,8 @@ class AlgorithmLBC:
             "action_mse_loss": loss_dict["action_mse_loss"].item(),
             "cosine_loss": loss_dict["cosine_loss"].item(),
             "temporal_loss": loss_dict["temporal_loss"].item(),
+            "action_bound_loss": loss_dict["action_bound_loss"].item(),
+            "action_slew_loss": loss_dict["action_slew_loss"].item(),
             "grad_norm": grad_norm.item(),
             "cos_sim": cos_sim,
             "student_std": student_std,

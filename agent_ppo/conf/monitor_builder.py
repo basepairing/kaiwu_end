@@ -162,6 +162,10 @@ def build_monitor():
             .add_metric(metrics_name="reward_air_time_variance_penalty",
                         expr="avg(reward_air_time_variance_penalty{})")
             .end_panel()
+        .add_panel(name="平地对角步态惩罚", name_en="reward_flat_trot_pattern", type="line")
+            .add_metric(metrics_name="reward_flat_trot_pattern",
+                        expr="avg(reward_flat_trot_pattern{})")
+            .end_panel()
         .add_panel(name="原地旋转惩罚", name_en="reward_pivot_turning", type="line")
             .add_metric(metrics_name="reward_pivot_turning",
                         expr="avg(reward_pivot_turning{})")
@@ -497,6 +501,8 @@ def build_monitor():
                         expr="avg(lbc_uwb_stale{})")
             .add_metric(metrics_name="lbc_uwb_dropout",
                         expr="avg(lbc_uwb_dropout{})")
+            .add_metric(metrics_name="lbc_uwb_hold",
+                        expr="avg(lbc_uwb_hold{})")
             .end_panel()
         .add_panel(name="UWB训练命令", name_en="lbc_uwb_command", type="line")
             .add_metric(metrics_name="lbc_uwb_cmd_vx",
@@ -517,6 +523,18 @@ def build_monitor():
                         expr="avg(lbc_teacher_action_abs{})")
             .add_metric(metrics_name="lbc_student_action_max",
                         expr="max(lbc_student_action_max{})")
+            .end_panel()
+        .add_panel(name="动作安全约束", name_en="lbc_action_safety", type="line")
+            .add_metric(metrics_name="lbc_action_bound_loss",
+                        expr="avg(lbc_action_bound_loss{})")
+            .add_metric(metrics_name="lbc_action_slew_loss",
+                        expr="avg(lbc_action_slew_loss{})")
+            .end_panel()
+        .add_panel(name="地形自适应速度", name_en="lbc_terrain_speed", type="line")
+            .add_metric(metrics_name="lbc_terrain_rough_ratio",
+                        expr="avg(lbc_terrain_rough_ratio{})")
+            .add_metric(metrics_name="lbc_terrain_vx_limit",
+                        expr="avg(lbc_terrain_vx_limit{})")
             .end_panel()
         .end_group()
         .build()
