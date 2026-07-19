@@ -107,7 +107,13 @@ class TrackSim2RealAugmenter:
                 min(float(self.config.get("actuator_strength_scale", 0.55)), 1.0),
             )
             curriculum_ratio = min(s / max(self.max_strength, 1.0e-6), 1.0)
-            actuator_s = curriculum_ratio * actuator_scale
+            # Actuator latency is much more destructive to a learned gait than
+            # comparable sensor noise.  Introduce it later in the curriculum
+            # while still reaching the configured endpoint for sim-to-real.
+            actuator_ramp_power = max(
+                1.0, float(self.config.get("actuator_ramp_power", 2.0))
+            )
+            actuator_s = (curriculum_ratio**actuator_ramp_power) * actuator_scale
 
             yaw_max = float(self.config.get("uwb_bearing_bias_rad", 0.05)) * s
             scale_max = float(self.config.get("uwb_distance_scale_error", 0.04)) * s
