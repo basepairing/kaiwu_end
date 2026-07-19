@@ -37,6 +37,12 @@ class TrackSim2RealAugmenter:
         self.clean_updates = max(0, int(self.config.get("clean_updates", 25)))
         self.ramp_updates = max(1, int(self.config.get("ramp_updates", 400)))
         self.max_strength = max(0.0, min(float(self.config.get("max_strength", 1.0)), 1.0))
+        self.plateau_strength = max(
+            0.0,
+            min(float(self.config.get("plateau_strength", self.max_strength)), self.max_strength),
+        )
+        self.plateau_updates = max(0, int(self.config.get("plateau_updates", 0)))
+        self.tail_ramp_updates = max(1, int(self.config.get("tail_ramp_updates", self.ramp_updates)))
         self.strength = 0.0
         self.update = 0
 
@@ -80,11 +86,26 @@ class TrackSim2RealAugmenter:
         self.update = max(0, int(update))
         if not self.enabled or self.update < self.clean_updates:
             self.strength = 0.0
-        else:
+        elif self.update < self.clean_updates + self.ramp_updates:
             progress = (self.update - self.clean_updates + 1) / float(self.ramp_updates)
-            # Cosine ramp avoids a sudden domain shift at curriculum start.
+            # First learn the useful low-noise solution.  Evaluation showed that
+            # stair swing had already converged here, while a continuously rising
+            # curriculum subsequently increased failures and reference-policy KL.
             progress = max(0.0, min(progress, 1.0))
-            self.strength = self.max_strength * 0.5 * (1.0 - math.cos(math.pi * progress))
+            self.strength = self.plateau_strength * 0.5 * (1.0 - math.cos(math.pi * progress))
+        elif self.update < self.clean_updates + self.ramp_updates + self.plateau_updates:
+            # Give PPO a long stationary window instead of moving the target on
+            # every update.  This protects the newly acquired stair gait.
+            self.strength = self.plateau_strength
+        else:
+            tail_update = (
+                self.update - self.clean_updates - self.ramp_updates - self.plateau_updates + 1
+            )
+            progress = max(0.0, min(tail_update / float(self.tail_ramp_updates), 1.0))
+            smooth = 0.5 * (1.0 - math.cos(math.pi * progress))
+            self.strength = self.plateau_strength + (
+                self.max_strength - self.plateau_strength
+            ) * smooth
 
     def _uniform(self, shape, low: float, high: float, dtype=torch.float32):
         value = torch.rand(shape, device=self.device, dtype=dtype)
