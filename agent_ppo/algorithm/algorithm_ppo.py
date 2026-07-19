@@ -121,6 +121,13 @@ class AlgorithmPPO:
         self.min_std = torch.tensor(min_std_cfg, device=device) if min_std_cfg is not None else None
         self.max_std = torch.tensor(max_std_cfg, device=device) if max_std_cfg is not None else None
         self.action_anchor_ema = float(getattr(Config.CURRENT, "action_anchor_ema", 0.0))
+        self.action_anchor_ema_max = float(
+            getattr(Config.CURRENT, "action_anchor_ema_max", self.action_anchor_ema)
+        )
+        self.soft_reference_kl = float(getattr(Config.CURRENT, "soft_reference_kl", 0.0))
+        self.reference_kl_anchor_gain = float(
+            getattr(Config.CURRENT, "reference_kl_anchor_gain", 0.0)
+        )
         self.reference_kl_coef = float(getattr(Config.CURRENT, "reference_kl_coef", 0.0))
         self.hard_reference_kl = float(getattr(Config.CURRENT, "hard_reference_kl", 0.0))
         self.target_update_kl = float(getattr(Config.CURRENT, "target_update_kl", 0.0))
@@ -135,6 +142,7 @@ class AlgorithmPPO:
         self.storage = None
         self.reference_actor_critic = None
         self.action_anchor_coef = 0.0
+        self.last_reference_anchor_alpha = 0.0
 
     def set_reference_policy(self, reference_model: nn.Module, action_anchor_coef: float = 0.0):
         """Freeze the preloaded policy and use it as a cumulative-drift anchor."""
@@ -390,7 +398,7 @@ class AlgorithmPPO:
 
             nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
             self.optimizer.step()
-            self._blend_actor_towards_reference()
+            self._blend_actor_towards_reference(reference_kl)
 
             # Clamp action std: replace NaN/Inf, then enforce configured bounds.
             # 清洗并夹住 std：替换 NaN/Inf，然后限制到配置的上下限。
@@ -485,17 +493,37 @@ class AlgorithmPPO:
             ref_sigma = ref_sigma.expand_as(ref_mu)
         return self._gaussian_kl(ref_mu.detach(), ref_sigma.detach(), mu_batch, sigma_batch).mean()
 
-    def _blend_actor_towards_reference(self):
+    def _blend_actor_towards_reference(self, reference_kl=None):
         if self.reference_actor_critic is None or self.action_anchor_ema <= 0.0:
+            self.last_reference_anchor_alpha = 0.0
             return
 
         alpha = min(max(self.action_anchor_ema, 0.0), 1.0)
+        # A fixed EMA is sufficient near the reference policy, but it allows a
+        # small systematic update to accumulate indefinitely.  Once policy KL
+        # crosses the soft threshold, smoothly strengthen the pullback before
+        # the hard guard has to discard whole mini-batches.
+        if reference_kl is not None and self.soft_reference_kl > 0.0:
+            kl_value = float(reference_kl.detach().item())
+            hard = max(self.hard_reference_kl, self.soft_reference_kl + 1.0e-8)
+            drift_ratio = min(
+                max((kl_value - self.soft_reference_kl) / (hard - self.soft_reference_kl), 0.0),
+                1.0,
+            )
+            alpha *= 1.0 + self.reference_kl_anchor_gain * drift_ratio
+        alpha = min(alpha, max(self.action_anchor_ema_max, self.action_anchor_ema))
+        self.last_reference_anchor_alpha = alpha
+
         ref_state = self.reference_actor_critic.state_dict()
         with torch.no_grad():
             for name, param in self.actor_critic.named_parameters():
                 if name not in ref_state:
                     continue
-                if not (name.startswith("actor.") or name in ("std", "log_std")):
+                if not (
+                    name.startswith("actor.")
+                    or name.startswith("actor_encoder.")
+                    or name in ("std", "log_std")
+                ):
                     continue
                 param.data.mul_(1.0 - alpha).add_(
                     ref_state[name].to(param.device), alpha=alpha
@@ -600,6 +628,7 @@ class AlgorithmPPO:
                 "action_anchor_loss": mean_action_anchor_loss,
                 "reference_policy_kl": mean_reference_kl,
                 "ppo_update_kl": mean_update_kl,
+                "reference_anchor_alpha": self.last_reference_anchor_alpha,
                 "total_loss": (
                     mean_surrogate_loss
                     + mean_value_loss
