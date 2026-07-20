@@ -81,14 +81,14 @@ pos = [0.0, 0.0, 0.35] # 初始机身位置；z=0.35 米，避免出生太低或
 resampling_time = [2.5, 4.0] # 官方命令重采样间隔；这里每 2.5-4.0 秒换一次。
 
 [commands.limit] # 官方速度命令限制。
-lin_vel_x = [0.0, 0.3] # 真机低速训练上限；让策略在训练中适应 0.3m/s，而非部署时硬裁剪。
+lin_vel_x = [0.0, 0.55] # 覆盖真机平地 0.5m/s，避免阶段命令落在官方限制之外。
 lin_vel_y = [-0.3, 0.3] # y 横向速度命令限制；保留官方范围。
 ang_vel_z = [-0.4, 0.4] # 与真机 UWB 控制器的 yaw 命令上限一致。
 
 [commands.ranges] # 实际训练采样的命令范围。
-lin_vel_x = [0.20, 0.30] # 在真机安全速度内随机采样，避免策略只适应单一速度。
+lin_vel_x = [0.35, 0.55] # 平地覆盖 0.5m/s，并保留低速恢复样本。
 lin_vel_y = [0.0, 0.0] # 固定不发横移命令，避免学螃蟹步。
-ang_vel_yaw = [0.0, 0.0] # 固定不发原地转向命令，转向主要靠目标/墙奖励学。
+ang_vel_yaw = [-0.45, 0.45] # 覆盖真机 UWB 转向带宽，避免策略只见过零 yaw 命令。
 
 [navigation] # 规则导航开关。
 enabled = false # 关闭手写导航器；当前要求纯 RL 学 Track。
@@ -101,6 +101,15 @@ stairs_lin_vel_x = [0.18, 0.28] # 台阶保持低速大步幅，避免靠惯性�
 maze_lin_vel_x = [0.12, 0.22] # 迷宫近障碍区域进一步降速。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
+goal_command_enabled = true # 用 Track 三维目标生成与真机 UWB 同语义的平滑速度/yaw 训练锚点。
+goal_start = 301 # policy obs 中 [local_x, local_y, distance] 的起始位置。
+goal_yaw_kp = 0.80 # 目标方位到 yaw 命令的比例增益，与真机控制量级对齐。
+goal_yaw_max = 0.45 # 限制训练转速，避免远距离目标下左右饱和摆动。
+goal_yaw_deadband = 0.06 # 小角度误差不反复修正，降低 UWB 噪声引起的蛇形。
+goal_yaw_ema = 0.22 # 每步仅吸收部分新 yaw 命令，模拟并适应真实链路时延。
+goal_heading_slow_angle = 0.90 # 朝向误差较大时先转向再前进，减少斜着冲和左右摆。
+goal_slow_distance = 1.20 # 接近目标逐渐降低前进速度。
+goal_stop_distance = 0.35 # 与真机停止半径对齐，训练明确的到点静止行为。
 terrain_phase_speed_enabled = true # 平地约0.5m/s，坡面/楼梯自动降速；误判只会保守慢行，不再让楼梯沿用平地速度。
 terrain_row_start = 3 # 高度扫描网格中用于识别地形的起始行。
 terrain_row_end = 13 # 高度扫描网格中用于识别地形的结束行。
@@ -146,7 +155,7 @@ max_lag = 0.20
 min_command = 0.10
 
 [rewards.track_ang_vel_z] # yaw 角速度跟随奖励。
-weight = 0.05 # 权重很低；当前不希望它强行按命令转，因为命令 yaw 固定为 0。
+weight = 0.35 # 现在 yaw 命令来自平滑目标方位，必须让底层策略学会稳定响应。
 [rewards.track_ang_vel_z.params] # yaw 速度跟随参数。
 std = 0.35 # yaw 误差容忍度。
 command_name = "base_velocity" # 使用 base_velocity 的 yaw 命令。
@@ -190,18 +199,18 @@ weight = 0.0 # 改由 adaptive_action_rate 按地形分配动作带宽。
 [rewards.adaptive_action_rate]
 weight = -0.012
 [rewards.adaptive_action_rate.params]
-stair_relief = 0.60
+stair_relief = 0.82
 
 [rewards.action_smoothness] # 动作二阶变化惩罚。
 weight = -0.008 # 降低过度平滑造成的恢复迟钝。
 [rewards.action_smoothness.params]
-stair_relief = 0.65
+stair_relief = 0.88
 
 [rewards.action_delta_limit] # 超过期望单步关节动作变化时才惩罚。
 weight = -0.08
 [rewards.action_delta_limit.params]
 max_delta = 0.22 # 给必要的踏步与失衡恢复留出动作带宽。
-stair_max_delta = 0.34 # 楼梯触阶后允许更快抬腿/收腿。
+stair_max_delta = 0.42 # 楼梯触阶后允许足够快地抬腿/收腿。
 
 [rewards.action_magnitude_limit]
 weight = -0.08
@@ -321,7 +330,7 @@ min_command = 0.12
 stair_relief = 0.95
 
 [rewards.feet_clearance] # 摆动脚清障奖励。
-weight = 0.34 # 真机仍有前脚顶阶，增加足端净空但保持饱和，避免无意义蹦跳。
+weight = 0.52 # 真机前脚仍顶阶，显著提高真正摆动脚的净空信号。
 [rewards.feet_clearance.params] # 摆动脚清障参数。
 command_name = "base_velocity" # 有速度命令时才启用清障奖励。
 target_height = 0.080 # 平地只小幅提高，主要净空仍由前方台阶高度自适应追加。
@@ -336,10 +345,10 @@ near_x_end = 10 # 高度扫描前向区域结束。
 delta_quantile = 0.85 # 用高度变化的 85% 分位估计前方障碍高度。
 
 [rewards.feet_swing_forward] # 摆动脚向前奖励。
-weight = 0.10 # 同时奖励向前摆，避免只抬高不跨过台阶边缘。
+weight = 0.22 # 同时奖励向前摆，避免只抬高却跨不过台阶边缘。
 [rewards.feet_swing_forward.params] # 摆动脚向前参数。
 command_name = "base_velocity" # 有前进命令时才启用。
-target_forward = 0.25 # 摆动脚相对机身的前摆速度目标(m/s)，不再奖励静态前脚位置。
+target_forward = 0.30 # 加大跨阶前摆速度目标，解决真机迈不开腿。
 std = 0.08 # 保留兼容参数；当前饱和式前摆速度奖励不使用该值。
 min_command = 0.10 # 命令速度超过 0.1 才启用。
 

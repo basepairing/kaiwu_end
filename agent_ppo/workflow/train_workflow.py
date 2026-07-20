@@ -1188,6 +1188,7 @@ def _get_or_create_phase_command_state(env, num_envs, device, dtype):
     ):
         state = {
             "command": torch.zeros(num_envs, 3, device=device, dtype=dtype),
+            "goal_yaw": torch.zeros(num_envs, device=device, dtype=dtype),
             "timer": torch.zeros(num_envs, dtype=torch.long, device=device),
             "maze_phase": torch.zeros(num_envs, dtype=torch.bool, device=device),
             "terrain_id": torch.zeros(num_envs, dtype=torch.long, device=device),
@@ -1204,6 +1205,8 @@ def _reset_finished_phase_command_state(env, dones):
     if done_mask.any() and state["timer"].shape[0] == done_mask.shape[0]:
         state["timer"][done_mask] = 0
         state["command"][done_mask] = 0.0
+        if "goal_yaw" in state:
+            state["goal_yaw"][done_mask] = 0.0
         state["maze_phase"][done_mask] = False
         if "terrain_id" in state:
             state["terrain_id"][done_mask] = 0
@@ -1279,6 +1282,52 @@ def _apply_phase_conditioned_command(
         invalid = command[:, 0] <= 0.0
         fallback = _build_phase_command_fallback(obs, maze_phase, usr_conf, obs.dtype)
         command[phase_changed | invalid] = fallback[phase_changed | invalid]
+
+    # Train the locomotion policy with the same semantics used by the real UWB
+    # controller.  Previously this workflow overwrote yaw with zero forever, so
+    # the policy never learned a stable turning response even though goal
+    # features were present in the observation.
+    if bool(rl_nav_conf.get("goal_command_enabled", False)):
+        goal_start = int(rl_nav_conf.get("goal_start", 301))
+        if obs.shape[-1] >= goal_start + 3:
+            goal_xy = torch.clamp(obs[:, goal_start : goal_start + 2], -1.0, 1.0) * 10.0
+            goal_dist = torch.clamp(obs[:, goal_start + 2], 0.0, 1.0) * 20.0
+            bearing = torch.atan2(goal_xy[:, 1], goal_xy[:, 0])
+
+            yaw_deadband = float(rl_nav_conf.get("goal_yaw_deadband", 0.06))
+            yaw_kp = float(rl_nav_conf.get("goal_yaw_kp", 0.80))
+            yaw_max = float(rl_nav_conf.get("goal_yaw_max", 0.45))
+            yaw_target = torch.clamp(yaw_kp * bearing, -yaw_max, yaw_max)
+            yaw_target = torch.where(
+                torch.abs(bearing) <= yaw_deadband,
+                torch.zeros_like(yaw_target),
+                yaw_target,
+            )
+            yaw_alpha = min(max(float(rl_nav_conf.get("goal_yaw_ema", 0.22)), 0.0), 1.0)
+            command = command.clone()
+            previous_yaw = state.get("goal_yaw")
+            if previous_yaw is None or previous_yaw.shape != yaw_target.shape:
+                previous_yaw = torch.zeros_like(yaw_target)
+            smoothed_yaw = previous_yaw + yaw_alpha * (yaw_target - previous_yaw)
+            command[:, 2] = smoothed_yaw
+            if update_state:
+                state["goal_yaw"] = smoothed_yaw.detach().clone()
+
+            # Large heading errors should turn first instead of producing a
+            # diagonal high-speed approach.  Distance scaling also provides
+            # explicit arrival and hold examples during PPO training.
+            slow_angle = max(float(rl_nav_conf.get("goal_heading_slow_angle", 0.90)), 1.0e-3)
+            heading_scale = torch.clamp(1.0 - torch.abs(bearing) / slow_angle, 0.15, 1.0)
+            slow_distance = max(float(rl_nav_conf.get("goal_slow_distance", 1.20)), 1.0e-3)
+            stop_distance = max(float(rl_nav_conf.get("goal_stop_distance", 0.35)), 0.0)
+            distance_scale = torch.clamp(
+                (goal_dist - stop_distance) / max(slow_distance - stop_distance, 1.0e-3),
+                0.0,
+                1.0,
+            )
+            command[:, 0] = command[:, 0] * heading_scale * distance_scale
+            at_goal = goal_dist <= stop_distance
+            command[at_goal] = 0.0
 
     obs = obs.clone()
     if obs.shape[-1] >= 9:
