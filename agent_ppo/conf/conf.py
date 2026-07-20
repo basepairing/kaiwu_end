@@ -169,29 +169,30 @@ class TrackNavConfig(LocomotionConfig):
     # retaining a platform-probe-compatible one-segment suffix.
     ckpt_name = "model.ckpt-nav"
     num_goal_obs = 3
-    # Use fixed, tiny updates and anchor every actor step to the preloaded
-    # TrackNav policy so safety tuning cannot cumulatively erase navigation.
-    lr = 5.0e-6
+    # High-difficulty stair adaptation needs enough plasticity to move beyond
+    # the preloaded policy.  Low/medium terrain replay still protects the base
+    # gait, so use a moderate update rate instead of an almost-frozen actor.
+    lr = 1.2e-5
     schedule = "fixed"
-    num_learning_epochs = 1
+    num_learning_epochs = 2
     num_mini_batches = 4
     num_steps_per_env = 48
-    clip_param = 0.04
+    clip_param = 0.06
     entropy_coef = 0.0
-    desired_kl = 0.0005
+    desired_kl = 0.0010
     init_noise_std = 0.80
     min_normalized_std = [0.05, 0.025, 0.05] * 4
     max_normalized_std = [0.18, 0.10, 0.18] * 4
     # Let the policy learn recovery behaviour while bounding cumulative drift
     # from the platform-preloaded navigation policy.
-    action_anchor_coef = 0.50
-    action_anchor_ema = 0.0015
-    action_anchor_ema_max = 0.006
-    soft_reference_kl = 0.004
-    reference_kl_anchor_gain = 3.0
-    reference_kl_coef = 0.12
-    hard_reference_kl = 0.012
-    target_update_kl = 0.0008
+    action_anchor_coef = 0.24
+    action_anchor_ema = 0.0006
+    action_anchor_ema_max = 0.0025
+    soft_reference_kl = 0.006
+    reference_kl_anchor_gain = 2.0
+    reference_kl_coef = 0.06
+    hard_reference_kl = 0.018
+    target_update_kl = 0.0015
     model_save_interval = 20
 
 
