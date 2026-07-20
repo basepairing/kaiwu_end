@@ -86,7 +86,7 @@ class LBCSensorAugmenter:
         self.command_max_wz = max(0.0, float(command.get("max_wz", 0.40)))
         self.command_yaw_kp = max(0.0, float(command.get("yaw_kp", 0.80)))
         self.command_stop_distance = max(
-            0.0, float(command.get("stop_distance", 0.35))
+            0.0, float(command.get("stop_distance", 0.20))
         )
         self.command_slow_distance = max(
             self.command_stop_distance + 0.05,

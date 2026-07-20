@@ -1131,6 +1131,8 @@ class RewardProcess(RewardProcessBase):
         yaw_deadband: float = 0.30,
         yaw_scale: float = 0.55,
         impact_weight: float = 0.35,
+        incline_threshold: float = 0.08,
+        transition_hold_steps: int = 30,
     ):
         """Penalize sideways drift and impact only around stair transitions.
 
@@ -1139,8 +1141,32 @@ class RewardProcess(RewardProcessBase):
         the failure modes that transfer poorly to hardware: lateral slip,
         roll, abrupt yaw and hard landings at the first/last stair edge.
         """
-        gate = self._stair_context_gate()
         asset = self._get_robot_asset()
+        gate = self._stair_context_gate()
+        # A height scan stops reporting the ramp/stair as soon as the front of
+        # the robot reaches flat ground, exactly when the hind legs are still
+        # descending and the real robot is most likely to pitch forward.  Keep
+        # a short, per-environment recovery gate after either a stair edge or a
+        # measured incline.  This uses only proprioception available on the
+        # robot and therefore does not introduce a privileged sim-only signal.
+        projected_gravity = getattr(asset.data, "projected_gravity_b", None)
+        if projected_gravity is not None:
+            incline = torch.abs(projected_gravity[:, 0]) > float(incline_threshold)
+        else:
+            incline = torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.env.device)
+        active = (gate > 0.35) | incline
+        hold = getattr(self.env, "_transition_recovery_hold", None)
+        if hold is None or hold.shape[0] != self.env.num_envs:
+            hold = torch.zeros(self.env.num_envs, dtype=torch.long, device=self.env.device)
+        hold = torch.where(
+            active,
+            torch.full_like(hold, max(int(transition_hold_steps), 0)),
+            torch.clamp(hold - 1, min=0),
+        )
+        hold = torch.where(self._done_mask(), torch.zeros_like(hold), hold)
+        self.env._transition_recovery_hold = hold
+        recovery_gate = hold.float() / max(float(transition_hold_steps), 1.0)
+        gate = torch.maximum(gate, recovery_gate)
         roll, _ = self._quat_to_roll_pitch(asset.data.root_quat_w)
         lateral = torch.relu(torch.abs(asset.data.root_lin_vel_b[:, 1]) - float(lateral_deadband))
         lateral = torch.square(lateral / max(float(lateral_scale), 1.0e-6))

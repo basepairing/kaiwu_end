@@ -95,13 +95,13 @@ enabled = false # 关闭手写导航器；当前要求纯 RL 学 Track。
 
 [rl_navigation] # PPO workflow 里的阶段速度锚点配置。
 phase_command_enabled = true # 开启阶段速度锚点，会覆盖 obs/command 里的前进速度锚点。
-pre_maze_lin_vel_x = [0.20, 0.26] # 非迷宫统一采用真机稳态速度，降低速度超调。
-slope_lin_vel_x = [0.20, 0.28] # 坡面降低速度，减少姿态冲击。
-stairs_lin_vel_x = [0.16, 0.24] # 当前分类调速关闭，保留原配置供后续校准后启用。
+pre_maze_lin_vel_x = [0.45, 0.55] # 平地围绕 0.50m/s 训练，避免真机磨蹭和部署速度分布外推。
+slope_lin_vel_x = [0.24, 0.34] # 坡面主动慢行，给抬腿和坡底姿态恢复留出时间。
+stairs_lin_vel_x = [0.18, 0.28] # 台阶保持低速大步幅，避免靠惯性顶阶或冲下台阶。
 maze_lin_vel_x = [0.12, 0.22] # 迷宫近障碍区域进一步降速。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
-terrain_phase_speed_enabled = false # 当前坡面被大量误判为楼梯，先停用分类调速，仅保留诊断曲线。
+terrain_phase_speed_enabled = true # 平地约0.5m/s，坡面/楼梯自动降速；误判只会保守慢行，不再让楼梯沿用平地速度。
 terrain_row_start = 3 # 高度扫描网格中用于识别地形的起始行。
 terrain_row_end = 13 # 高度扫描网格中用于识别地形的结束行。
 terrain_front_cols = 8# 只看前方 8 列高度扫描，判断接下来是坡还是楼梯。
@@ -113,7 +113,7 @@ terrain_stair_delta_threshold = 0.10 # 楼梯高度变化最小阈值。
 terrain_stair_second_diff_threshold = 0.055 # 楼梯二阶高度差阈值；用于识别一阶一阶的台阶。
 terrain_slope_sign_consistency_threshold = 0.55 # 坡面高度变化方向一致性阈值；越高越像连续坡。
 eval_command_override = true # 评估时也强制使用稳定速度命令，避免被平台随机命令干扰。
-eval_command = [0.3, 0.0, 0.0] # 评估与真机上限一致，避免评估仍诱导高速动作。
+eval_command = [0.5, 0.0, 0.0] # 平地评估对齐真机期望速度，地形门控会在坡面和楼梯主动降速。
 
 # -----------------------------------------------------------------------------
 # Locomotion preservation
@@ -226,7 +226,7 @@ force_scale = 180.0
 [rewards.base_speed_limit] # 实际机身速度超过真机目标时惩罚。
 weight = -8.0 # 加强真机速度上限，避免扰动训练演化成高速冲刺策略。
 [rewards.base_speed_limit.params]
-max_forward_speed = 0.30
+max_forward_speed = 0.55
 max_lateral_speed = 0.12
 max_yaw_rate = 0.50 # 限制实际机身转速，防止小命令产生高速原地旋转。
 
@@ -237,10 +237,10 @@ max_roll_rad = 0.30 # 约 17 度，严格限制转向时的侧倾。
 max_pitch_rad = 0.55 # 约 32 度，为正常上下坡和台阶保留俯仰空间。
 
 [rewards.tilt_recovery]
-weight = 0.25
+weight = 0.38
 [rewards.tilt_recovery.params]
 trigger_roll = 0.22
-trigger_pitch = 0.35
+trigger_pitch = 0.30
 recovery_scale = 0.08
 
 [rewards.undesired_contacts] # 非期望身体接触惩罚。
@@ -311,23 +311,23 @@ stair_relief = 0.45
 weight = -0.16 # 当前 vy 命令为 0，所以主要惩罚侧滑/螃蟹步。
 
 [rewards.air_time_variance_penalty] # 四只脚腾空时间方差惩罚。
-weight = -0.25 # 鼓励步态节奏对称；已降权，避免过分限制跑跳。
+weight = -0.32 # 平地收紧四足节拍，减少前腿先伸、另一条腿追赶的低效步态。
 
 [rewards.flat_trot_pattern]
-weight = -0.30
+weight = -0.45
 [rewards.flat_trot_pattern.params]
 command_name = "base_velocity"
 min_command = 0.12
 stair_relief = 0.95
 
 [rewards.feet_clearance] # 摆动脚清障奖励。
-weight = 0.26 # 台阶触边失败仍明显，适度增强已修正的净空学习信号。
+weight = 0.34 # 真机仍有前脚顶阶，增加足端净空但保持饱和，避免无意义蹦跳。
 [rewards.feet_clearance.params] # 摆动脚清障参数。
 command_name = "base_velocity" # 有速度命令时才启用清障奖励。
-target_height = 0.075 # 平地保持自然净空，台阶再按扫描高度追加。
+target_height = 0.080 # 平地只小幅提高，主要净空仍由前方台阶高度自适应追加。
 std = 0.045 # 对净空不足更敏感。
-terrain_height_scale = 0.85 # 台阶边缘出现时主动提高摆脚目标。
-max_terrain_extra_height = 0.11 # 台阶总目标最高约18.5cm，给真机跟踪误差留裕量。
+terrain_height_scale = 1.00 # 台阶边缘出现时更积极抬脚，解决真机腿迈不上台阶。
+max_terrain_extra_height = 0.13 # 台阶总目标最高约21cm，为关节跟踪误差保留净空。
 speed_height_scale = 0.01 # 速度越快，目标脚高略微增加。
 body_y_start = 5 # 高度扫描横向区域起始。
 body_y_end = 11 # 高度扫描横向区域结束。
@@ -336,7 +336,7 @@ near_x_end = 10 # 高度扫描前向区域结束。
 delta_quantile = 0.85 # 用高度变化的 85% 分位估计前方障碍高度。
 
 [rewards.feet_swing_forward] # 摆动脚向前奖励。
-weight = 0.06 # 在机身坐标系中适度加强前伸，减少原地高抬腿顶阶。
+weight = 0.10 # 同时奖励向前摆，避免只抬高不跨过台阶边缘。
 [rewards.feet_swing_forward.params] # 摆动脚向前参数。
 command_name = "base_velocity" # 有前进命令时才启用。
 target_forward = 0.25 # 摆动脚相对机身的前摆速度目标(m/s)，不再奖励静态前脚位置。
@@ -360,7 +360,7 @@ posture_weight = 0.55 # 综合引导中姿态比例；当前更偏向姿态评�
 [rewards.forward_heading_velocity] # 朝自身前方移动奖励。
 weight = 0.15 # 只作轻量步态先验，主导航交给安全目标进展。
 [rewards.forward_heading_velocity.params] # 朝前移动参数。
-target_speed = 0.30 # 前进奖励在真机最大速度处封顶。
+target_speed = 0.50 # 平地奖励对齐0.5m/s，避免策略被旧0.3m/s上限压成磨蹭步态。
 max_reward = 1.0 # 此项单步奖励上限。
 
 [rewards.backward_penalty] # 后退惩罚。
@@ -376,7 +376,7 @@ std = 0.75 # 目标方向误差容忍度；越小越要求正对目标。
 [rewards.goal_velocity_projection] # 朝目标方向的速度投影奖励。
 weight = 0.80 # 作为辅助瞬时方向信号，不压过安全进展。
 [rewards.goal_velocity_projection.params] # 目标速度投影参数。
-max_speed = 0.30 # 目标方向速度奖励不再鼓励超过真机上限。
+max_speed = 0.55 # 与平地命令上限一致，楼梯速度仍由地形门控限制。
 
 [rewards.goal_backtrack_penalty] # 远离目标惩罚。
 weight = -0.30 # 允许迷宫必要绕行，只惩罚持续明显远离。
@@ -397,7 +397,7 @@ stair_slip_scale = 0.28 # 容忍落脚瞬间的短暂滑动，但仍抑制持续
 stair_positive_boost = 0.65 # 楼梯上的安全正向进展额外加权，直接反制贴阶磨蹭。
 
 [rewards.stair_transition_stability]
-weight = -0.35 # 只在楼梯及其交界抑制侧滑、侧倾、突转和硬着陆。
+weight = -0.48 # 覆盖坡/楼梯离地后的短暂恢复窗，重点稳定下坡到平地的交界。
 [rewards.stair_transition_stability.params]
 lateral_deadband = 0.06
 lateral_scale = 0.18
@@ -406,6 +406,8 @@ roll_scale = 0.24
 yaw_deadband = 0.30
 yaw_scale = 0.55
 impact_weight = 0.35
+incline_threshold = 0.08
+transition_hold_steps = 30
 
 [rewards.goal_braking]
 weight = -2.0
