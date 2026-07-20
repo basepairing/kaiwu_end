@@ -26,7 +26,7 @@ sub_terrains = ["pyramid_slope", "pyramid_slope_inv", "pyramid_stairs", "pyramid
 [terrain.level_mix] # 自定义难度混合配置，用来控制各难度采样比例。
 enabled = true # 开启难度混合，让训练不是只集中到某几个难度。
 levels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] # 全难度覆盖，补回此前缺失的 level 2。
-weights = [0.05, 0.05, 0.06, 0.07, 0.08, 0.09, 0.11, 0.14, 0.16, 0.19] # 高难台阶专项：7-9级占49%，其中9级最高；保留低中难度回放以避免遗忘基础步态。
+weights = [0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10] # 均匀覆盖全部难度；高难突破依靠专属奖励信号，而不是重复堆积失败样本。
 pool_size = 200 # 难度池大小；越大采样分布越平滑。
 
 [terrain.track] # Track 赛道结构配置。
@@ -97,7 +97,7 @@ enabled = false # 关闭手写导航器；当前要求纯 RL 学 Track。
 phase_command_enabled = true # 开启阶段速度锚点，会覆盖 obs/command 里的前进速度锚点。
 pre_maze_lin_vel_x = [0.45, 0.55] # 平地围绕 0.50m/s 训练，避免真机磨蹭和部署速度分布外推。
 slope_lin_vel_x = [0.24, 0.34] # 坡面主动慢行，给抬腿和坡底姿态恢复留出时间。
-stairs_lin_vel_x = [0.20, 0.30] # 比旧值略增上阶动量，仍显著慢于0.5m/s平地，避免贴阶磨蹭或高速冲阶。
+stairs_lin_vel_x = [0.23, 0.33] # 高台阶需要最低上阶动量；仍明显慢于平地，兼顾下阶稳定。
 maze_lin_vel_x = [0.12, 0.22] # 迷宫近障碍区域进一步降速。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
@@ -259,6 +259,9 @@ threshold = 1 # 接触力超过阈值才认为是真接触。
 
 [rewards.termination] # 异常终止惩罚。
 weight = -45.0 # 已按step_dt归一，代表真正的单次失败事件惩罚。
+[rewards.termination.params]
+high_difficulty_scale = 0.50 # L7-L9失败代价逐级提高，迫使策略学习高台阶的失败前恢复动作。
+scale_start_level = 6.0
 
 [rewards.flat_orientation] # 机身水平姿态惩罚。
 weight = -0.55 # 间接姿态项；已降权，主姿态信号交给 pose_score_formula。
@@ -337,6 +340,8 @@ target_height = 0.080 # 平地只小幅提高，主要净空仍由前方台阶�
 std = 0.045 # 对净空不足更敏感。
 terrain_height_scale = 1.00 # 台阶边缘出现时更积极抬脚，解决真机腿迈不上台阶。
 max_terrain_extra_height = 0.15 # 台阶总目标最高约23cm，为真机跟踪误差和未知阶高增加净空余量。
+high_difficulty_boost = 0.80 # 从L6起递增，到L9把有效抬脚样本放大1.8倍，强化高阶净空。
+boost_start_level = 6.0
 speed_height_scale = 0.01 # 速度越快，目标脚高略微增加。
 body_y_start = 5 # 高度扫描横向区域起始。
 body_y_end = 11 # 高度扫描横向区域结束。
@@ -349,6 +354,8 @@ weight = 0.28 # 与抬脚奖励配套加强前摆，避免只抬高却跨不过�
 [rewards.feet_swing_forward.params] # 摆动脚向前参数。
 command_name = "base_velocity" # 有前进命令时才启用。
 target_forward = 0.33 # 小幅增加跨阶前摆目标，让前脚越过阶沿而不是在阶前反复试探。
+high_difficulty_boost = 0.60 # L9前摆有效样本放大到1.6倍，避免只抬腿却落回阶沿前。
+boost_start_level = 6.0
 std = 0.08 # 保留兼容参数；当前饱和式前摆速度奖励不使用该值。
 min_command = 0.10 # 命令速度超过 0.1 才启用。
 
@@ -404,6 +411,8 @@ slip_scale = 0.18
 stair_pitch_scale = 0.80 # 楼梯允许必要的大俯仰，不让进展奖励在台阶上消失。
 stair_slip_scale = 0.28 # 容忍落脚瞬间的短暂滑动，但仍抑制持续打滑。
 stair_positive_boost = 0.85 # 提高安全上阶进展收益，直接反制贴阶磨蹭和原地抬腿。
+high_difficulty_boost = 1.00 # L7-L9安全跨阶进展额外增强，奖励真正越过高台阶而非原地抬腿。
+boost_start_level = 6.0
 
 [rewards.stair_transition_stability]
 weight = -0.36 # 保留交界稳定约束，但减少其对必要大跨步和俯仰恢复动作的压制。

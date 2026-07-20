@@ -20,6 +20,31 @@ class RewardProcess(RewardProcessBase):
     def _tracking_command(self, command_name: str = "base_velocity"):
         return self.env.command_manager.get_command(command_name)
 
+    def _terrain_difficulty(self) -> torch.Tensor:
+        """Return a normalized per-environment Track difficulty in [0, 1].
+
+        Track generators are not consistent about whether the L0-L9 row is
+        exposed as ``terrain_levels`` or ``terrain_types``.  Prefer the tensor
+        that actually varies so high-stair shaping works on both platform
+        variants, and fall back to zero without making reset fragile.
+        """
+        terrain = getattr(getattr(self.env, "scene", None), "terrain", None)
+        candidates = (
+            getattr(terrain, "terrain_levels", None),
+            getattr(terrain, "terrain_types", None),
+        )
+        fallback = None
+        for value in candidates:
+            if not isinstance(value, torch.Tensor) or value.numel() != self.env.num_envs:
+                continue
+            level = value.to(device=self.env.device).reshape(-1).float()
+            fallback = level if fallback is None else fallback
+            if bool((level.max() > level.min()).item()) or bool((level.max() > 0).item()):
+                return torch.clamp(level, 0.0, 9.0) / 9.0
+        if fallback is not None:
+            return torch.clamp(fallback, 0.0, 9.0) / 9.0
+        return torch.zeros(self.env.num_envs, device=self.env.device)
+
     @staticmethod
     def _quat_to_roll_pitch(quat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Extract roll and pitch from WXYZ quaternions, matching BaseScorer."""
@@ -128,6 +153,8 @@ class RewardProcess(RewardProcessBase):
         near_x_start: int = 2,
         near_x_end: int = 10,
         delta_quantile: float = 0.85,
+        high_difficulty_boost: float = 0.0,
+        boost_start_level: float = 6.0,
     ):
         """Reward terrain-aware swing-foot clearance to reduce stair-edge tripping.
 
@@ -187,7 +214,15 @@ class RewardProcess(RewardProcessBase):
         target = torch.clamp(dynamic_target_height.unsqueeze(1), min=max(std, 1e-3))
         clearance_reward = torch.clamp(foot_height / target, min=0.0, max=1.0)
         is_moving = command_speed > 0.1
-        return torch.sum(clearance_reward * swing.float(), dim=1) * is_moving.float() / max(len(asset_cfg.body_ids), 1)
+        reward = torch.sum(clearance_reward * swing.float(), dim=1) * is_moving.float() / max(len(asset_cfg.body_ids), 1)
+        difficulty = self._terrain_difficulty()
+        boost_gate = torch.clamp(
+            (difficulty * 9.0 - float(boost_start_level))
+            / max(9.0 - float(boost_start_level), 1.0),
+            0.0,
+            1.0,
+        )
+        return reward * (1.0 + float(high_difficulty_boost) * boost_gate)
 
     def _reward_feet_swing_forward(
         self,
@@ -195,6 +230,8 @@ class RewardProcess(RewardProcessBase):
         target_forward: float = 0.10,
         std: float = 0.08,
         min_command: float = 0.10,
+        high_difficulty_boost: float = 0.0,
+        boost_start_level: float = 6.0,
     ):
         """Reward swing feet moving forward enough to follow the body on stairs.
 
@@ -232,7 +269,15 @@ class RewardProcess(RewardProcessBase):
 
         command = self._tracking_command(command_name)
         has_forward_command = command[:, 0] > min_command
-        return torch.sum(forward_reward * swing.float(), dim=1) * has_forward_command.float() / max(len(asset_cfg.body_ids), 1)
+        reward = torch.sum(forward_reward * swing.float(), dim=1) * has_forward_command.float() / max(len(asset_cfg.body_ids), 1)
+        difficulty = self._terrain_difficulty()
+        boost_gate = torch.clamp(
+            (difficulty * 9.0 - float(boost_start_level))
+            / max(9.0 - float(boost_start_level), 1.0),
+            0.0,
+            1.0,
+        )
+        return reward * (1.0 + float(high_difficulty_boost) * boost_gate)
 
     def _reward_feet_slide(self):
         """Penalize feet sliding on the ground (velocity while in contact).
@@ -412,7 +457,11 @@ class RewardProcess(RewardProcessBase):
         forces_xy = torch.linalg.norm(contact_sensor.data.net_forces_w[:, sensor_cfg.body_ids, :2], dim=2)
         return torch.any(forces_xy > 5 * forces_z, dim=1).float()
 
-    def _reward_termination(self):
+    def _reward_termination(
+        self,
+        high_difficulty_scale: float = 0.0,
+        scale_start_level: float = 6.0,
+    ):
         """Penalize real failures (terminated AND NOT timed-out).
 
            legged_gym `reset_buf * ~time_out_buf`
@@ -428,7 +477,15 @@ class RewardProcess(RewardProcessBase):
         # RewardManager multiplies terms by step_dt.  Divide event terms here so
         # their TOML weight is an episode-level penalty instead of a tiny
         # one-frame penalty (e.g. -45 means -45, not -0.9 at dt=0.02).
-        return failure.float() / self._step_dt()
+        difficulty = self._terrain_difficulty()
+        difficulty_gate = torch.clamp(
+            (difficulty * 9.0 - float(scale_start_level))
+            / max(9.0 - float(scale_start_level), 1.0),
+            0.0,
+            1.0,
+        )
+        failure_scale = 1.0 + float(high_difficulty_scale) * difficulty_gate
+        return failure.float() * failure_scale / self._step_dt()
 
     def _step_dt(self) -> float:
         """Return the control step used by RewardManager."""
@@ -1072,6 +1129,8 @@ class RewardProcess(RewardProcessBase):
         stair_pitch_scale: float = 0.80,
         stair_slip_scale: float = 0.28,
         stair_positive_boost: float = 0.65,
+        high_difficulty_boost: float = 0.0,
+        boost_start_level: float = 6.0,
     ):
         """Goal progress gated by posture and foot grip.
 
@@ -1098,9 +1157,24 @@ class RewardProcess(RewardProcessBase):
         # A safe forward step on stairs is rarer and more valuable than the
         # same progress on flat ground.  Boost only positive progress so this
         # cannot reward falling or sliding backwards.
+        difficulty = self._terrain_difficulty()
+        difficulty_gate = torch.clamp(
+            (difficulty * 9.0 - float(boost_start_level))
+            / max(9.0 - float(boost_start_level), 1.0),
+            0.0,
+            1.0,
+        )
         progress = torch.where(
             progress > 0.0,
-            progress * (1.0 + stair_gate * float(stair_positive_boost)),
+            progress
+            * (
+                1.0
+                + stair_gate
+                * (
+                    float(stair_positive_boost)
+                    + float(high_difficulty_boost) * difficulty_gate
+                )
+            ),
             progress,
         )
         effective_pitch_scale = (
