@@ -673,6 +673,57 @@ class RewardProcess(RewardProcessBase):
         pitch_excess = torch.relu(torch.abs(pitch) - max(float(max_pitch_rad), 0.0))
         return torch.square(roll_excess) + torch.square(pitch_excess)
 
+    def _reward_attitude_inertia_hazard(
+        self,
+        roll_angle_start: float = 0.11,
+        roll_angle_full: float = 0.30,
+        pitch_angle_start: float = 0.30,
+        pitch_angle_full: float = 0.58,
+        roll_rate_start: float = 0.55,
+        roll_rate_full: float = 1.70,
+        pitch_rate_start: float = 0.70,
+        pitch_rate_full: float = 2.00,
+        stair_pitch_relief: float = 0.65,
+        cap: float = 2.5,
+    ):
+        """Expose recoverable attitude momentum before the hard fall boundary.
+
+        Stair traversal legitimately needs body pitch, so the stair gate relaxes
+        the pitch-angle part only. Roll and angular-rate hazards remain active;
+        these provide a denser signal for step-down and edge-landing recovery.
+        """
+        asset = self._get_robot_asset()
+        roll, pitch = self._quat_to_roll_pitch(asset.data.root_quat_w)
+        angular_rate = asset.data.root_ang_vel_b
+
+        def ramp(value, start, full):
+            start = max(float(start), 0.0)
+            width = max(float(full) - start, 1.0e-6)
+            return torch.clamp((torch.abs(value) - start) / width, 0.0, 1.0)
+
+        roll_angle = ramp(roll, roll_angle_start, roll_angle_full)
+        pitch_angle = ramp(pitch, pitch_angle_start, pitch_angle_full)
+        roll_momentum = ramp(angular_rate[:, 0], roll_rate_start, roll_rate_full)
+        pitch_momentum = ramp(angular_rate[:, 1], pitch_rate_start, pitch_rate_full)
+
+        stair_gate = torch.clamp(self._stair_context_gate(), 0.0, 1.0)
+        pitch_scale = 1.0 - stair_gate * torch.clamp(
+            torch.as_tensor(stair_pitch_relief, device=roll.device, dtype=roll.dtype),
+            0.0,
+            0.9,
+        )
+        hazard = (
+            torch.square(roll_angle)
+            + 0.55 * pitch_scale * torch.square(pitch_angle)
+            + 0.35 * torch.square(roll_momentum)
+            + 0.30 * torch.square(pitch_momentum)
+        )
+        return torch.clamp(
+            torch.nan_to_num(hazard, nan=0.0, posinf=float(cap), neginf=0.0),
+            0.0,
+            max(float(cap), 0.0),
+        )
+
     def _reward_energy(self, stair_relief: float = 0.50):
         """Energy penalty: sum of |torque  joint_velocity|.
 
@@ -1304,6 +1355,103 @@ class RewardProcess(RewardProcessBase):
             * valid_direction
             * (1.0 + float(high_difficulty_boost) * difficulty_gate)
         )
+
+    def _reward_stair_support_transfer(
+        self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.10,
+        min_rise: float = 0.018,
+        target_rise: float = 0.075,
+        high_difficulty_boost: float = 2.0,
+        boost_start_level: float = 6.0,
+    ):
+        """Pay only when a front foot establishes a genuinely higher support."""
+        sensor_cfg = self._get_foot_sensor_cfg()
+        asset_cfg = self._get_foot_asset_cfg()
+        sensor = self.env.scene.sensors[sensor_cfg.name]
+        asset = self.env.scene[asset_cfg.name]
+        foot_pos = asset.data.body_pos_w[:, asset_cfg.body_ids, :]
+        contact = sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1) > 2.0
+
+        quat = asset.data.root_quat_w
+        w, x, y, z = quat.unbind(dim=1)
+        cos_yaw = 1.0 - 2.0 * (y.square() + z.square())
+        sin_yaw = 2.0 * (w * z + x * y)
+        delta_xy = foot_pos[..., :2] - asset.data.root_pos_w[:, :2].unsqueeze(1)
+        foot_x_body = cos_yaw.unsqueeze(1) * delta_xy[..., 0] + sin_yaw.unsqueeze(1) * delta_xy[..., 1]
+        valid_front_support = contact & (foot_x_body > 0.0)
+        front_support_z = torch.where(
+            valid_front_support,
+            foot_pos[..., 2],
+            torch.full_like(foot_pos[..., 2], -torch.inf),
+        ).max(dim=1).values
+
+        stair_gate = self._stair_context_gate()
+        commanded = self._tracking_command(command_name)[:, 0] > float(min_command)
+        active = (stair_gate > 0.35) & commanded & torch.isfinite(front_support_z) & ~self._done_mask()
+        previous = getattr(self.env, "_stair_peak_support_z", None)
+        if previous is None or previous.shape != front_support_z.shape:
+            previous = torch.where(torch.isfinite(front_support_z), front_support_z, torch.zeros_like(front_support_z))
+            valid_previous = torch.zeros_like(active)
+        else:
+            valid_previous = getattr(self.env, "_stair_peak_support_valid", torch.zeros_like(active))
+
+        rise = torch.where(active & valid_previous, front_support_z - previous, torch.zeros_like(front_support_z))
+        useful_rise = torch.clamp(
+            (rise - float(min_rise)) / max(float(target_rise) - float(min_rise), 1.0e-6),
+            0.0,
+            1.0,
+        )
+        updated_peak = torch.maximum(previous, torch.where(active, front_support_z, previous))
+        self.env._stair_peak_support_z = torch.where(active, updated_peak, torch.zeros_like(updated_peak)).clone()
+        self.env._stair_peak_support_valid = active.clone()
+
+        difficulty = self._terrain_difficulty()
+        difficulty_gate = torch.clamp(
+            (difficulty * 9.0 - float(boost_start_level))
+            / max(9.0 - float(boost_start_level), 1.0),
+            0.0,
+            1.0,
+        )
+        forward_gate = torch.clamp(asset.data.root_lin_vel_b[:, 0] / 0.12, 0.25, 1.0)
+        return useful_rise * stair_gate * forward_gate * (
+            1.0 + float(high_difficulty_boost) * difficulty_gate
+        )
+
+    def _reward_stair_blocked_duration(
+        self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.10,
+        still_speed: float = 0.07,
+        grace_steps: int = 18,
+        ramp_steps: int = 45,
+        high_difficulty_boost: float = 1.5,
+        boost_start_level: float = 6.0,
+    ):
+        """Increasing cost for pushing against a stair without advancing."""
+        asset = self._get_robot_asset()
+        stair_gate = self._stair_context_gate()
+        commanded = self._tracking_command(command_name)[:, 0] > float(min_command)
+        slow = asset.data.root_lin_vel_b[:, 0] < float(still_speed)
+        active = (stair_gate > 0.35) & commanded & slow & ~self._done_mask()
+        steps = getattr(self.env, "_stair_blocked_steps", None)
+        if steps is None or steps.shape != active.shape:
+            steps = torch.zeros_like(active, dtype=torch.long)
+        steps = torch.where(active, steps + 1, torch.zeros_like(steps))
+        self.env._stair_blocked_steps = steps.clone()
+        penalty = torch.clamp(
+            torch.relu(steps.float() - float(grace_steps)) / max(float(ramp_steps), 1.0),
+            0.0,
+            1.0,
+        )
+        difficulty = self._terrain_difficulty()
+        difficulty_gate = torch.clamp(
+            (difficulty * 9.0 - float(boost_start_level))
+            / max(9.0 - float(boost_start_level), 1.0),
+            0.0,
+            1.0,
+        )
+        return penalty * stair_gate * (1.0 + float(high_difficulty_boost) * difficulty_gate)
 
     def _reward_stair_transition_stability(
         self,

@@ -256,6 +256,20 @@ weight = -8.0
 max_roll_rad = 0.30 # 约 17 度，严格限制转向时的侧倾。
 max_pitch_rad = 0.55 # 约 32 度，为正常上下坡和台阶保留俯仰空间。
 
+[rewards.attitude_inertia_hazard] # 倾倒前约束姿态和翻转动量，主要改善下台阶着地稳定性。
+weight = -0.55
+[rewards.attitude_inertia_hazard.params]
+roll_angle_start = 0.11
+roll_angle_full = 0.30
+pitch_angle_start = 0.30
+pitch_angle_full = 0.58
+roll_rate_start = 0.55
+roll_rate_full = 1.70
+pitch_rate_start = 0.70
+pitch_rate_full = 2.00
+stair_pitch_relief = 0.65 # 楼梯上放宽必要俯仰，但不放宽失控角速度。
+cap = 2.5
+
 [rewards.tilt_recovery]
 weight = 0.38
 [rewards.tilt_recovery.params]
@@ -436,6 +450,25 @@ min_forward_speed = 0.04
 target_vertical_speed = 0.12
 vertical_std = 0.10
 high_difficulty_boost = 1.0
+boost_start_level = 6.0
+
+[rewards.stair_support_transfer]
+weight = 9.0 # Only a real higher front-foot support pays; leg waving in place earns nothing.
+[rewards.stair_support_transfer.params]
+min_command = 0.10
+min_rise = 0.018
+target_rise = 0.075
+high_difficulty_boost = 2.0
+boost_start_level = 6.0
+
+[rewards.stair_blocked_duration]
+weight = -4.0 # Strong, time-ramped cost for pushing against a riser without advancing.
+[rewards.stair_blocked_duration.params]
+min_command = 0.10
+still_speed = 0.07
+grace_steps = 18
+ramp_steps = 45
+high_difficulty_boost = 1.5
 boost_start_level = 6.0
 
 [rewards.stair_transition_stability]
