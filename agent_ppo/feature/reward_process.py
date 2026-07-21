@@ -1481,6 +1481,52 @@ class RewardProcess(RewardProcessBase):
             1.0 + float(high_difficulty_boost) * difficulty_gate
         )
 
+    def _reward_stair_traverse_event(
+        self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.10,
+        min_forward_travel: float = 0.12,
+        min_vertical_travel: float = 0.035,
+        high_difficulty_boost: float = 4.0,
+        boost_start_level: float = 6.0,
+    ):
+        """Reward a completed stair crossing, not merely a high foot lift."""
+        grid = self._height_grid()
+        asset = self._get_robot_asset()
+        root_pos = asset.data.root_pos_w
+        if grid is None:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+
+        near_height = grid[:, 3:13, :4].mean(dim=(1, 2))
+        front_height = grid[:, 3:13, 4:10].mean(dim=(1, 2))
+        direction = -torch.sign(front_height - near_height)
+        reference = getattr(self.env, "_stair_traverse_reference", None)
+        if reference is None or reference.shape != root_pos.shape:
+            reference = root_pos.clone()
+        delta = root_pos - reference
+
+        commanded = self._tracking_command(command_name)[:, 0] > float(min_command)
+        stair_gate = self._stair_context_gate()
+        active = (stair_gate > 0.35) & commanded & (direction.abs() > 0.5)
+        crossed = (
+            active
+            & (delta[:, 0] > float(min_forward_travel))
+            & (delta[:, 2] * direction > float(min_vertical_travel))
+        )
+        reset = crossed | ~active | self._done_mask()
+        self.env._stair_traverse_reference = torch.where(
+            reset.unsqueeze(1), root_pos, reference
+        ).clone()
+
+        difficulty = self._terrain_difficulty()
+        difficulty_gate = torch.clamp(
+            (difficulty * 9.0 - float(boost_start_level))
+            / max(9.0 - float(boost_start_level), 1.0),
+            0.0,
+            1.0,
+        )
+        return crossed.float() * (1.0 + float(high_difficulty_boost) * difficulty_gate)
+
     def _reward_stair_blocked_duration(
         self,
         command_name: str = "base_velocity",
@@ -1830,7 +1876,10 @@ class RewardProcess(RewardProcessBase):
         _, goal_dist, goal_dir = self._goal_vector_body()
         angle_error = torch.atan2(goal_dir[:, 1], goal_dir[:, 0])
         toward_goal_gate = torch.exp(-torch.square(angle_error / max(goal_heading_std, 1e-6)))
-        reward = novel.float() * toward_goal_gate * (goal_dist > 1.0).float()
+        # A maze often requires a short detour away from the direct bearing.
+        # Keep a target-facing preference, but never suppress useful novelty.
+        direction_gate = 0.25 + 0.75 * toward_goal_gate
+        reward = novel.float() * direction_gate * (goal_dist > 1.0).float()
 
         ptr = self.env._rl_nav_visit_ptr
         env_ids = torch.arange(num_envs, device=device)
@@ -1851,6 +1900,50 @@ class RewardProcess(RewardProcessBase):
             pass
 
         return reward
+
+    def _reward_maze_no_progress(
+        self,
+        improvement_epsilon: float = 0.18,
+        grace_steps: int = 80,
+        ramp_steps: int = 120,
+        reset_steps: int = 300,
+        goal_radius: float = 1.0,
+    ):
+        """Penalize moving loops that ordinary low-speed stall checks miss.
+
+        The timer resets only after setting a meaningfully better goal-distance
+        record.  Thus circling at normal speed still accumulates pressure to
+        try another corridor, while short necessary maze detours remain free.
+        """
+        _, distance = self._goal_delta_body()
+        done = self._done_mask()
+        best = getattr(self.env, "_maze_best_goal_distance", None)
+        steps = getattr(self.env, "_maze_no_progress_steps", None)
+        if best is None or best.shape != distance.shape:
+            best = distance.clone()
+        if steps is None or steps.shape != distance.shape:
+            steps = torch.zeros_like(distance, dtype=torch.long)
+
+        improved = distance < (best - float(improvement_epsilon))
+        steps = torch.where(improved | done, torch.zeros_like(steps), steps + 1)
+        # Periodically rebase so a long mandatory detour is not punished forever.
+        rebase = improved | done | (steps >= int(reset_steps))
+        best = torch.where(rebase, distance, torch.minimum(best, distance))
+        steps = torch.where(steps >= int(reset_steps), torch.zeros_like(steps), steps)
+        self.env._maze_best_goal_distance = best.clone()
+        self.env._maze_no_progress_steps = steps.clone()
+
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros_like(distance)
+        maze_gate = self._maze_context_gate(grid)
+        maze_gate = maze_gate * (1.0 - self._stair_context_gate())
+        penalty = torch.clamp(
+            torch.relu(steps.float() - float(grace_steps)) / max(float(ramp_steps), 1.0),
+            0.0,
+            1.0,
+        )
+        return penalty * maze_gate * (distance > float(goal_radius)).float()
 
     def _reward_wall_buffer(
         self,

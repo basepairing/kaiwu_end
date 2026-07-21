@@ -358,17 +358,17 @@ min_command = 0.12
 stair_relief = 0.95
 
 [rewards.feet_clearance] # 摆动脚清障奖励。
-weight = 0.42 # 单独抬脚仅作辅助，主要信用交给高且向前的联合跨阶动作。
+weight = 3.0 # 强力鼓励摆动腿抬高，优先解决高台阶抬腿不足。
 [rewards.feet_clearance.params] # 摆动脚清障参数。
 command_name = "base_velocity" # 有速度命令时才启用清障奖励。
 target_height = 0.090 # 平地保留自然步态，检测到阶沿后再自适应提高目标脚高。
 std = 0.045 # 对净空不足更敏感。
 terrain_height_scale = 1.10 # 阶高直接映射为额外净空，降低脚尖撞在立面上的概率。
 max_terrain_extra_height = 0.18 # 高阶目标净空最高约27cm，但达到目标后不再奖励继续抬高。
-high_difficulty_boost = 1.10 # L7-L9进一步放大有效抬脚样本。
+high_difficulty_boost = 3.50 # L7-L9大幅放大有效抬脚样本。
 boost_start_level = 6.0
-stair_context_boost = 0.45 # 仅高度扫描确认楼梯时增强，不影响平地自然步态。
-front_foot_boost = 0.70 # 前脚先越过阶沿并建立支撑，避免四脚平均后信号被稀释。
+stair_context_boost = 1.50 # 楼梯上下文中进一步强化抬腿。
+front_foot_boost = 1.50 # 强化前脚先跨过阶沿并建立支撑。
 speed_height_scale = 0.01 # 速度越快，目标脚高略微增加。
 body_y_start = 5 # 高度扫描横向区域起始。
 body_y_end = 11 # 高度扫描横向区域结束。
@@ -377,14 +377,14 @@ near_x_end = 10 # 高度扫描前向区域结束。
 delta_quantile = 0.85 # 用高度变化的 85% 分位估计前方障碍高度。
 
 [rewards.feet_swing_forward] # 摆动脚向前奖励。
-weight = 0.22 # 单独前摆降权，避免没有净空的踢墙动作持续获奖。
+weight = 1.4 # 抬腿后必须明显前摆，避免只在原地高抬腿。
 [rewards.feet_swing_forward.params] # 摆动脚向前参数。
 command_name = "base_velocity" # 有前进命令时才启用。
 target_forward = 0.38 # 高台阶需要更明确的跨沿前摆速度。
-high_difficulty_boost = 0.80 # 高难度进一步强调跨过阶沿，而非贴阶磨蹭。
+high_difficulty_boost = 2.50 # 高难度强力强调跨过阶沿，而非贴阶磨蹭。
 boost_start_level = 6.0
-stair_context_boost = 0.35
-front_foot_boost = 0.55
+stair_context_boost = 1.20
+front_foot_boost = 1.20
 std = 0.08 # 保留兼容参数；当前饱和式前摆速度奖励不使用该值。
 min_command = 0.10 # 命令速度超过 0.1 才启用。
 
@@ -453,32 +453,42 @@ high_difficulty_boost = 1.0
 boost_start_level = 6.0
 
 [rewards.stair_support_transfer]
-weight = 12.0 # 真正落到更高支撑是高阶突破的核心稀疏事件。
+weight = 18.0 # 真正落到更高支撑时给予强奖励。
 [rewards.stair_support_transfer.params]
 min_command = 0.10
 min_rise = 0.018
 target_rise = 0.075
-high_difficulty_boost = 2.0
+high_difficulty_boost = 4.0
 boost_start_level = 6.0
 
 [rewards.stair_step_commitment]
-weight = 2.4 # 同一前脚同时抬高并向前跨，提供成功落阶前的连续信用。
+weight = 8.0 # 同一条腿同时抬高并前摆，强化完整跨阶动作。
 [rewards.stair_step_commitment.params]
 command_name = "base_velocity"
 min_command = 0.10
-target_clearance = 0.11
-target_forward_speed = 0.30
-high_difficulty_boost = 1.5
+target_clearance = 0.14
+target_forward_speed = 0.36
+high_difficulty_boost = 3.5
+boost_start_level = 6.0
+
+[rewards.stair_traverse_event]
+weight = 24.0 # 机身真正越过一级台阶才触发，压制原地踏步刷分。
+[rewards.stair_traverse_event.params]
+command_name = "base_velocity"
+min_command = 0.10
+min_forward_travel = 0.12
+min_vertical_travel = 0.035
+high_difficulty_boost = 4.0
 boost_start_level = 6.0
 
 [rewards.stair_blocked_duration]
-weight = -0.8 # 卡阶只作去抖提示，不再压过有效跨阶尝试的正信用。
+weight = -2.0 # 长时间面对楼梯不前进时压制原地磨蹭策略。
 [rewards.stair_blocked_duration.params]
 min_command = 0.10
 still_speed = 0.07
-grace_steps = 36
-ramp_steps = 80
-high_difficulty_boost = 0.5
+grace_steps = 24
+ramp_steps = 60
+high_difficulty_boost = 2.0
 boost_start_level = 6.0
 
 [rewards.stair_transition_stability]
@@ -594,11 +604,20 @@ maze_goal_dist_gate = 20.0 # 只在迷宫/终点附近启用。
 maze_gate_obstacle_threshold = -0.70 # 迷宫门控障碍阈值。
 
 [rewards.directed_exploration] # 有方向的探索奖励。
-weight = 0.005 # 极弱探索，主目标仍是稳定完赛。
+weight = 0.08 # 显著奖励未访问通道，同时仍偏好目标方向。
 [rewards.directed_exploration.params] # 探索参数。
 radius = 0.55 # 位置间隔超过 0.55m 才算新的探索点。
 memory_size = 96 # 记忆最近 96 个探索点，避免重复刷。
 goal_heading_std = 1.0 # 探索方向和目标方向的容忍度。
+
+[rewards.maze_no_progress]
+weight = -3.0 # 即使仍在移动，只要长期没有刷新目标距离也判定为绕圈。
+[rewards.maze_no_progress.params]
+improvement_epsilon = 0.18
+grace_steps = 80
+ramp_steps = 120
+reset_steps = 300
+goal_radius = 1.0
 
 [rewards.stuck_penalty] # 卡住惩罚。
 weight = 0.0 # 被带宽限与宽限期的 stuck_duration 替代。
