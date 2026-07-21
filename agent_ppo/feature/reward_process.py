@@ -155,6 +155,8 @@ class RewardProcess(RewardProcessBase):
         delta_quantile: float = 0.85,
         high_difficulty_boost: float = 0.0,
         boost_start_level: float = 6.0,
+        stair_context_boost: float = 0.0,
+        front_foot_boost: float = 0.0,
     ):
         """Reward terrain-aware swing-foot clearance to reduce stair-edge tripping.
 
@@ -214,7 +216,29 @@ class RewardProcess(RewardProcessBase):
         target = torch.clamp(dynamic_target_height.unsqueeze(1), min=max(std, 1e-3))
         clearance_reward = torch.clamp(foot_height / target, min=0.0, max=1.0)
         is_moving = command_speed > 0.1
-        reward = torch.sum(clearance_reward * swing.float(), dim=1) * is_moving.float() / max(len(asset_cfg.body_ids), 1)
+        # On a riser the front pair must establish support before the rear
+        # pair can push the trunk upward.  Weight feet by their base-yaw-frame
+        # x position instead of relying on a model-specific body-id order.
+        root_xy = asset.data.root_pos_w[:, :2].unsqueeze(1)
+        foot_delta_xy = asset.data.body_pos_w[:, asset_cfg.body_ids, :2] - root_xy
+        quat = asset.data.root_quat_w
+        w, x, y, z = quat.unbind(dim=1)
+        cos_yaw = 1.0 - 2.0 * (y.square() + z.square())
+        sin_yaw = 2.0 * (w * z + x * y)
+        foot_x_body = (
+            cos_yaw.unsqueeze(1) * foot_delta_xy[..., 0]
+            + sin_yaw.unsqueeze(1) * foot_delta_xy[..., 1]
+        )
+        front_foot = (foot_x_body > 0.0).float()
+        stair_gate = self._stair_context_gate().unsqueeze(1)
+        foot_weight = 1.0 + stair_gate * (
+            float(stair_context_boost) + float(front_foot_boost) * front_foot
+        )
+        reward = (
+            torch.sum(clearance_reward * swing.float() * foot_weight, dim=1)
+            * is_moving.float()
+            / max(len(asset_cfg.body_ids), 1)
+        )
         difficulty = self._terrain_difficulty()
         boost_gate = torch.clamp(
             (difficulty * 9.0 - float(boost_start_level))
@@ -232,6 +256,8 @@ class RewardProcess(RewardProcessBase):
         min_command: float = 0.10,
         high_difficulty_boost: float = 0.0,
         boost_start_level: float = 6.0,
+        stair_context_boost: float = 0.0,
+        front_foot_boost: float = 0.0,
     ):
         """Reward swing feet moving forward enough to follow the body on stairs.
 
@@ -269,7 +295,24 @@ class RewardProcess(RewardProcessBase):
 
         command = self._tracking_command(command_name)
         has_forward_command = command[:, 0] > min_command
-        reward = torch.sum(forward_reward * swing.float(), dim=1) * has_forward_command.float() / max(len(asset_cfg.body_ids), 1)
+        foot_delta_xy = (
+            asset.data.body_pos_w[:, asset_cfg.body_ids, :2]
+            - asset.data.root_pos_w[:, :2].unsqueeze(1)
+        )
+        foot_x_body = (
+            cos_yaw.unsqueeze(1) * foot_delta_xy[..., 0]
+            + sin_yaw.unsqueeze(1) * foot_delta_xy[..., 1]
+        )
+        front_foot = (foot_x_body > 0.0).float()
+        stair_gate = self._stair_context_gate().unsqueeze(1)
+        foot_weight = 1.0 + stair_gate * (
+            float(stair_context_boost) + float(front_foot_boost) * front_foot
+        )
+        reward = (
+            torch.sum(forward_reward * swing.float() * foot_weight, dim=1)
+            * has_forward_command.float()
+            / max(len(asset_cfg.body_ids), 1)
+        )
         difficulty = self._terrain_difficulty()
         boost_gate = torch.clamp(
             (difficulty * 9.0 - float(boost_start_level))

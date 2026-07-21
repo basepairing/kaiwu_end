@@ -55,10 +55,10 @@ tail_ramp_updates = 2400 # 后段仅极慢增加鲁棒性，平台手动停止�
 max_strength = 0.20 # 最终传感器扰动封顶；不再复现0.39强度下失败数持续上涨。
 actuator_strength_scale = 0.20 # 执行器随机化弱于观测随机化，优先保护上下台阶的落脚节拍。
 actuator_ramp_power = 2.0 # 执行器扰动按课程进度平方启用：前期近乎干净，后期才逐步接近真机。
-uwb_bearing_bias_rad = 0.05
-uwb_distance_scale_error = 0.04
-uwb_stale_probability = 0.003
-uwb_dropout_probability = 0.0005
+uwb_bearing_bias_rad = 0.08
+uwb_distance_scale_error = 0.06
+uwb_stale_probability = 0.006
+uwb_dropout_probability = 0.0015
 height_scan_noise_std = 0.008
 height_scan_stale_probability = 0.006
 proprio_delay_probability = 0.08
@@ -119,7 +119,8 @@ goal_yaw_deadband = 0.06 # 小角度误差不反复修正，降低 UWB 噪声引
 goal_yaw_ema = 0.22 # 每步仅吸收部分新 yaw 命令，模拟并适应真实链路时延。
 goal_heading_slow_angle = 0.90 # 朝向误差较大时先转向再前进，减少斜着冲和左右摆。
 goal_slow_distance = 1.20 # 接近目标逐渐降低前进速度。
-goal_stop_distance = 0.35 # 与真机停止半径对齐，训练明确的到点静止行为。
+goal_stop_distance = 0.20 # 进入 20cm 后锁定站稳，不再追着零距离反复补偿。
+goal_stop_exit_distance = 0.50 # 仅目标明显移远才解除锁定，避免越过目标后回头/后仰。
 terrain_phase_speed_enabled = true # 平地约0.5m/s，坡面/楼梯自动降速；误判只会保守慢行，不再让楼梯沿用平地速度。
 terrain_row_start = 3 # 高度扫描网格中用于识别地形的起始行。
 terrain_row_end = 13 # 高度扫描网格中用于识别地形的结束行。
@@ -223,12 +224,12 @@ max_delta = 0.22 # 给必要的踏步与失衡恢复留出动作带宽。
 stair_max_delta = 0.42 # 楼梯触阶后允许足够快地抬腿/收腿。
 
 [rewards.action_magnitude_limit]
-weight = -0.08
+weight = -0.14
 [rewards.action_magnitude_limit.params]
-soft_limit = 2.5
-hard_limit = 3.5
-stair_soft_limit = 3.0
-stair_hard_limit = 3.8
+soft_limit = 2.35
+hard_limit = 2.90
+stair_soft_limit = 2.60
+stair_hard_limit = 3.00
 
 [rewards.torque_margin]
 weight = -0.18
@@ -343,15 +344,17 @@ min_command = 0.12
 stair_relief = 0.95
 
 [rewards.feet_clearance] # 摆动脚清障奖励。
-weight = 0.60 # 加强摆动脚净空学习，针对真机前脚顶阶和迈不开腿。
+weight = 0.78 # 高台阶优先形成前脚净空，同时保持奖励有界，避免原地蹦跳。
 [rewards.feet_clearance.params] # 摆动脚清障参数。
 command_name = "base_velocity" # 有速度命令时才启用清障奖励。
-target_height = 0.080 # 平地只小幅提高，主要净空仍由前方台阶高度自适应追加。
+target_height = 0.090 # 平地保留自然步态，检测到阶沿后再自适应提高目标脚高。
 std = 0.045 # 对净空不足更敏感。
-terrain_height_scale = 1.00 # 台阶边缘出现时更积极抬脚，解决真机腿迈不上台阶。
-max_terrain_extra_height = 0.15 # 台阶总目标最高约23cm，为真机跟踪误差和未知阶高增加净空余量。
-high_difficulty_boost = 0.80 # 从L6起递增，到L9把有效抬脚样本放大1.8倍，强化高阶净空。
+terrain_height_scale = 1.10 # 阶高直接映射为额外净空，降低脚尖撞在立面上的概率。
+max_terrain_extra_height = 0.18 # 高阶目标净空最高约27cm，但达到目标后不再奖励继续抬高。
+high_difficulty_boost = 1.10 # L7-L9进一步放大有效抬脚样本。
 boost_start_level = 6.0
+stair_context_boost = 0.45 # 仅高度扫描确认楼梯时增强，不影响平地自然步态。
+front_foot_boost = 0.70 # 前脚先越过阶沿并建立支撑，避免四脚平均后信号被稀释。
 speed_height_scale = 0.01 # 速度越快，目标脚高略微增加。
 body_y_start = 5 # 高度扫描横向区域起始。
 body_y_end = 11 # 高度扫描横向区域结束。
@@ -360,12 +363,14 @@ near_x_end = 10 # 高度扫描前向区域结束。
 delta_quantile = 0.85 # 用高度变化的 85% 分位估计前方障碍高度。
 
 [rewards.feet_swing_forward] # 摆动脚向前奖励。
-weight = 0.28 # 与抬脚奖励配套加强前摆，避免只抬高却跨不过台阶边缘。
+weight = 0.40 # 与净空奖励配套，抑制只抬高却落回阶沿前的动作。
 [rewards.feet_swing_forward.params] # 摆动脚向前参数。
 command_name = "base_velocity" # 有前进命令时才启用。
-target_forward = 0.33 # 小幅增加跨阶前摆目标，让前脚越过阶沿而不是在阶前反复试探。
-high_difficulty_boost = 0.60 # L9前摆有效样本放大到1.6倍，避免只抬腿却落回阶沿前。
+target_forward = 0.38 # 高台阶需要更明确的跨沿前摆速度。
+high_difficulty_boost = 0.80 # 高难度进一步强调跨过阶沿，而非贴阶磨蹭。
 boost_start_level = 6.0
+stair_context_boost = 0.35
+front_foot_boost = 0.55
 std = 0.08 # 保留兼容参数；当前饱和式前摆速度奖励不使用该值。
 min_command = 0.10 # 命令速度超过 0.1 才启用。
 
@@ -425,7 +430,7 @@ high_difficulty_boost = 1.00 # L7-L9安全跨阶进展额外增强，奖励真�
 boost_start_level = 6.0
 
 [rewards.stair_height_progress]
-weight = 1.6 # 直接奖励真正跨阶时受控的机身升降，原地抬腿和跳跃均不能获利。
+weight = 2.2 # 前脚落稳后必须带动机身真正升阶，原地抬腿仍不能获利。
 [rewards.stair_height_progress.params]
 min_forward_speed = 0.04
 target_vertical_speed = 0.12
@@ -434,7 +439,7 @@ high_difficulty_boost = 1.0
 boost_start_level = 6.0
 
 [rewards.stair_transition_stability]
-weight = -0.36 # 保留交界稳定约束，但减少其对必要大跨步和俯仰恢复动作的压制。
+weight = -0.30 # 保留侧翻/冲击约束，适度释放高阶所需的大跨步和俯仰动作。
 [rewards.stair_transition_stability.params]
 lateral_deadband = 0.06
 lateral_scale = 0.18

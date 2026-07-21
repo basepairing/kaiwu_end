@@ -88,6 +88,10 @@ class LBCSensorAugmenter:
         self.command_stop_distance = max(
             0.0, float(command.get("stop_distance", 0.20))
         )
+        self.command_stop_exit_distance = max(
+            self.command_stop_distance + 0.05,
+            float(command.get("stop_exit_distance", 0.50)),
+        )
         self.command_slow_distance = max(
             self.command_stop_distance + 0.05,
             float(command.get("slow_distance", 1.0)),
@@ -118,6 +122,9 @@ class LBCSensorAugmenter:
         )
         self._previous_goal = torch.zeros(
             self.num_envs, max(1, self.goal_dim), device=self.device
+        )
+        self._goal_hold = torch.zeros(
+            self.num_envs, dtype=torch.bool, device=self.device
         )
         self._depth_stale_remaining = self._long_state()
         self._depth_zero_remaining = self._long_state()
@@ -153,6 +160,7 @@ class LBCSensorAugmenter:
         if not mask.any():
             return
         self._initialized[mask] = False
+        self._goal_hold[mask] = False
         for state in (
             self._depth_stale_remaining,
             self._depth_zero_remaining,
@@ -349,6 +357,15 @@ class LBCSensorAugmenter:
         xy_m = goal[:, :2] * 10.0
         beta = torch.atan2(xy_m[:, 1], xy_m[:, 0])
         distance = torch.clamp(goal[:, 2] * 20.0, min=0.0)
+        self._goal_hold = torch.where(
+            distance <= self.command_stop_distance,
+            torch.ones_like(self._goal_hold),
+            torch.where(
+                distance >= self.command_stop_exit_distance,
+                torch.zeros_like(self._goal_hold),
+                self._goal_hold,
+            ),
+        )
         distance_scale = torch.clamp(
             (distance - self.command_stop_distance)
             / (self.command_slow_distance - self.command_stop_distance),
@@ -356,7 +373,7 @@ class LBCSensorAugmenter:
             1.0,
         )
         heading_scale = torch.clamp(torch.cos(beta), min=0.0)
-        can_advance = (distance > self.command_stop_distance) & (
+        can_advance = (~self._goal_hold) & (
             beta.abs() < self.command_turn_angle
         )
         if max_vx is None:
@@ -368,14 +385,14 @@ class LBCSensorAugmenter:
             -self.command_max_vy,
             self.command_max_vy,
         )
-        vy = torch.where(valid, vy, torch.zeros_like(vy))
+        vy = torch.where(valid & (~self._goal_hold), vy, torch.zeros_like(vy))
         wz = torch.clamp(
             self.command_yaw_kp * beta,
             -self.command_max_wz,
             self.command_max_wz,
         )
         wz = torch.where(
-            valid & (distance > self.command_stop_distance),
+            valid & (~self._goal_hold),
             wz,
             torch.zeros_like(wz),
         )

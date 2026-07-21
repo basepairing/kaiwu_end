@@ -135,6 +135,7 @@ rough_min_vx = 0.24
 rough_edge_start = 0.045
 rough_edge_end = 0.12
 stop_distance = 0.20
+stop_exit_distance = 0.50
 slow_distance = 1.00
 turn_in_place_angle_rad = 1.0472
 

@@ -1189,6 +1189,7 @@ def _get_or_create_phase_command_state(env, num_envs, device, dtype):
         state = {
             "command": torch.zeros(num_envs, 3, device=device, dtype=dtype),
             "goal_yaw": torch.zeros(num_envs, device=device, dtype=dtype),
+            "goal_hold": torch.zeros(num_envs, dtype=torch.bool, device=device),
             "timer": torch.zeros(num_envs, dtype=torch.long, device=device),
             "maze_phase": torch.zeros(num_envs, dtype=torch.bool, device=device),
             "terrain_id": torch.zeros(num_envs, dtype=torch.long, device=device),
@@ -1207,6 +1208,8 @@ def _reset_finished_phase_command_state(env, dones):
         state["command"][done_mask] = 0.0
         if "goal_yaw" in state:
             state["goal_yaw"][done_mask] = 0.0
+        if "goal_hold" in state:
+            state["goal_hold"][done_mask] = False
         state["maze_phase"][done_mask] = False
         if "terrain_id" in state:
             state["terrain_id"][done_mask] = 0
@@ -1319,15 +1322,38 @@ def _apply_phase_conditioned_command(
             slow_angle = max(float(rl_nav_conf.get("goal_heading_slow_angle", 0.90)), 1.0e-3)
             heading_scale = torch.clamp(1.0 - torch.abs(bearing) / slow_angle, 0.15, 1.0)
             slow_distance = max(float(rl_nav_conf.get("goal_slow_distance", 1.20)), 1.0e-3)
-            stop_distance = max(float(rl_nav_conf.get("goal_stop_distance", 0.35)), 0.0)
+            stop_distance = max(float(rl_nav_conf.get("goal_stop_distance", 0.20)), 0.0)
+            stop_exit_distance = max(
+                float(rl_nav_conf.get("goal_stop_exit_distance", 0.50)),
+                stop_distance + 0.05,
+            )
             distance_scale = torch.clamp(
                 (goal_dist - stop_distance) / max(slow_distance - stop_distance, 1.0e-3),
                 0.0,
                 1.0,
             )
             command[:, 0] = command[:, 0] * heading_scale * distance_scale
-            at_goal = goal_dist <= stop_distance
-            command[at_goal] = 0.0
+            # Arrival is a latched stand command, not a bang-bang distance
+            # controller.  Once inside 0.20 m, keep every command at zero even
+            # if the robot coasts past the tag.  Only a clearly moving target
+            # outside the exit radius releases the latch, preventing a small
+            # overshoot from causing a turn-back/reverse recovery that can tip
+            # the real robot over.
+            goal_hold = state.get("goal_hold")
+            if goal_hold is None or goal_hold.shape != goal_dist.shape:
+                goal_hold = torch.zeros_like(goal_dist, dtype=torch.bool)
+            goal_hold = torch.where(
+                goal_dist <= stop_distance,
+                torch.ones_like(goal_hold),
+                torch.where(
+                    goal_dist >= stop_exit_distance,
+                    torch.zeros_like(goal_hold),
+                    goal_hold,
+                ),
+            )
+            command[goal_hold] = 0.0
+            if update_state:
+                state["goal_hold"] = goal_hold.detach().clone()
 
     obs = obs.clone()
     if obs.shape[-1] >= 9:
