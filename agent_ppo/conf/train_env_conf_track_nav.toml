@@ -358,7 +358,7 @@ min_command = 0.12
 stair_relief = 0.95
 
 [rewards.feet_clearance] # 摆动脚清障奖励。
-weight = 0.78 # 高台阶优先形成前脚净空，同时保持奖励有界，避免原地蹦跳。
+weight = 0.42 # 单独抬脚仅作辅助，主要信用交给高且向前的联合跨阶动作。
 [rewards.feet_clearance.params] # 摆动脚清障参数。
 command_name = "base_velocity" # 有速度命令时才启用清障奖励。
 target_height = 0.090 # 平地保留自然步态，检测到阶沿后再自适应提高目标脚高。
@@ -377,7 +377,7 @@ near_x_end = 10 # 高度扫描前向区域结束。
 delta_quantile = 0.85 # 用高度变化的 85% 分位估计前方障碍高度。
 
 [rewards.feet_swing_forward] # 摆动脚向前奖励。
-weight = 0.40 # 与净空奖励配套，抑制只抬高却落回阶沿前的动作。
+weight = 0.22 # 单独前摆降权，避免没有净空的踢墙动作持续获奖。
 [rewards.feet_swing_forward.params] # 摆动脚向前参数。
 command_name = "base_velocity" # 有前进命令时才启用。
 target_forward = 0.38 # 高台阶需要更明确的跨沿前摆速度。
@@ -444,7 +444,7 @@ high_difficulty_boost = 1.00 # L7-L9安全跨阶进展额外增强，奖励真�
 boost_start_level = 6.0
 
 [rewards.stair_height_progress]
-weight = 2.2 # 前脚落稳后必须带动机身真正升阶，原地抬腿仍不能获利。
+weight = 3.6 # 前脚落稳后必须带动机身真正升阶，强化机身跟随。
 [rewards.stair_height_progress.params]
 min_forward_speed = 0.04
 target_vertical_speed = 0.12
@@ -453,7 +453,7 @@ high_difficulty_boost = 1.0
 boost_start_level = 6.0
 
 [rewards.stair_support_transfer]
-weight = 9.0 # Only a real higher front-foot support pays; leg waving in place earns nothing.
+weight = 12.0 # 真正落到更高支撑是高阶突破的核心稀疏事件。
 [rewards.stair_support_transfer.params]
 min_command = 0.10
 min_rise = 0.018
@@ -461,14 +461,24 @@ target_rise = 0.075
 high_difficulty_boost = 2.0
 boost_start_level = 6.0
 
+[rewards.stair_step_commitment]
+weight = 2.4 # 同一前脚同时抬高并向前跨，提供成功落阶前的连续信用。
+[rewards.stair_step_commitment.params]
+command_name = "base_velocity"
+min_command = 0.10
+target_clearance = 0.11
+target_forward_speed = 0.30
+high_difficulty_boost = 1.5
+boost_start_level = 6.0
+
 [rewards.stair_blocked_duration]
-weight = -4.0 # Strong, time-ramped cost for pushing against a riser without advancing.
+weight = -0.8 # 卡阶只作去抖提示，不再压过有效跨阶尝试的正信用。
 [rewards.stair_blocked_duration.params]
 min_command = 0.10
 still_speed = 0.07
-grace_steps = 18
-ramp_steps = 45
-high_difficulty_boost = 1.5
+grace_steps = 36
+ramp_steps = 80
+high_difficulty_boost = 0.5
 boost_start_level = 6.0
 
 [rewards.stair_transition_stability]

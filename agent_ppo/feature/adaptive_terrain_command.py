@@ -3,6 +3,15 @@
 import torch
 
 
+def _gate_mask(gate, reference, *names):
+    """Read a gate mask while remaining compatible with older gate producers."""
+    for name in names:
+        value = gate.get(name)
+        if value is not None:
+            return torch.as_tensor(value, device=reference.device).bool()
+    return torch.zeros_like(reference, dtype=torch.bool)
+
+
 def adaptive_stair_speed(gate, conf: dict, fallback_vx):
     """Return geometry risk in [0, 1] and a direction-aware stair speed."""
     signal = torch.nan_to_num(gate["difficulty_signal"].float(), nan=0.0, posinf=1.0, neginf=0.0)
@@ -25,9 +34,12 @@ def adaptive_stair_speed(gate, conf: dict, fallback_vx):
     up_speed = up_min + risk * (up_max - up_min)
     down_speed = down_max - risk * (down_max - down_min)
     unknown_speed = unknown_min + risk * (unknown_max - unknown_min)
-    target = torch.where(gate["up"].bool(), up_speed, unknown_speed)
-    target = torch.where(gate["down"].bool(), down_speed, target)
-    target = torch.where(gate["available"].bool(), target, fallback)
+    up = _gate_mask(gate, signal, "up", "up_mask", "stair_up")
+    down = _gate_mask(gate, signal, "down", "down_mask", "stair_down")
+    available = _gate_mask(gate, signal, "available", "difficulty_active", "active")
+    target = torch.where(up, up_speed, unknown_speed)
+    target = torch.where(down, down_speed, target)
+    target = torch.where(available, target, fallback)
     return risk.to(dtype=fallback.dtype), target.to(dtype=fallback.dtype)
 
 

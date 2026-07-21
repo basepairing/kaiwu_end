@@ -178,6 +178,11 @@ def nan_terrain_gate_from_height_scan(obs, rl_nav_conf: dict):
     terrain_id = torch.where(wall_like, torch.full_like(terrain_id, 3), terrain_id)
 
     active = slope_like | stair_like
+    # Keep the evaluation gate contract identical to the training-side gate.
+    # Positive height change ahead means climbing; negative means descending.
+    direction_deadband = float(rl_nav_conf.get("nan_gate_direction_deadband", 0.015))
+    up = active & (step_delta > direction_deadband)
+    down = active & (step_delta < -direction_deadband)
     difficulty_band = torch.zeros(num_envs, dtype=torch.long, device=grid.device)
     difficulty_band = torch.where(active & (difficulty_signal >= low_thr), torch.ones_like(difficulty_band), difficulty_band)
     difficulty_band = torch.where(active & (difficulty_signal >= high_thr), torch.full_like(difficulty_band, 2), difficulty_band)
@@ -187,6 +192,8 @@ def nan_terrain_gate_from_height_scan(obs, rl_nav_conf: dict):
         "terrain_id": terrain_id,
         "difficulty_band": difficulty_band,
         "difficulty_active": active,
+        "up": up,
+        "down": down,
         "edge_sharpness": edge_sharpness,
         "edge_mean": edge_mean,
         "edge_locality": edge_locality,

@@ -1418,6 +1418,69 @@ class RewardProcess(RewardProcessBase):
             1.0 + float(high_difficulty_boost) * difficulty_gate
         )
 
+    def _reward_stair_step_commitment(
+        self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.10,
+        target_clearance: float = 0.11,
+        target_forward_speed: float = 0.30,
+        high_difficulty_boost: float = 1.5,
+        boost_start_level: float = 6.0,
+    ):
+        """Reward one front swing foot clearing and crossing a stair edge.
+
+        Separate clearance and forward-swing terms can be collected by unrelated
+        motions. Their geometric mean is dense, but only pays when the same foot
+        performs both parts of a useful stair attempt.
+        """
+        sensor_cfg = self._get_foot_sensor_cfg()
+        asset_cfg = self._get_foot_asset_cfg()
+        sensor = self.env.scene.sensors[sensor_cfg.name]
+        asset = self.env.scene[asset_cfg.name]
+        foot_pos = asset.data.body_pos_w[:, asset_cfg.body_ids, :]
+        force = sensor.data.net_forces_w[:, sensor_cfg.body_ids, :].norm(dim=-1)
+        contact = force > 1.0
+        swing = ~contact
+
+        quat = asset.data.root_quat_w
+        w, x, y, z = quat.unbind(dim=1)
+        cos_yaw = 1.0 - 2.0 * (y.square() + z.square())
+        sin_yaw = 2.0 * (w * z + x * y)
+        delta_xy = foot_pos[..., :2] - asset.data.root_pos_w[:, :2].unsqueeze(1)
+        foot_x_body = cos_yaw.unsqueeze(1) * delta_xy[..., 0] + sin_yaw.unsqueeze(1) * delta_xy[..., 1]
+        front_swing = swing & (foot_x_body > 0.0)
+
+        support_z = torch.where(
+            contact,
+            foot_pos[..., 2],
+            torch.full_like(foot_pos[..., 2], -torch.inf),
+        ).max(dim=1).values
+        support_z = torch.where(torch.isfinite(support_z), support_z, foot_pos[..., 2].min(dim=1).values)
+        clearance = torch.clamp(
+            (foot_pos[..., 2] - support_z.unsqueeze(1)) / max(float(target_clearance), 1.0e-3),
+            0.0,
+            1.0,
+        )
+
+        relative_vel = asset.data.body_lin_vel_w[:, asset_cfg.body_ids, :2] - asset.data.root_lin_vel_w[:, :2].unsqueeze(1)
+        forward_speed = cos_yaw.unsqueeze(1) * relative_vel[..., 0] + sin_yaw.unsqueeze(1) * relative_vel[..., 1]
+        reach = torch.clamp(forward_speed / max(float(target_forward_speed), 1.0e-3), 0.0, 1.0)
+        coupled = torch.sqrt(torch.clamp(clearance * reach, min=0.0))
+        coupled = torch.where(front_swing, coupled, torch.zeros_like(coupled)).max(dim=1).values
+
+        stair_gate = self._stair_context_gate()
+        commanded = (self._tracking_command(command_name)[:, 0] > float(min_command)).float()
+        difficulty = self._terrain_difficulty()
+        difficulty_gate = torch.clamp(
+            (difficulty * 9.0 - float(boost_start_level))
+            / max(9.0 - float(boost_start_level), 1.0),
+            0.0,
+            1.0,
+        )
+        return coupled * stair_gate * commanded * (
+            1.0 + float(high_difficulty_boost) * difficulty_gate
+        )
+
     def _reward_stair_blocked_duration(
         self,
         command_name: str = "base_velocity",
