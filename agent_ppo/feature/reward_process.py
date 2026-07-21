@@ -1196,6 +1196,72 @@ class RewardProcess(RewardProcessBase):
         self.env._safe_prev_goal_valid = ~done
         return progress * posture_gate * grip_gate
 
+    def _reward_stair_height_progress(
+        self,
+        min_forward_speed: float = 0.04,
+        target_vertical_speed: float = 0.12,
+        vertical_std: float = 0.10,
+        high_difficulty_boost: float = 1.0,
+        boost_start_level: float = 6.0,
+        body_y_start: int = 3,
+        body_y_end: int = 13,
+        near_x_end: int = 4,
+        front_x_start: int = 4,
+        front_x_end: int = 10,
+    ):
+        """Reward controlled body-height change while actually crossing stairs.
+
+        Clearance alone can be maximized by lifting a foot in place.  This term
+        pays only when the body is moving forward and its vertical velocity has
+        the sign of the upcoming stair: up for an ascent and down for a descent.
+        The Gaussian target discourages both stationary probing and jumping.
+        """
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+        y0 = max(int(body_y_start), 0)
+        y1 = min(int(body_y_end), grid.shape[1])
+        nx = min(max(int(near_x_end), 1), grid.shape[2])
+        fx0 = min(max(int(front_x_start), 0), grid.shape[2] - 1)
+        fx1 = min(max(int(front_x_end), fx0 + 1), grid.shape[2])
+        if y1 <= y0 or fx1 <= fx0:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+
+        near_height = grid[:, y0:y1, :nx].mean(dim=(1, 2))
+        front_height = grid[:, y0:y1, fx0:fx1].mean(dim=(1, 2))
+        # Height-grid values are sensor_z - ground_z, hence a negative delta
+        # means the ground ahead is higher (an ascent).
+        step_delta = front_height - near_height
+        direction = -torch.sign(step_delta)
+        asset = self._get_robot_asset()
+        forward_speed = asset.data.root_lin_vel_b[:, 0]
+        vertical_speed = asset.data.root_lin_vel_w[:, 2]
+        moving_gate = torch.clamp(
+            (forward_speed - float(min_forward_speed)) / 0.16,
+            0.0,
+            1.0,
+        )
+        target = direction * float(target_vertical_speed)
+        controlled_vertical = torch.exp(
+            -torch.square((vertical_speed - target) / max(float(vertical_std), 1.0e-6))
+        )
+        difficulty = self._terrain_difficulty()
+        difficulty_gate = torch.clamp(
+            (difficulty * 9.0 - float(boost_start_level))
+            / max(9.0 - float(boost_start_level), 1.0),
+            0.0,
+            1.0,
+        )
+        stair_gate = self._stair_context_gate()
+        valid_direction = (step_delta.abs() > 0.025).float()
+        return (
+            controlled_vertical
+            * moving_gate
+            * stair_gate
+            * valid_direction
+            * (1.0 + float(high_difficulty_boost) * difficulty_gate)
+        )
+
     def _reward_stair_transition_stability(
         self,
         lateral_deadband: float = 0.06,

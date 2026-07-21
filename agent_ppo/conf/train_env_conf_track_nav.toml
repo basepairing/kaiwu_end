@@ -47,7 +47,7 @@ add_noise = true # 给观测加噪声，提升策略鲁棒性。
 # 训练侧时序随机化：只改变数值，不改变维度；原始观测仍为304维，Actor输入仍为80维。
 [sim2real]
 enabled = true
-clean_updates = 20 # 先稳定新一轮PPO分布，再引入真机扰动，避免初始价值函数尚未收敛就破坏步态。
+clean_updates = 900 # 高台阶专项学习窗口：先形成可行跨阶动作，再引入真机扰动；避免边学楼梯边追逐移动域。
 ramp_updates = 260 # 先缓升到实验证明足以学会楼梯摆脚的低强度区间。
 plateau_strength = 0.08 # 图表显示该区间楼梯动作已收敛，且level-0成绩尚未开始持续恶化。
 plateau_updates = 900 # 长平台期让策略在固定域上收敛，避免随机化目标一直移动。
@@ -412,6 +412,15 @@ stair_pitch_scale = 0.80 # 楼梯允许必要的大俯仰，不让进展奖励�
 stair_slip_scale = 0.28 # 容忍落脚瞬间的短暂滑动，但仍抑制持续打滑。
 stair_positive_boost = 0.85 # 提高安全上阶进展收益，直接反制贴阶磨蹭和原地抬腿。
 high_difficulty_boost = 1.00 # L7-L9安全跨阶进展额外增强，奖励真正越过高台阶而非原地抬腿。
+boost_start_level = 6.0
+
+[rewards.stair_height_progress]
+weight = 1.6 # 直接奖励真正跨阶时受控的机身升降，原地抬腿和跳跃均不能获利。
+[rewards.stair_height_progress.params]
+min_forward_speed = 0.04
+target_vertical_speed = 0.12
+vertical_std = 0.10
+high_difficulty_boost = 1.0
 boost_start_level = 6.0
 
 [rewards.stair_transition_stability]

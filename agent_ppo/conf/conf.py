@@ -172,7 +172,7 @@ class TrackNavConfig(LocomotionConfig):
     # High-difficulty stair adaptation needs enough plasticity to move beyond
     # the preloaded policy.  Low/medium terrain replay still protects the base
     # gait, so use a moderate update rate instead of an almost-frozen actor.
-    lr = 1.2e-5
+    lr = 2.0e-5
     schedule = "fixed"
     num_learning_epochs = 2
     num_mini_batches = 4
@@ -185,14 +185,14 @@ class TrackNavConfig(LocomotionConfig):
     max_normalized_std = [0.18, 0.10, 0.18] * 4
     # Let the policy learn recovery behaviour while bounding cumulative drift
     # from the platform-preloaded navigation policy.
-    action_anchor_coef = 0.24
+    action_anchor_coef = 0.12
     action_anchor_ema = 0.0006
     action_anchor_ema_max = 0.0025
-    soft_reference_kl = 0.006
-    reference_kl_anchor_gain = 2.0
-    reference_kl_coef = 0.06
-    hard_reference_kl = 0.018
-    target_update_kl = 0.0015
+    soft_reference_kl = 0.010
+    reference_kl_anchor_gain = 1.5
+    reference_kl_coef = 0.04
+    hard_reference_kl = 0.030
+    target_update_kl = 0.0025
     model_save_interval = 20
 
 
