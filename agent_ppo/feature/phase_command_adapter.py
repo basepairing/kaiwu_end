@@ -6,6 +6,7 @@
 
 import torch
 
+from agent_ppo.feature.adaptive_terrain_command import adaptive_stair_speed, smooth_adaptive_speed
 from agent_ppo.feature.terrain_gate import worker_gate_monitor_stats
 from agent_ppo.feature.phase_semantics import (
     estimate_maze_phase_from_goal_feature,
@@ -167,6 +168,7 @@ def apply_track_phase_command(
         state["timer"] = torch.where(needs_sample, torch.full_like(timer, resample_steps), timer)
         state["maze_phase"] = maze_phase.detach().clone()
         state["terrain_id"] = terrain_id.detach().clone()
+        state["difficulty_band"] = difficulty_band.detach().clone()
         state["gate_available"] = gate_available.detach().clone()
     else:
         command = command.clone()
@@ -174,6 +176,15 @@ def apply_track_phase_command(
         invalid = command[:, 0] <= 0.0
         fallback = _build_midpoint_track_phase_command(obs, maze_phase, rl_nav_conf, obs.dtype)
         command[phase_changed | invalid] = fallback[phase_changed | invalid]
+
+    adaptive_risk = torch.zeros_like(command[:, 0])
+    adaptive_target = command[:, 0].clone()
+    if gate is not None and bool(rl_nav_conf.get("stair_adaptive_speed_enabled", True)):
+        stairs_now = (~maze_phase) & gate_available & (terrain_id == 2)
+        adaptive_risk, adaptive_target = adaptive_stair_speed(gate, rl_nav_conf, command[:, 0])
+        command = command.clone()
+        command[:, 0] = smooth_adaptive_speed(command[:, 0], adaptive_target, stairs_now, rl_nav_conf)
+        state["command"] = command
 
     obs = obs.clone()
     if obs.shape[-1] >= 9:
@@ -210,6 +221,8 @@ def apply_track_phase_command(
         "rl_nan_gate_high_ratio": (difficulty_mask & (difficulty_band == 2)).float().detach(),
         "rl_nan_gate_edge_sharpness": edge_sharpness.detach(),
         "rl_nan_gate_difficulty_signal": difficulty_signal.detach(),
+        "rl_stair_adaptive_risk": adaptive_risk.detach(),
+        "rl_stair_adaptive_target_vx": adaptive_target.detach(),
     }
 
 

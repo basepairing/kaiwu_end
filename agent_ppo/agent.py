@@ -25,6 +25,8 @@ from agent_ppo.feature.definition import ActData
 from agent_ppo.conf.conf import Config, _load_toml
 from agent_ppo.model.actor_critic_encoder import ActorCriticEncoder
 from agent_ppo.algorithm.algorithm_ppo import AlgorithmPPO
+from agent_ppo.feature.adaptive_terrain_command import adaptive_stair_speed
+from agent_ppo.feature.phase_semantics import nan_terrain_gate_from_height_scan
 from tools.train_env_conf_validate import check_usr_conf
 
 
@@ -261,6 +263,18 @@ class Agent(BaseAgent):
                         stairs_command = self.eval_stairs_command.to(
                             device=obs.device, dtype=obs.dtype
                         ).expand(obs.shape[0], -1)
+                        gate = nan_terrain_gate_from_height_scan(
+                            nav_obs, self.eval_rl_nav_conf
+                        )
+                        if (
+                            gate is not None
+                            and bool(self.eval_rl_nav_conf.get("stair_adaptive_speed_enabled", True))
+                        ):
+                            stairs_command = stairs_command.clone()
+                            _, adaptive_vx = adaptive_stair_speed(
+                                gate, self.eval_rl_nav_conf, stairs_command[:, 0]
+                            )
+                            stairs_command[:, 0] = adaptive_vx
                         pre_command = torch.where(
                             (terrain_id == 2).unsqueeze(1), stairs_command, pre_command
                         )

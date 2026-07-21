@@ -7,6 +7,7 @@ import os
 
 import torch
 
+from agent_ppo.feature.adaptive_terrain_command import adaptive_stair_speed, smooth_adaptive_speed
 from agent_ppo.conf.conf import Config
 
 try:
@@ -785,6 +786,7 @@ def _sample_command(env, conf, maze_phase, gate, state, dtype):
     timer = torch.clamp(state["timer"] - 1, min=0)
     terrain_id = gate["terrain_id"]
     terrain_changed = terrain_id != state["terrain_id"]
+    difficulty_band = gate["difficulty_band"]
     phase_changed = maze_phase != state["maze_phase"]
     needs_sample = (timer <= 0) | phase_changed | terrain_changed | (command[:, 0] <= 0.0)
     if needs_sample.any():
@@ -802,6 +804,12 @@ def _sample_command(env, conf, maze_phase, gate, state, dtype):
         command[:, 0] = torch.where(maze_phase, maze, non_maze)
         command[:, 1] = 0.0
         command[:, 2] = 0.0
+    if bool(conf.get("stair_adaptive_speed_enabled", True)):
+        stair_mask = (~maze_phase) & gate["available"].bool() & (terrain_id == 2)
+        risk, target = adaptive_stair_speed(gate, conf, command[:, 0])
+        command[:, 0] = smooth_adaptive_speed(command[:, 0], target, stair_mask, conf)
+        state["adaptive_risk"] = risk.detach().clone()
+        state["adaptive_target_vx"] = target.detach().clone()
     state["command"] = command
     state["timer"] = torch.where(
         needs_sample,
@@ -810,6 +818,7 @@ def _sample_command(env, conf, maze_phase, gate, state, dtype):
     )
     state["maze_phase"] = maze_phase.detach().clone()
     state["terrain_id"] = terrain_id.detach().clone()
+    state["difficulty_band"] = difficulty_band.detach().clone()
     return command
 
 
