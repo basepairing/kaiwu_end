@@ -31,7 +31,15 @@ from agent_ppo.feature.lbc_sensor_augmentation import LBCSensorAugmenter
 class _PersistentDriveScheduler:
     """Keep teacher/student ownership stable for multi-second DAgger blocks."""
 
-    def __init__(self, num_envs, device, min_steps=50, max_steps=250):
+    def __init__(
+        self,
+        num_envs,
+        device,
+        min_steps=50,
+        max_steps=250,
+        rescue_patience_steps=20,
+        rescue_teacher_steps=40,
+    ):
         self.num_envs = int(num_envs)
         self.device = torch.device(device)
         self.min_steps = max(1, int(min_steps))
@@ -42,6 +50,11 @@ class _PersistentDriveScheduler:
         self.student = torch.zeros(
             self.num_envs, dtype=torch.bool, device=self.device
         )
+        self.stuck_steps = torch.zeros(
+            self.num_envs, dtype=torch.long, device=self.device
+        )
+        self.rescue_patience_steps = max(1, int(rescue_patience_steps))
+        self.rescue_teacher_steps = max(1, int(rescue_teacher_steps))
 
     def sample(self, ratio):
         expired = self.remaining <= 0
@@ -64,6 +77,21 @@ class _PersistentDriveScheduler:
         if mask.any():
             self.remaining[mask] = 0
             self.student[mask] = False
+            self.stuck_steps[mask] = 0
+
+    def observe_stuck(self, use_student, stuck):
+        """Switch persistently stuck student rollouts to teacher recovery."""
+        use_student = use_student.bool().view(-1)
+        stuck = stuck.bool().view(-1)
+        active = use_student & stuck
+        self.stuck_steps[active] += 1
+        self.stuck_steps[~active] = 0
+        rescue = active & (self.stuck_steps >= self.rescue_patience_steps)
+        if rescue.any():
+            self.student[rescue] = False
+            self.remaining[rescue] = self.rescue_teacher_steps
+            self.stuck_steps[rescue] = 0
+        return rescue
 
 
 def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
@@ -121,10 +149,16 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         dagger_min_block_steps,
         int(lbc_conf.get("dagger_max_block_steps", 250)),
     )
-    if sequence_training and dagger_training:
-        raise RuntimeError(
-            "[LBC] sequence_training and dagger_training are mutually exclusive"
-        )
+    rescue_patience_steps = max(
+        1, int(lbc_conf.get("rescue_patience_steps", 20))
+    )
+    rescue_teacher_steps = max(
+        1, int(lbc_conf.get("rescue_teacher_steps", 40))
+    )
+    stuck_command_threshold = float(
+        lbc_conf.get("stuck_command_threshold", 0.12)
+    )
+    stuck_speed_threshold = float(lbc_conf.get("stuck_speed_threshold", 0.07))
     training_enabled = sequence_training or not student_drive or dagger_training
     if require_student_checkpoint and not getattr(
         algorithm, "student_checkpoint_loaded", False
@@ -140,7 +174,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             "Select model.ckpt-track-lbc-loco-* (or its model.ckpt-* alias), "
             "not the original TrackNav teacher checkpoint."
         )
-    if sequence_training and not getattr(
+    if sequence_training and not dagger_training and not getattr(
         algorithm, "student_checkpoint_loaded", False
     ):
         raise RuntimeError(
@@ -236,6 +270,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         agent.device,
         dagger_min_block_steps,
         dagger_max_block_steps,
+        rescue_patience_steps,
+        rescue_teacher_steps,
     )
 
     # 初始化 LSTM 隐状态
@@ -279,6 +315,15 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "student_action_abs": deque(maxlen=log_interval),
         "student_action_max": deque(maxlen=log_interval),
         "teacher_action_abs": deque(maxlen=log_interval),
+        "closed_loop_reward": deque(maxlen=log_interval),
+        "student_closed_loop_reward": deque(maxlen=log_interval),
+        "student_failure_rate": deque(maxlen=log_interval),
+        "student_timeout_rate": deque(maxlen=log_interval),
+        "goal_progress_m": deque(maxlen=log_interval),
+        "student_stuck_ratio": deque(maxlen=log_interval),
+        "action_disagreement_mean": deque(maxlen=log_interval),
+        "action_disagreement_p95": deque(maxlen=log_interval),
+        "teacher_rescue_ratio": deque(maxlen=log_interval),
     }
     for key, value in initial_aug_metrics.items():
         if key in metric_windows:
@@ -344,6 +389,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 student_drive_ratio=student_drive_ratio,
                 drive_scheduler=drive_scheduler,
                 sensor_augmenter=sensor_augmenter,
+                stuck_command_threshold=stuck_command_threshold,
+                stuck_speed_threshold=stuck_speed_threshold,
             )
             if sequence_training:
                 sequence_done_frames.append(
@@ -443,6 +490,19 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 metric_windows["student_action_max"], default=0.0
             )
             mean_teacher_action = _avg(metric_windows["teacher_action_abs"])
+            mean_closed_loop_reward = _avg(metric_windows["closed_loop_reward"])
+            mean_student_reward = _avg(metric_windows["student_closed_loop_reward"])
+            mean_student_failure = _avg(metric_windows["student_failure_rate"])
+            mean_student_timeout = _avg(metric_windows["student_timeout_rate"])
+            mean_goal_progress = _avg(metric_windows["goal_progress_m"])
+            mean_student_stuck = _avg(metric_windows["student_stuck_ratio"])
+            mean_action_disagreement = _avg(
+                metric_windows["action_disagreement_mean"]
+            )
+            p95_action_disagreement = _avg(
+                metric_windows["action_disagreement_p95"]
+            )
+            mean_teacher_rescue = _avg(metric_windows["teacher_rescue_ratio"])
             # angle_deg: 学生/教师 latent 的夹角（度）。两侧均 L2-normed，
             # 故 mse ≡ 2(1-cos)，真正可读指标是角度，越小越贴合。
             angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, mean_cos))))
@@ -468,6 +528,13 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"lstm_h={mean_hidden_norm:.3f} lstm_c={mean_cell_norm:.3f}  "
                 f"action_s/t={mean_student_action:.3f}/{mean_teacher_action:.3f} "
                 f"action_s_max={max_student_action:.3f}  "
+                f"student_reward={mean_student_reward:.3f} "
+                f"student_fail/timeout={mean_student_failure:.3f}/"
+                f"{mean_student_timeout:.3f} "
+                f"progress={mean_goal_progress:.4f}m "
+                f"stuck/rescue={mean_student_stuck:.3f}/{mean_teacher_rescue:.3f} "
+                f"action_gap={mean_action_disagreement:.4f}"
+                f"(p95={p95_action_disagreement:.4f})  "
                 f"total_steps={algorithm.total_steps}  iter_time={dt:.2f}s"
             )
             if monitor is not None:
@@ -508,6 +575,15 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_student_action_abs": mean_student_action,
                                 "lbc_student_action_max": max_student_action,
                                 "lbc_teacher_action_abs": mean_teacher_action,
+                                "lbc_closed_loop_reward": mean_closed_loop_reward,
+                                "lbc_student_closed_loop_reward": mean_student_reward,
+                                "lbc_student_failure_rate": mean_student_failure,
+                                "lbc_student_timeout_rate": mean_student_timeout,
+                                "lbc_goal_progress_m": mean_goal_progress,
+                                "lbc_student_stuck_ratio": mean_student_stuck,
+                                "lbc_action_disagreement_mean": mean_action_disagreement,
+                                "lbc_action_disagreement_p95": p95_action_disagreement,
+                                "lbc_teacher_rescue_ratio": mean_teacher_rescue,
                             }
                         }
                     )
@@ -555,6 +631,8 @@ def _lbc_step(
     student_drive_ratio=1.0,
     drive_scheduler=None,
     sensor_augmenter=None,
+    stuck_command_threshold=0.12,
+    stuck_speed_threshold=0.07,
 ):
     """LBC 单步。按 student_drive 分发教师/学生驱动 env，update 返回 metrics。"""
     device = agent.device
@@ -575,6 +653,11 @@ def _lbc_step(
         step_metrics["student_action_abs"] = student_actions.abs().mean().item()
         step_metrics["student_action_max"] = student_actions.abs().max().item()
         step_metrics["teacher_action_abs"] = teacher_actions.abs().mean().item()
+        action_gap = (student_actions - teacher_actions).abs().mean(dim=-1)
+        step_metrics["action_disagreement_mean"] = action_gap.mean().item()
+        step_metrics["action_disagreement_p95"] = torch.quantile(
+            action_gap.float(), 0.95
+        ).item()
         agent.learn(list_sample_data=None)
     elif student_drive:
         # One student forward supplies both the action and metrics, so the LSTM
@@ -598,12 +681,58 @@ def _lbc_step(
 
     frame_no, next_obs, rewards, terminated, truncated, (infos, privileged_obs) = step_data
     next_obs = torch.as_tensor(next_obs).to(device)
+    rewards = torch.as_tensor(rewards, device=device).float().view(-1)
+    terminated = torch.as_tensor(terminated, device=device).bool().view(-1)
+    truncated = torch.as_tensor(truncated, device=device).bool().view(-1)
+    step_metrics["closed_loop_reward"] = rewards.mean().item()
 
     # 4. LSTM 隐状态管理
     dones = torch.logical_or(
-        torch.as_tensor(terminated).to(device),
-        torch.as_tensor(truncated).to(device),
+        terminated,
+        truncated,
     ).view(-1)
+    if dagger_training:
+        student_mask = use_student.bool().view(-1)
+    elif student_drive:
+        student_mask = torch.ones(agent.num_envs, dtype=torch.bool, device=device)
+    else:
+        student_mask = torch.zeros(agent.num_envs, dtype=torch.bool, device=device)
+
+    if student_mask.any():
+        step_metrics["student_closed_loop_reward"] = (
+            rewards[student_mask].mean().item()
+        )
+        step_metrics["student_failure_rate"] = (
+            terminated[student_mask].float().mean().item()
+        )
+        step_metrics["student_timeout_rate"] = (
+            truncated[student_mask].float().mean().item()
+        )
+    else:
+        step_metrics["student_closed_loop_reward"] = 0.0
+        step_metrics["student_failure_rate"] = 0.0
+        step_metrics["student_timeout_rate"] = 0.0
+
+    # Observation layout starts with proprioception. Base planar velocity is
+    # [0:2], commanded forward velocity is index 6, and goal distance is the
+    # third goal feature after proprio + height scan.
+    planar_speed = obs[:, 0:2].float().norm(dim=-1)
+    commanded_forward = obs[:, 6].float().abs()
+    stuck = (
+        (commanded_forward > float(stuck_command_threshold))
+        & (planar_speed < float(stuck_speed_threshold))
+        & ~dones
+    )
+    step_metrics["student_stuck_ratio"] = (
+        (stuck & student_mask).float().sum()
+        / student_mask.float().sum().clamp_min(1.0)
+    ).item()
+
+    if drive_scheduler is not None:
+        rescue = drive_scheduler.observe_stuck(student_mask, stuck)
+        step_metrics["teacher_rescue_ratio"] = rescue.float().mean().item()
+    else:
+        step_metrics["teacher_rescue_ratio"] = 0.0
     if dones.any():
         algorithm.reset_student_hidden_states(dones)
 
@@ -613,6 +742,18 @@ def _lbc_step(
         sensor_augmenter.reset(dones)
         next_obs, aug_metrics = sensor_augmenter.apply(next_obs)
         step_metrics.update(aug_metrics)
+
+    goal_start = int(algorithm.proprio_dim + algorithm.scan_dim)
+    if next_obs.shape[1] >= goal_start + 3:
+        old_distance = obs[:, goal_start + 2].float() * 20.0
+        new_distance = next_obs[:, goal_start + 2].float() * 20.0
+        delta = old_distance - new_distance
+        valid_progress = student_mask & ~dones & (delta.abs() < 0.75)
+        step_metrics["goal_progress_m"] = (
+            delta[valid_progress].mean().item() if valid_progress.any() else 0.0
+        )
+    else:
+        step_metrics["goal_progress_m"] = 0.0
 
     hidden_metrics = algorithm.student_hidden_state_metrics()
     step_metrics.update(hidden_metrics)

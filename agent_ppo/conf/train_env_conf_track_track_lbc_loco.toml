@@ -63,13 +63,13 @@ max_iterations = 10000
 max_grad_norm = 1.0
 action_consistency_weight = 2.5
 latent_cosine_weight = 0.25
-temporal_consistency_weight = 0.03
+temporal_consistency_weight = 0.08
 action_bound_weight = 0.20
 action_slew_weight = 0.10
 action_soft_limit = 2.5
 # Up-weight high-amplitude teacher actions, which mostly occur on stairs and
 # during recovery, without changing the observation or checkpoint format.
-hard_sample_weight = 2.0
+hard_sample_weight = 3.0
 # LBC iterations are much faster than PPO episodes. These values preserve the
 # teammate run's roughly 2-3 minute dashboard/checkpoint cadence without
 # exceeding the platform's two-saves-per-minute limit.
@@ -81,18 +81,24 @@ num_steps_per_env = 64
 # progressively longer closed-loop blocks to the student through DAgger.
 student_drive = false
 dagger_training = true
-sequence_training = false
-sequence_replay_envs = 4
-tbptt_steps = 8
+sequence_training = true
+sequence_replay_envs = 8
+tbptt_steps = 16
 sequence_epochs = 1
 require_student_checkpoint = false
 dagger_schedule_from_resume = false
 dagger_warmup_iterations = 100
 dagger_start_ratio = 0.0
-dagger_end_ratio = 1.0
+dagger_end_ratio = 0.90
 dagger_ramp_iterations = 900
 dagger_min_block_steps = 25
 dagger_max_block_steps = 150
+# A stalled student remains observable long enough to become a hard sample,
+# then the teacher demonstrates a short recovery trajectory from that state.
+stuck_command_threshold = 0.12
+stuck_speed_threshold = 0.07
+rescue_patience_steps = 20
+rescue_teacher_steps = 48
 
 [lbc_real_sensor_augmentation]
 enabled = true

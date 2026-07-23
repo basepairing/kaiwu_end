@@ -543,6 +543,34 @@ def build_monitor():
             .add_metric(metrics_name="lbc_terrain_vx_limit",
                         expr="avg(lbc_terrain_vx_limit{})")
             .end_panel()
+        .add_panel(name="学生闭环回报", name_en="lbc_closed_loop_reward", type="line")
+            .add_metric(metrics_name="lbc_closed_loop_reward",
+                        expr="avg(lbc_closed_loop_reward{})")
+            .add_metric(metrics_name="lbc_student_closed_loop_reward",
+                        expr="avg(lbc_student_closed_loop_reward{})")
+            .end_panel()
+        .add_panel(name="学生失败超时", name_en="lbc_student_failures", type="line")
+            .add_metric(metrics_name="lbc_student_failure_rate",
+                        expr="avg(lbc_student_failure_rate{})")
+            .add_metric(metrics_name="lbc_student_timeout_rate",
+                        expr="avg(lbc_student_timeout_rate{})")
+            .end_panel()
+        .add_panel(name="真实推进卡滞", name_en="lbc_progress_stuck", type="line")
+            .add_metric(metrics_name="lbc_goal_progress_m",
+                        expr="avg(lbc_goal_progress_m{})")
+            .add_metric(metrics_name="lbc_student_stuck_ratio",
+                        expr="avg(lbc_student_stuck_ratio{})")
+            .end_panel()
+        .add_panel(name="动作分歧", name_en="lbc_action_disagreement", type="line")
+            .add_metric(metrics_name="lbc_action_disagreement_mean",
+                        expr="avg(lbc_action_disagreement_mean{})")
+            .add_metric(metrics_name="lbc_action_disagreement_p95",
+                        expr="avg(lbc_action_disagreement_p95{})")
+            .end_panel()
+        .add_panel(name="教师恢复救援", name_en="lbc_teacher_rescue", type="line")
+            .add_metric(metrics_name="lbc_teacher_rescue_ratio",
+                        expr="avg(lbc_teacher_rescue_ratio{})")
+            .end_panel()
         .end_group()
         .build()
     )
