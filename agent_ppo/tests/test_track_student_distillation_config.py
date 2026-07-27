@@ -51,8 +51,8 @@ class TrackStudentDistillationConfigTest(unittest.TestCase):
         self.assertTrue(distillation["dagger_training"])
         self.assertTrue(distillation["sequence_training"])
         self.assertGreaterEqual(distillation["tbptt_steps"], 16)
-        self.assertLess(distillation["dagger_end_ratio"], 1.0)
-        self.assertGreater(distillation["rescue_teacher_steps"], 0)
+        self.assertEqual(distillation["dagger_end_ratio"], 1.0)
+        self.assertFalse(distillation["rescue_enabled"])
 
     def test_optimizer_updates_only_student_parameters(self):
         student = nn.Linear(4, 2)

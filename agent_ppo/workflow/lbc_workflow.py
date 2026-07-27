@@ -39,6 +39,7 @@ class _PersistentDriveScheduler:
         max_steps=250,
         rescue_patience_steps=20,
         rescue_teacher_steps=40,
+        rescue_enabled=True,
     ):
         self.num_envs = int(num_envs)
         self.device = torch.device(device)
@@ -55,6 +56,7 @@ class _PersistentDriveScheduler:
         )
         self.rescue_patience_steps = max(1, int(rescue_patience_steps))
         self.rescue_teacher_steps = max(1, int(rescue_teacher_steps))
+        self.rescue_enabled = bool(rescue_enabled)
 
     def sample(self, ratio):
         expired = self.remaining <= 0
@@ -81,6 +83,9 @@ class _PersistentDriveScheduler:
 
     def observe_stuck(self, use_student, stuck):
         """Switch persistently stuck student rollouts to teacher recovery."""
+        if not self.rescue_enabled:
+            self.stuck_steps.zero_()
+            return torch.zeros_like(stuck, dtype=torch.bool)
         use_student = use_student.bool().view(-1)
         stuck = stuck.bool().view(-1)
         active = use_student & stuck
@@ -155,6 +160,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     rescue_teacher_steps = max(
         1, int(lbc_conf.get("rescue_teacher_steps", 40))
     )
+    rescue_enabled = bool(lbc_conf.get("rescue_enabled", True))
     stuck_command_threshold = float(
         lbc_conf.get("stuck_command_threshold", 0.12)
     )
@@ -272,7 +278,16 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         dagger_max_block_steps,
         rescue_patience_steps,
         rescue_teacher_steps,
+        rescue_enabled,
     )
+    rollout_audit = {
+        "teacher_touched": torch.zeros(
+            agent.num_envs, dtype=torch.bool, device=agent.device
+        ),
+        "episode_reward": torch.zeros(
+            agent.num_envs, dtype=torch.float32, device=agent.device
+        ),
+    }
 
     # 初始化 LSTM 隐状态
     if hasattr(algorithm.vision_encoder, "reset_hidden_state"):
@@ -308,8 +323,6 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "uwb_hold_ratio": deque(maxlen=log_interval),
         "uwb_cmd_vx": deque(maxlen=log_interval),
         "uwb_cmd_abs_wz": deque(maxlen=log_interval),
-        "terrain_rough_ratio": deque(maxlen=log_interval),
-        "terrain_vx_limit": deque(maxlen=log_interval),
         "lstm_hidden_norm": deque(maxlen=log_interval),
         "lstm_cell_norm": deque(maxlen=log_interval),
         "student_action_abs": deque(maxlen=log_interval),
@@ -324,6 +337,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "action_disagreement_mean": deque(maxlen=log_interval),
         "action_disagreement_p95": deque(maxlen=log_interval),
         "teacher_rescue_ratio": deque(maxlen=log_interval),
+        "pure_student_episode_count": deque(maxlen=log_interval),
+        "pure_student_episode_reward": deque(maxlen=log_interval),
+        "pure_student_episode_failure_rate": deque(maxlen=log_interval),
+        "pure_student_episode_timeout_rate": deque(maxlen=log_interval),
     }
     for key, value in initial_aug_metrics.items():
         if key in metric_windows:
@@ -389,6 +406,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 student_drive_ratio=student_drive_ratio,
                 drive_scheduler=drive_scheduler,
                 sensor_augmenter=sensor_augmenter,
+                rollout_audit=rollout_audit,
                 stuck_command_threshold=stuck_command_threshold,
                 stuck_speed_threshold=stuck_speed_threshold,
             )
@@ -481,8 +499,6 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             mean_uwb_hold = _avg(metric_windows["uwb_hold_ratio"])
             mean_cmd_vx = _avg(metric_windows["uwb_cmd_vx"])
             mean_cmd_abs_wz = _avg(metric_windows["uwb_cmd_abs_wz"])
-            mean_terrain_rough = _avg(metric_windows["terrain_rough_ratio"])
-            mean_terrain_vx_limit = _avg(metric_windows["terrain_vx_limit"])
             mean_hidden_norm = _avg(metric_windows["lstm_hidden_norm"])
             mean_cell_norm = _avg(metric_windows["lstm_cell_norm"])
             mean_student_action = _avg(metric_windows["student_action_abs"])
@@ -503,6 +519,16 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 metric_windows["action_disagreement_p95"]
             )
             mean_teacher_rescue = _avg(metric_windows["teacher_rescue_ratio"])
+            pure_episode_count = sum(metric_windows["pure_student_episode_count"])
+            mean_pure_episode_reward = _avg(
+                metric_windows["pure_student_episode_reward"]
+            )
+            mean_pure_episode_failure = _avg(
+                metric_windows["pure_student_episode_failure_rate"]
+            )
+            mean_pure_episode_timeout = _avg(
+                metric_windows["pure_student_episode_timeout_rate"]
+            )
             # angle_deg: 学生/教师 latent 的夹角（度）。两侧均 L2-normed，
             # 故 mse ≡ 2(1-cos)，真正可读指标是角度，越小越贴合。
             angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, mean_cos))))
@@ -535,6 +561,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"stuck/rescue={mean_student_stuck:.3f}/{mean_teacher_rescue:.3f} "
                 f"action_gap={mean_action_disagreement:.4f}"
                 f"(p95={p95_action_disagreement:.4f})  "
+                f"pure_student_eps={pure_episode_count:.0f} "
+                f"reward/fail/timeout={mean_pure_episode_reward:.3f}/"
+                f"{mean_pure_episode_failure:.3f}/{mean_pure_episode_timeout:.3f} "
                 f"total_steps={algorithm.total_steps}  iter_time={dt:.2f}s"
             )
             if monitor is not None:
@@ -568,8 +597,6 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_uwb_hold": mean_uwb_hold,
                                 "lbc_uwb_cmd_vx": mean_cmd_vx,
                                 "lbc_uwb_cmd_abs_wz": mean_cmd_abs_wz,
-                                "lbc_terrain_rough_ratio": mean_terrain_rough,
-                                "lbc_terrain_vx_limit": mean_terrain_vx_limit,
                                 "lbc_lstm_hidden_norm": mean_hidden_norm,
                                 "lbc_lstm_cell_norm": mean_cell_norm,
                                 "lbc_student_action_abs": mean_student_action,
@@ -584,6 +611,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_action_disagreement_mean": mean_action_disagreement,
                                 "lbc_action_disagreement_p95": p95_action_disagreement,
                                 "lbc_teacher_rescue_ratio": mean_teacher_rescue,
+                                "lbc_pure_student_episode_count": pure_episode_count,
+                                "lbc_pure_student_episode_reward": mean_pure_episode_reward,
+                                "lbc_pure_student_episode_failure_rate": mean_pure_episode_failure,
+                                "lbc_pure_student_episode_timeout_rate": mean_pure_episode_timeout,
                             }
                         }
                     )
@@ -631,6 +662,7 @@ def _lbc_step(
     student_drive_ratio=1.0,
     drive_scheduler=None,
     sensor_augmenter=None,
+    rollout_audit=None,
     stuck_command_threshold=0.12,
     stuck_speed_threshold=0.07,
 ):
@@ -712,6 +744,31 @@ def _lbc_step(
         step_metrics["student_closed_loop_reward"] = 0.0
         step_metrics["student_failure_rate"] = 0.0
         step_metrics["student_timeout_rate"] = 0.0
+
+    # Episode-level closed-loop metrics are only honest when the teacher has
+    # never controlled that episode.  A teacher rescue makes the whole episode
+    # ineligible instead of letting its later score masquerade as student score.
+    if rollout_audit is not None:
+        teacher_touched = rollout_audit["teacher_touched"]
+        episode_reward = rollout_audit["episode_reward"]
+        teacher_touched.logical_or_(~student_mask)
+        episode_reward.add_(rewards)
+        pure_done = dones & ~teacher_touched
+        pure_count = int(pure_done.sum().item())
+        step_metrics["pure_student_episode_count"] = float(pure_count)
+        if pure_count:
+            step_metrics["pure_student_episode_reward"] = (
+                episode_reward[pure_done].mean().item()
+            )
+            step_metrics["pure_student_episode_failure_rate"] = (
+                terminated[pure_done].float().mean().item()
+            )
+            step_metrics["pure_student_episode_timeout_rate"] = (
+                truncated[pure_done].float().mean().item()
+            )
+        if dones.any():
+            teacher_touched[dones] = False
+            episode_reward[dones] = 0.0
 
     # Observation layout starts with proprioception. Base planar velocity is
     # [0:2], commanded forward velocity is index 6, and goal distance is the

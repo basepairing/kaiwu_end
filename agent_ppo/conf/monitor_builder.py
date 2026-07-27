@@ -537,12 +537,6 @@ def build_monitor():
             .add_metric(metrics_name="lbc_action_slew_loss",
                         expr="avg(lbc_action_slew_loss{})")
             .end_panel()
-        .add_panel(name="地形自适应速度", name_en="lbc_terrain_speed", type="line")
-            .add_metric(metrics_name="lbc_terrain_rough_ratio",
-                        expr="avg(lbc_terrain_rough_ratio{})")
-            .add_metric(metrics_name="lbc_terrain_vx_limit",
-                        expr="avg(lbc_terrain_vx_limit{})")
-            .end_panel()
         .add_panel(name="学生闭环回报", name_en="lbc_closed_loop_reward", type="line")
             .add_metric(metrics_name="lbc_closed_loop_reward",
                         expr="avg(lbc_closed_loop_reward{})")
@@ -570,6 +564,20 @@ def build_monitor():
         .add_panel(name="教师恢复救援", name_en="lbc_teacher_rescue", type="line")
             .add_metric(metrics_name="lbc_teacher_rescue_ratio",
                         expr="avg(lbc_teacher_rescue_ratio{})")
+            .end_panel()
+        .add_panel(name="纯学生回合表现",
+                   name_en="lbc_pure_student_episodes", type="line")
+            .add_metric(metrics_name="lbc_pure_student_episode_count",
+                        expr="avg(lbc_pure_student_episode_count{})")
+            .add_metric(metrics_name="lbc_pure_student_episode_reward",
+                        expr="avg(lbc_pure_student_episode_reward{})")
+            .end_panel()
+        .add_panel(name="纯学生失败超时",
+                   name_en="lbc_pure_student_failures", type="line")
+            .add_metric(metrics_name="lbc_pure_student_episode_failure_rate",
+                        expr="avg(lbc_pure_student_episode_failure_rate{})")
+            .add_metric(metrics_name="lbc_pure_student_episode_timeout_rate",
+                        expr="avg(lbc_pure_student_episode_timeout_rate{})")
             .end_panel()
         .end_group()
         .build()
