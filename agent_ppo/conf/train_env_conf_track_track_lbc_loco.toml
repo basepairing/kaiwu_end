@@ -72,6 +72,12 @@ temporal_consistency_weight = 0.08
 action_bound_weight = 0.20
 action_slew_weight = 0.10
 action_soft_limit = 2.5
+# Mean losses hide rare single-joint spikes. Focus explicitly on the worst
+# action errors and on commands outside the teacher action envelope.
+action_tail_weight = 5.0
+action_tail_fraction = 0.10
+action_overshoot_weight = 3.0
+action_overshoot_margin = 0.15
 # Up-weight high-amplitude teacher actions, which mostly occur on stairs and
 # during recovery, without changing the observation or checkpoint format.
 hard_sample_weight = 3.0
@@ -86,30 +92,57 @@ num_steps_per_env = 64
 # progressively longer closed-loop blocks to the student through DAgger.
 student_drive = false
 dagger_training = true
-# Keep one lane student-only from reset to done, providing an honest live
-# platform score even while the remaining DAgger lanes still use the teacher.
-student_score_eval_envs = 1
+# Keep several lanes student-only from reset to done.  Four independent
+# episodes make the closed-loop trend much less noisy while remaining a small
+# fraction of the parallel environments.
+student_score_eval_envs = 4
 sequence_training = true
-sequence_replay_envs = 8
+sequence_replay_envs = 16
 tbptt_steps = 16
 sequence_epochs = 1
+# After each optimizer step, replay recent frames through the updated encoder
+# instead of zeroing the live LSTM in the middle of an episode.
+state_rebuild_steps = 16
 require_student_checkpoint = false
 dagger_schedule_from_resume = false
-dagger_warmup_iterations = 100
-dagger_start_ratio = 0.0
+# Single-step imitation converges quickly; expose the student distribution
+# early enough that the sequence learner can correct compounding errors.
+dagger_warmup_iterations = 40
+dagger_start_ratio = 0.10
 dagger_end_ratio = 1.0
-dagger_ramp_iterations = 900
+dagger_ramp_iterations = 500
 dagger_min_block_steps = 25
 dagger_max_block_steps = 150
+# The time schedule is only an upper target. Pure-student failure, progress,
+# stuck rate and action-tail error decide how much takeover is actually safe.
+competence_gate_enabled = true
+competence_min_ratio = 0.10
+competence_initial_cap = 0.12
+competence_max_ratio = 1.0
+competence_grow_step = 0.02
+competence_shrink_step = 0.04
+competence_ema_alpha = 0.15
+competence_min_episodes = 8
+competence_max_failure_rate = 0.35
+competence_max_stuck_ratio = 0.25
+competence_min_progress_m = 0.002
+competence_max_action_tail = 0.35
+# Weak students occasionally emit a few catastrophic joint commands although
+# their mean imitation loss is already small. Keep training lanes within a
+# teacher-relative envelope; pure-student evaluation lanes remain unguarded.
+student_action_guard_enabled = true
+student_action_guard_min_margin = 0.35
+student_action_guard_max_margin = 2.0
 # A stalled student remains observable long enough to become a hard sample,
 # then the teacher demonstrates a short recovery trajectory from that state.
 stuck_command_threshold = 0.12
 stuck_speed_threshold = 0.07
 rescue_patience_steps = 20
 rescue_teacher_steps = 48
-# Teacher recovery is disabled in the final DAgger phase so completed episodes
-# are genuine student closed loops rather than teacher-assisted successes.
-rescue_enabled = false
+# Pure evaluation lanes are never rescued.  Other lanes briefly switch to the
+# teacher after a persistent stall, recording the recovery trajectory as a
+# supervised sequence instead of collecting the same stuck frame forever.
+rescue_enabled = true
 
 [lbc_real_sensor_augmentation]
 enabled = true

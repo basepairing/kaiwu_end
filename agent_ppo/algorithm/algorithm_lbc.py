@@ -9,6 +9,7 @@ Author: Tencent AI Arena Authors
 
 from __future__ import annotations
 
+import math
 import os
 import statistics
 from collections import deque
@@ -88,6 +89,10 @@ class AlgorithmLBC:
         self.action_slew_weight = 0.0
         self.action_soft_limit = 2.7
         self.hard_sample_weight = 0.0
+        self.action_tail_weight = 0.0
+        self.action_tail_fraction = 0.10
+        self.action_overshoot_weight = 0.0
+        self.action_overshoot_margin = 0.20
         self._previous_teacher_latent = None
         self._previous_student_latent = None
         self._previous_teacher_action = None
@@ -122,6 +127,10 @@ class AlgorithmLBC:
         action_slew_weight: float = 0.0,
         action_soft_limit: float = 2.7,
         hard_sample_weight: float = 0.0,
+        action_tail_weight: float = 0.0,
+        action_tail_fraction: float = 0.10,
+        action_overshoot_weight: float = 0.0,
+        action_overshoot_margin: float = 0.20,
     ) -> None:
         """Configure latent, action and temporal teacher-student supervision."""
         self.action_consistency_weight = max(0.0, float(action_weight))
@@ -130,6 +139,14 @@ class AlgorithmLBC:
         self.action_slew_weight = max(0.0, float(action_slew_weight))
         self.action_soft_limit = max(0.5, float(action_soft_limit))
         self.hard_sample_weight = max(0.0, float(hard_sample_weight))
+        self.action_tail_weight = max(0.0, float(action_tail_weight))
+        self.action_tail_fraction = min(
+            1.0, max(1.0e-3, float(action_tail_fraction))
+        )
+        self.action_overshoot_weight = max(0.0, float(action_overshoot_weight))
+        self.action_overshoot_margin = max(
+            0.0, float(action_overshoot_margin)
+        )
         self._previous_teacher_action = None
         self._previous_student_action = None
         self.configure_temporal_consistency(temporal_weight)
@@ -145,6 +162,27 @@ class AlgorithmLBC:
     def _action_bound_loss(self, student_actions):
         excess = F.relu(student_actions.abs() - self.action_soft_limit)
         return excess.pow(2).mean()
+
+    def _action_tail_loss(self, student_actions, teacher_actions):
+        """Penalize the worst teacher/student action errors, not only their mean.
+
+        A small number of bad joint targets is enough to topple the real robot,
+        while the ordinary MSE can still look excellent across many envs,
+        timesteps and joints.
+        """
+        per_joint_error = (student_actions - teacher_actions).pow(2).reshape(-1)
+        tail_count = max(
+            1, int(math.ceil(per_joint_error.numel() * self.action_tail_fraction))
+        )
+        return torch.topk(
+            per_joint_error, k=min(tail_count, per_joint_error.numel())
+        ).values.mean()
+
+    def _action_overshoot_loss(self, student_actions, teacher_actions):
+        """Suppress student-only action spikes while preserving teacher recovery."""
+        allowed = teacher_actions.detach().abs() + self.action_overshoot_margin
+        overshoot = F.relu(student_actions.abs() - allowed)
+        return overshoot.pow(2).mean()
 
     def _split_obs(self, obs) -> Dict[str, torch.Tensor]:
         """将 flat tensor obs 切分为 dict；dict 则直接返回。
@@ -352,6 +390,10 @@ class AlgorithmLBC:
         student_actions = self.teacher_actor(student_actor_input)
         action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
         action_bound_loss = self._action_bound_loss(student_actions)
+        action_tail_loss = self._action_tail_loss(student_actions, teacher_actions)
+        action_overshoot_loss = self._action_overshoot_loss(
+            student_actions, teacher_actions
+        )
         cosine_loss = (
             1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
         ).mean()
@@ -393,6 +435,8 @@ class AlgorithmLBC:
             + self.temporal_consistency_weight * temporal_loss
             + self.action_bound_weight * action_bound_loss
             + self.action_slew_weight * action_slew_loss
+            + self.action_tail_weight * action_tail_loss
+            + self.action_overshoot_weight * action_overshoot_loss
         )
 
         return {
@@ -404,6 +448,8 @@ class AlgorithmLBC:
             "temporal_loss": temporal_loss,
             "action_bound_loss": action_bound_loss,
             "action_slew_loss": action_slew_loss,
+            "action_tail_loss": action_tail_loss,
+            "action_overshoot_loss": action_overshoot_loss,
             "teacher_latent": teacher_latent.detach(),
             "student_latent": student_latent.detach(),
             "teacher_actions": teacher_actions.detach(),
@@ -430,6 +476,38 @@ class AlgorithmLBC:
         teacher_actions = loss_dict["teacher_actions"]
         student_actions = loss_dict["student_actions"]
         metrics = self._apply_latent_update(loss_dict)
+        return teacher_actions, student_actions, metrics
+
+    def evaluate_dagger_step(self, obs, masks: torch.Tensor = None):
+        """Return DAgger actions without changing student parameters.
+
+        Sequence training collects a recurrent rollout with one frozen set of
+        weights, then updates it with TBPTT. Updating the encoder between two
+        frames would leave the carried LSTM state inconsistent with the new
+        weights and corrupt the very closed-loop trajectory being replayed.
+        """
+        with torch.no_grad():
+            loss_dict = self.compute_latent_loss(obs, masks)
+            teacher_actions = loss_dict["teacher_actions"]
+            student_actions = loss_dict["student_actions"]
+            teacher_latent = loss_dict["teacher_latent"]
+            student_latent = loss_dict["student_latent"]
+            metrics = {
+                "total_loss": loss_dict["loss"].item(),
+                "mse_loss": loss_dict["mse_loss"].item(),
+                "l2_distance": loss_dict["l2_distance"].item(),
+                "action_mse_loss": loss_dict["action_mse_loss"].item(),
+                "cosine_loss": loss_dict["cosine_loss"].item(),
+                "temporal_loss": loss_dict["temporal_loss"].item(),
+                "action_bound_loss": loss_dict["action_bound_loss"].item(),
+                "action_slew_loss": loss_dict["action_slew_loss"].item(),
+                "grad_norm": 0.0,
+                "cos_sim": F.cosine_similarity(
+                    student_latent, teacher_latent, dim=-1
+                ).mean().item(),
+                "student_std": student_latent.std(dim=0).mean().item(),
+                "teacher_std": teacher_latent.std(dim=0).mean().item(),
+            }
         return teacher_actions, student_actions, metrics
 
     def compute_sequence_loss(
@@ -500,6 +578,10 @@ class AlgorithmLBC:
         student_actions = self.teacher_actor(student_actor_input)
         action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
         action_bound_loss = self._action_bound_loss(student_actions)
+        action_tail_loss = self._action_tail_loss(student_actions, teacher_actions)
+        action_overshoot_loss = self._action_overshoot_loss(
+            student_actions, teacher_actions
+        )
         cosine_loss = (
             1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
         ).mean()
@@ -531,6 +613,8 @@ class AlgorithmLBC:
             + self.temporal_consistency_weight * temporal_loss
             + self.action_bound_weight * action_bound_loss
             + self.action_slew_weight * action_slew_loss
+            + self.action_tail_weight * action_tail_loss
+            + self.action_overshoot_weight * action_overshoot_loss
         )
         return {
             "loss": total_loss,
@@ -541,6 +625,8 @@ class AlgorithmLBC:
             "temporal_loss": temporal_loss,
             "action_bound_loss": action_bound_loss,
             "action_slew_loss": action_slew_loss,
+            "action_tail_loss": action_tail_loss,
+            "action_overshoot_loss": action_overshoot_loss,
             "teacher_latent": teacher_latent.detach().reshape(-1, self.latent_dim),
             "student_latent": student_latent.detach().reshape(-1, self.latent_dim),
             "teacher_actions": teacher_actions.detach(),
@@ -554,6 +640,90 @@ class AlgorithmLBC:
         final_hidden = loss_dict["final_hidden"]
         metrics = self._apply_latent_update(loss_dict)
         return metrics, final_hidden
+
+    def begin_sequence_update(self) -> None:
+        """Start one optimizer update spanning several frozen TBPTT chunks."""
+        self.optimizer.zero_grad()
+
+    def accumulate_sequence_chunk(
+        self,
+        obs_sequence,
+        dones,
+        hidden_state=None,
+        loss_scale: float = 1.0,
+    ):
+        """Backpropagate one chunk without changing weights.
+
+        The returned recurrent state is therefore produced by the same weights
+        that will process the next chunk.  This is essential for a coherent
+        truncated-BPTT trajectory.
+        """
+        loss_dict = self.compute_sequence_loss(obs_sequence, dones, hidden_state)
+        (loss_dict["loss"] * float(loss_scale)).backward()
+        metrics = self._latent_metrics(loss_dict, grad_norm=0.0)
+        return metrics, loss_dict["final_hidden"]
+
+    def finish_sequence_update(self) -> float:
+        """Apply the single optimizer step for a complete replayed trajectory."""
+        grad_norm = nn.utils.clip_grad_norm_(
+            self.vision_encoder.parameters(),
+            self.max_grad_norm,
+        )
+        self.optimizer.step()
+        self.total_steps += 1
+        return float(grad_norm.item())
+
+    @torch.no_grad()
+    def snapshot_student_rollout_state(self, env_ids: torch.Tensor):
+        """Copy live recurrent state for the environments selected for replay."""
+        if not hasattr(self.vision_encoder, "get_hidden_state"):
+            return None
+        hidden = self.vision_encoder.get_hidden_state()
+        if hidden is None:
+            return None
+        return tuple(
+            state.index_select(1, env_ids.to(state.device)).detach().clone()
+            for state in hidden
+        )
+
+    @torch.no_grad()
+    def rebuild_student_rollout_state(
+        self,
+        obs_sequence: torch.Tensor,
+        dones: torch.Tensor,
+    ) -> None:
+        """Rebuild live LSTM state with new weights from recent observations."""
+        if obs_sequence.ndim != 3:
+            raise ValueError(
+                f"Expected rebuild observations [B,T,D], got {tuple(obs_sequence.shape)}"
+            )
+        batch_size, sequence_length, obs_dim = obs_sequence.shape
+        if dones.shape != (batch_size, sequence_length):
+            raise ValueError(
+                f"Expected rebuild dones {(batch_size, sequence_length)}, "
+                f"got {tuple(dones.shape)}"
+            )
+
+        flat_obs = self._split_obs(obs_sequence.reshape(-1, obs_dim))
+        proprio = flat_obs["proprio"].reshape(batch_size, sequence_length, -1)
+        depth_image = flat_obs["depth_image"].reshape(
+            batch_size, sequence_length, *self.depth_shape
+        )
+        _, final_hidden = self.vision_encoder.forward_sequence(
+            depth_images=depth_image,
+            proprio=proprio,
+            dones=dones,
+            hidden_state=None,
+        )
+        if final_hidden is not None:
+            keep = (~dones[:, -1].bool()).to(final_hidden[0].dtype).view(1, -1, 1)
+            final_hidden = tuple(state * keep for state in final_hidden)
+            self.vision_encoder.set_hidden_state(final_hidden)
+        self._previous_teacher_latent = None
+        self._previous_student_latent = None
+        self._previous_teacher_action = None
+        self._previous_student_action = None
+        self._temporal_valid = None
 
     def reset_student_rollout_state(self, batch_size: int) -> None:
         """Reset live recurrent and one-step metric state after weight updates."""
@@ -580,10 +750,13 @@ class AlgorithmLBC:
         self.optimizer.step()
 
         self.total_steps += 1
+        return self._latent_metrics(loss_dict, grad_norm=grad_norm.item())
+
+    def _latent_metrics(self, loss_dict, grad_norm: float) -> Dict[str, float]:
+        """Convert a latent-loss dictionary to scalar monitoring metrics."""
         mse_val = loss_dict["mse_loss"].item()
         l2_dist = loss_dict["l2_distance"].item()
         self.mse_buffer.append(mse_val)
-
         with torch.no_grad():
             t_lat = loss_dict["teacher_latent"]
             s_lat = loss_dict["student_latent"]
@@ -593,7 +766,7 @@ class AlgorithmLBC:
             student_norm = s_lat.norm(dim=-1).mean().item()
 
         return {
-            "total_loss": loss.item(),
+            "total_loss": loss_dict["loss"].item(),
             "mse_loss": mse_val,
             "l2_distance": l2_dist,
             "action_mse_loss": loss_dict["action_mse_loss"].item(),
@@ -601,7 +774,9 @@ class AlgorithmLBC:
             "temporal_loss": loss_dict["temporal_loss"].item(),
             "action_bound_loss": loss_dict["action_bound_loss"].item(),
             "action_slew_loss": loss_dict["action_slew_loss"].item(),
-            "grad_norm": grad_norm.item(),
+            "action_tail_loss": loss_dict["action_tail_loss"].item(),
+            "action_overshoot_loss": loss_dict["action_overshoot_loss"].item(),
+            "grad_norm": float(grad_norm),
             "cos_sim": cos_sim,
             "student_std": student_std,
             "teacher_std": teacher_std,

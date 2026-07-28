@@ -37,6 +37,12 @@ _CONTAINER_ATTRS = (
     "_wrapped_env",
     "raw_env",
     "_raw_env",
+    "gym_env",
+    "_gym_env",
+    "vec_env",
+    "_vec_env",
+    "environment",
+    "_environment",
     "robot",
     "_robot",
     "env_monitor",
@@ -60,6 +66,8 @@ _CONTAINER_NAME_HINTS = (
     "monitor",
     "scorer",
     "wrapper",
+    "gym",
+    "vec",
 )
 
 

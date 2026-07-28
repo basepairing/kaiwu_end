@@ -490,6 +490,14 @@ def build_monitor():
         .add_panel(name="学生驱动状态", name_en="lbc_student_drive", type="line")
             .add_metric(metrics_name="lbc_student_drive",
                         expr="avg(lbc_student_drive{})")
+            .add_metric(metrics_name="lbc_student_drive_target",
+                        expr="avg(lbc_student_drive_target{})")
+            .end_panel()
+        .add_panel(name="时序回放覆盖", name_en="lbc_sequence_replay", type="line")
+            .add_metric(metrics_name="lbc_sequence_replay_student_ratio",
+                        expr="avg(lbc_sequence_replay_student_ratio{})")
+            .add_metric(metrics_name="lbc_sequence_replay_pure_ratio",
+                        expr="avg(lbc_sequence_replay_pure_ratio{})")
             .end_panel()
         .add_panel(name="深度时序扰动", name_en="lbc_depth_temporal_aug", type="line")
             .add_metric(metrics_name="lbc_depth_invalid",
@@ -571,6 +579,8 @@ def build_monitor():
                         expr="avg(lbc_pure_student_episode_count{})")
             .add_metric(metrics_name="lbc_pure_student_episode_reward",
                         expr="avg(lbc_pure_student_episode_reward{})")
+            .add_metric(metrics_name="lbc_pure_student_episode_length",
+                        expr="avg(lbc_pure_student_episode_length{})")
             .end_panel()
         .add_panel(name="纯学生失败超时",
                    name_en="lbc_pure_student_failures", type="line")
@@ -579,13 +589,37 @@ def build_monitor():
             .add_metric(metrics_name="lbc_pure_student_episode_timeout_rate",
                         expr="avg(lbc_pure_student_episode_timeout_rate{})")
             .end_panel()
-        .add_panel(name="纯学生平台总分",
-                   name_en="lbc_student_platform_total", type="line")
+        .add_panel(name="Action tail loss",
+                   name_en="lbc_action_tail", type="line")
+            .add_metric(metrics_name="lbc_action_tail_loss",
+                        expr="avg(lbc_action_tail_loss{})")
+            .add_metric(metrics_name="lbc_action_overshoot_loss",
+                        expr="avg(lbc_action_overshoot_loss{})")
+            .end_panel()
+        .add_panel(name="Closed loop gate",
+                   name_en="lbc_competence_gate", type="line")
+            .add_metric(metrics_name="lbc_student_drive_competence_cap",
+                        expr="avg(lbc_student_drive_competence_cap{})")
+            .add_metric(metrics_name="lbc_student_closed_loop_readiness",
+                        expr="avg(lbc_student_closed_loop_readiness{})")
+            .add_metric(metrics_name="lbc_student_failure_ema",
+                        expr="avg(lbc_student_failure_ema{})")
+            .add_metric(metrics_name="lbc_student_action_tail_ema",
+                        expr="avg(lbc_student_action_tail_ema{})")
+            .end_panel()
+        .add_panel(name="Action guard",
+                   name_en="lbc_action_guard", type="line")
+            .add_metric(metrics_name="lbc_student_action_guard_ratio",
+                        expr="avg(lbc_student_action_guard_ratio{})")
+            .add_metric(metrics_name="lbc_student_action_guard_margin",
+                        expr="avg(lbc_student_action_guard_margin{})")
+            .add_metric(metrics_name="lbc_action_disagreement_joint_p99",
+                        expr="avg(lbc_action_disagreement_joint_p99{})")
+            .end_panel()
+        .add_panel(name="Student score",
+                   name_en="lbc_student_platform_score", type="line")
             .add_metric(metrics_name="lbc_student_platform_total_score",
                         expr="avg(lbc_student_platform_total_score{})")
-            .end_panel()
-        .add_panel(name="纯学生平台分项",
-                   name_en="lbc_student_platform_components", type="line")
             .add_metric(metrics_name="lbc_student_platform_time_score",
                         expr="avg(lbc_student_platform_time_score{})")
             .add_metric(metrics_name="lbc_student_platform_pose_score",
@@ -593,15 +627,12 @@ def build_monitor():
             .add_metric(metrics_name="lbc_student_platform_energy_score",
                         expr="avg(lbc_student_platform_energy_score{})")
             .end_panel()
-        .add_panel(name="纯学生评分样本",
-                   name_en="lbc_student_platform_samples", type="line")
+        .add_panel(name="Score collector",
+                   name_en="lbc_score_collector", type="line")
             .add_metric(metrics_name="lbc_student_platform_score_count",
                         expr="avg(lbc_student_platform_score_count{})")
-            .end_panel()
-        .add_panel(name="评分采集诊断",
-                   name_en="lbc_student_platform_collector", type="line")
-            .add_metric(metrics_name="lbc_student_platform_collector_ready",
-                        expr="avg(lbc_student_platform_collector_ready{})")
+            .add_metric(metrics_name="lbc_student_platform_collector_reachable",
+                        expr="avg(lbc_student_platform_collector_reachable{})")
             .add_metric(metrics_name="lbc_student_platform_delta_valid",
                         expr="avg(lbc_student_platform_delta_valid{})")
             .end_panel()

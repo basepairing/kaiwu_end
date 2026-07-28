@@ -24,11 +24,12 @@ from collections import deque
 
 import torch
 
-from agent_ppo.conf.conf import Config
 from agent_ppo.feature.lbc_live_score import (
     collect_pure_student_score_delta,
     snapshot_platform_scores,
 )
+
+from agent_ppo.conf.conf import Config
 from agent_ppo.feature.lbc_sensor_augmentation import LBCSensorAugmenter
 
 
@@ -114,6 +115,172 @@ class _PersistentDriveScheduler:
         return rescue
 
 
+class _ClosedLoopCompetenceGate:
+    """Limit DAgger takeover until pure-student rollouts are actually safe.
+
+    Imitation losses can become small while rare action spikes still make every
+    autonomous episode fail.  The time schedule remains an upper target, but
+    pure-student failure, progress, stuck and tail-action metrics decide how
+    much of that target is currently allowed.
+    """
+
+    def __init__(
+        self,
+        enabled=True,
+        minimum_ratio=0.10,
+        initial_cap=0.12,
+        maximum_ratio=1.0,
+        grow_step=0.02,
+        shrink_step=0.04,
+        ema_alpha=0.15,
+        minimum_episodes=8,
+        max_failure_rate=0.35,
+        max_stuck_ratio=0.25,
+        min_progress_m=0.002,
+        max_action_tail=0.35,
+    ):
+        self.enabled = bool(enabled)
+        self.minimum_ratio = max(0.0, float(minimum_ratio))
+        self.maximum_ratio = max(self.minimum_ratio, float(maximum_ratio))
+        self.cap = min(
+            self.maximum_ratio,
+            max(self.minimum_ratio, float(initial_cap)),
+        )
+        self.grow_step = max(0.0, float(grow_step))
+        self.shrink_step = max(0.0, float(shrink_step))
+        self.alpha = min(1.0, max(1.0e-3, float(ema_alpha)))
+        self.minimum_episodes = max(1, int(minimum_episodes))
+        self.max_failure_rate = max(1.0e-6, float(max_failure_rate))
+        self.max_stuck_ratio = max(1.0e-6, float(max_stuck_ratio))
+        self.min_progress_m = max(1.0e-6, float(min_progress_m))
+        self.max_action_tail = max(1.0e-6, float(max_action_tail))
+        self.episode_count = 0
+        self.failure_ema = 1.0
+        self.timeout_ema = 0.0
+        self.stuck_ema = 1.0
+        self.progress_ema = 0.0
+        self.action_tail_ema = 1.0
+        self.readiness = 0.0
+
+    def _ema(self, old, value):
+        return (1.0 - self.alpha) * float(old) + self.alpha * float(value)
+
+    def observe(self, metrics):
+        if not self.enabled:
+            self.readiness = 1.0
+            self.cap = self.maximum_ratio
+            return
+        if "student_stuck_ratio" in metrics:
+            self.stuck_ema = self._ema(
+                self.stuck_ema, metrics["student_stuck_ratio"]
+            )
+        if "goal_progress_m" in metrics:
+            self.progress_ema = self._ema(
+                self.progress_ema, max(0.0, metrics["goal_progress_m"])
+            )
+        if "action_disagreement_joint_p99" in metrics:
+            self.action_tail_ema = self._ema(
+                self.action_tail_ema,
+                metrics["action_disagreement_joint_p99"],
+            )
+
+        completed = int(metrics.get("pure_student_episode_count", 0.0))
+        if completed <= 0:
+            return
+        self.episode_count += completed
+        self.failure_ema = self._ema(
+            self.failure_ema,
+            metrics.get("pure_student_episode_failure_rate", 1.0),
+        )
+        self.timeout_ema = self._ema(
+            self.timeout_ema,
+            metrics.get("pure_student_episode_timeout_rate", 0.0),
+        )
+
+        failure_score = max(
+            0.0, 1.0 - self.failure_ema / self.max_failure_rate
+        )
+        stuck_score = max(0.0, 1.0 - self.stuck_ema / self.max_stuck_ratio)
+        progress_score = min(1.0, self.progress_ema / self.min_progress_m)
+        tail_score = max(
+            0.0, 1.0 - self.action_tail_ema / self.max_action_tail
+        )
+        self.readiness = (
+            0.40 * failure_score
+            + 0.20 * stuck_score
+            + 0.20 * progress_score
+            + 0.20 * tail_score
+        )
+        ready = (
+            self.episode_count >= self.minimum_episodes
+            and self.failure_ema <= self.max_failure_rate
+            and self.stuck_ema <= self.max_stuck_ratio
+            and self.progress_ema >= self.min_progress_m
+            and self.action_tail_ema <= self.max_action_tail
+        )
+        step = self.grow_step if ready else -self.shrink_step
+        self.cap = min(
+            self.maximum_ratio,
+            max(self.minimum_ratio, self.cap + step),
+        )
+
+    def apply(self, scheduled_ratio):
+        scheduled_ratio = max(0.0, float(scheduled_ratio))
+        if not self.enabled:
+            return scheduled_ratio
+        if scheduled_ratio <= 0.0:
+            return 0.0
+        return min(scheduled_ratio, self.cap)
+
+    def action_guard_margin(self, minimum, maximum):
+        """Relax the teacher-relative guard only after closed-loop competence."""
+        minimum = max(0.0, float(minimum))
+        maximum = max(minimum, float(maximum))
+        if not self.enabled:
+            return maximum
+        return minimum + (maximum - minimum) * float(self.readiness)
+
+    def metrics(self):
+        return {
+            "student_drive_competence_cap": float(self.cap),
+            "student_closed_loop_readiness": float(self.readiness),
+            "student_failure_ema": float(self.failure_ema),
+            "student_action_tail_ema": float(self.action_tail_ema),
+        }
+
+
+def _select_sequence_replay_env_ids(
+    drive_scheduler,
+    num_envs,
+    replay_count,
+    device,
+):
+    """Prefer genuine student-distribution trajectories for TBPTT replay."""
+    num_envs = int(num_envs)
+    replay_count = max(1, min(num_envs, int(replay_count)))
+    device = torch.device(device)
+    priority = torch.zeros(num_envs, dtype=torch.bool, device=device)
+    if drive_scheduler is not None:
+        priority |= drive_scheduler.score_eval_mask
+        priority |= drive_scheduler.student
+
+    priority_ids = priority.nonzero(as_tuple=False).squeeze(-1)
+    if priority_ids.numel() > 1:
+        priority_ids = priority_ids[
+            torch.randperm(priority_ids.numel(), device=device)
+        ]
+    chosen = priority_ids[:replay_count]
+    remaining = replay_count - int(chosen.numel())
+    if remaining > 0:
+        available = (~priority).nonzero(as_tuple=False).squeeze(-1)
+        if available.numel() > 1:
+            available = available[
+                torch.randperm(available.numel(), device=device)
+            ]
+        chosen = torch.cat((chosen, available[:remaining]), dim=0)
+    return chosen
+
+
 def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     """LBC 主训练 workflow。"""
     agent = agents[0]
@@ -148,6 +315,13 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     )
     tbptt_steps = max(2, int(lbc_conf.get("tbptt_steps", 8)))
     sequence_epochs = max(1, int(lbc_conf.get("sequence_epochs", 1)))
+    state_rebuild_steps = max(
+        1,
+        min(
+            int(lbc_conf.get("state_rebuild_steps", 16)),
+            int(lbc_conf.get("num_steps_per_env", 64)),
+        ),
+    )
     require_student_checkpoint = bool(
         lbc_conf.get("require_student_checkpoint", False)
     )
@@ -178,6 +352,16 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     rescue_enabled = bool(lbc_conf.get("rescue_enabled", True))
     score_eval_envs = max(
         0, min(agent.num_envs, int(lbc_conf.get("student_score_eval_envs", 1)))
+    )
+    student_action_guard_enabled = bool(
+        lbc_conf.get("student_action_guard_enabled", True)
+    )
+    student_action_guard_min_margin = max(
+        0.0, float(lbc_conf.get("student_action_guard_min_margin", 0.35))
+    )
+    student_action_guard_max_margin = max(
+        student_action_guard_min_margin,
+        float(lbc_conf.get("student_action_guard_max_margin", 2.0)),
     )
     stuck_command_threshold = float(
         lbc_conf.get("stuck_command_threshold", 0.12)
@@ -230,6 +414,16 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     )
     action_bound_weight = max(0.0, float(lbc_conf.get("action_bound_weight", 0.0)))
     action_slew_weight = max(0.0, float(lbc_conf.get("action_slew_weight", 0.0)))
+    action_tail_weight = max(0.0, float(lbc_conf.get("action_tail_weight", 0.0)))
+    action_tail_fraction = min(
+        1.0, max(1.0e-4, float(lbc_conf.get("action_tail_fraction", 0.10)))
+    )
+    action_overshoot_weight = max(
+        0.0, float(lbc_conf.get("action_overshoot_weight", 0.0))
+    )
+    action_overshoot_margin = max(
+        0.0, float(lbc_conf.get("action_overshoot_margin", 0.20))
+    )
     action_soft_limit = float(lbc_conf.get("action_soft_limit", 2.7))
     hard_sample_weight = max(0.0, float(lbc_conf.get("hard_sample_weight", 0.0)))
     algorithm.configure_distillation_losses(
@@ -238,6 +432,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         temporal_weight=temporal_consistency_weight,
         action_bound_weight=action_bound_weight,
         action_slew_weight=action_slew_weight,
+        action_tail_weight=action_tail_weight,
+        action_tail_fraction=action_tail_fraction,
+        action_overshoot_weight=action_overshoot_weight,
+        action_overshoot_margin=action_overshoot_margin,
         action_soft_limit=action_soft_limit,
         hard_sample_weight=hard_sample_weight,
     )
@@ -262,6 +460,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"sequence_training={sequence_training}, "
         f"sequence_replay_envs={sequence_replay_envs}, "
         f"tbptt_steps={tbptt_steps}, sequence_epochs={sequence_epochs}, "
+        f"state_rebuild_steps={state_rebuild_steps}, "
         f"require_student_checkpoint={require_student_checkpoint}, "
         f"dagger_schedule_from_resume={dagger_schedule_from_resume}, "
         f"fresh_student={fresh_student}, "
@@ -300,12 +499,35 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         rescue_enabled,
         score_eval_envs,
     )
+    competence_gate = _ClosedLoopCompetenceGate(
+        enabled=bool(lbc_conf.get("competence_gate_enabled", True)),
+        minimum_ratio=float(lbc_conf.get("competence_min_ratio", 0.10)),
+        initial_cap=float(lbc_conf.get("competence_initial_cap", 0.12)),
+        maximum_ratio=float(lbc_conf.get("competence_max_ratio", 1.0)),
+        grow_step=float(lbc_conf.get("competence_grow_step", 0.02)),
+        shrink_step=float(lbc_conf.get("competence_shrink_step", 0.04)),
+        ema_alpha=float(lbc_conf.get("competence_ema_alpha", 0.15)),
+        minimum_episodes=int(lbc_conf.get("competence_min_episodes", 8)),
+        max_failure_rate=float(
+            lbc_conf.get("competence_max_failure_rate", 0.35)
+        ),
+        max_stuck_ratio=float(
+            lbc_conf.get("competence_max_stuck_ratio", 0.25)
+        ),
+        min_progress_m=float(lbc_conf.get("competence_min_progress_m", 0.002)),
+        max_action_tail=float(
+            lbc_conf.get("competence_max_action_tail", 0.35)
+        ),
+    )
     rollout_audit = {
         "teacher_touched": torch.zeros(
             agent.num_envs, dtype=torch.bool, device=agent.device
         ),
         "episode_reward": torch.zeros(
             agent.num_envs, dtype=torch.float32, device=agent.device
+        ),
+        "episode_steps": torch.zeros(
+            agent.num_envs, dtype=torch.long, device=agent.device
         ),
     }
 
@@ -319,8 +541,12 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         algorithm.eval_mode()
 
     # 指标 windows
-    platform_score_window_steps = max(
-        1, int(log_interval) * int(num_steps_per_env)
+    # One iteration contributes num_steps_per_env rollout samples and may also
+    # finish several episodes. A maxlen of log_interval silently discarded
+    # almost every closed-loop/score event before the next dashboard flush.
+    metric_window_capacity = max(
+        int(log_interval),
+        int(log_interval) * int(num_steps_per_env),
     )
     metric_windows = {
         "grad_norm": deque(maxlen=log_interval),
@@ -332,10 +558,19 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "temporal_loss": deque(maxlen=log_interval),
         "action_bound_loss": deque(maxlen=log_interval),
         "action_slew_loss": deque(maxlen=log_interval),
+        "action_tail_loss": deque(maxlen=log_interval),
+        "action_overshoot_loss": deque(maxlen=log_interval),
         "cos_sim": deque(maxlen=log_interval),
         "student_std": deque(maxlen=log_interval),
         "teacher_std": deque(maxlen=log_interval),
         "student_drive_ratio": deque(maxlen=log_interval),
+        "student_drive_target_ratio": deque(maxlen=log_interval),
+        "student_drive_competence_cap": deque(maxlen=log_interval),
+        "student_closed_loop_readiness": deque(maxlen=log_interval),
+        "student_failure_ema": deque(maxlen=log_interval),
+        "student_action_tail_ema": deque(maxlen=log_interval),
+        "sequence_replay_student_ratio": deque(maxlen=log_interval),
+        "sequence_replay_pure_ratio": deque(maxlen=log_interval),
         "depth_stale_ratio": deque(maxlen=log_interval),
         "depth_zero_ratio": deque(maxlen=log_interval),
         "depth_block_ratio": deque(maxlen=log_interval),
@@ -359,18 +594,26 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "student_stuck_ratio": deque(maxlen=log_interval),
         "action_disagreement_mean": deque(maxlen=log_interval),
         "action_disagreement_p95": deque(maxlen=log_interval),
+        "action_disagreement_joint_p99": deque(maxlen=log_interval),
+        "student_action_guard_ratio": deque(maxlen=log_interval),
+        "student_action_guard_margin": deque(maxlen=log_interval),
         "teacher_rescue_ratio": deque(maxlen=log_interval),
         "pure_student_episode_count": deque(maxlen=log_interval),
         "pure_student_episode_reward": deque(maxlen=log_interval),
+        "pure_student_episode_length": deque(maxlen=log_interval),
         "pure_student_episode_failure_rate": deque(maxlen=log_interval),
         "pure_student_episode_timeout_rate": deque(maxlen=log_interval),
-        "student_platform_score_count": deque(maxlen=platform_score_window_steps),
-        "student_platform_total_score_sum": deque(maxlen=platform_score_window_steps),
-        "student_platform_time_score_sum": deque(maxlen=platform_score_window_steps),
-        "student_platform_pose_score_sum": deque(maxlen=platform_score_window_steps),
-        "student_platform_energy_score_sum": deque(maxlen=platform_score_window_steps),
-        "student_platform_collector_ready": deque(maxlen=log_interval),
+        "student_platform_score_count": deque(maxlen=log_interval),
+        "student_platform_total_score_sum": deque(maxlen=log_interval),
+        "student_platform_time_score_sum": deque(maxlen=log_interval),
+        "student_platform_pose_score_sum": deque(maxlen=log_interval),
+        "student_platform_energy_score_sum": deque(maxlen=log_interval),
+        "student_platform_collector_reachable": deque(maxlen=log_interval),
         "student_platform_delta_valid": deque(maxlen=log_interval),
+    }
+    metric_windows = {
+        key: deque(window, maxlen=metric_window_capacity)
+        for key, window in metric_windows.items()
     }
     for key, value in initial_aug_metrics.items():
         if key in metric_windows:
@@ -399,23 +642,58 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 iteration if dagger_schedule_from_resume else global_iteration
             )
             if schedule_iteration < dagger_warmup_iterations:
-                student_drive_ratio = 0.0
+                scheduled_student_drive_ratio = 0.0
             else:
                 dagger_iteration = schedule_iteration - dagger_warmup_iterations
                 progress = min(1.0, dagger_iteration / dagger_ramp_iterations)
-                student_drive_ratio = dagger_start_ratio + (
+                scheduled_student_drive_ratio = dagger_start_ratio + (
                     dagger_end_ratio - dagger_start_ratio
                 ) * progress
         else:
-            student_drive_ratio = float(student_drive)
+            scheduled_student_drive_ratio = float(student_drive)
+        student_drive_ratio = competence_gate.apply(
+            scheduled_student_drive_ratio
+        )
+        student_action_guard_margin = competence_gate.action_guard_margin(
+            student_action_guard_min_margin,
+            student_action_guard_max_margin,
+        )
 
         sequence_obs_frames = []
         sequence_done_frames = []
+        state_rebuild_obs_frames = deque(maxlen=state_rebuild_steps)
+        state_rebuild_done_frames = deque(maxlen=state_rebuild_steps)
         replay_env_ids = None
+        replay_initial_hidden = None
         if sequence_training:
-            replay_env_ids = torch.randperm(
-                agent.num_envs, device=agent.device
-            )[:sequence_replay_envs]
+            replay_env_ids = _select_sequence_replay_env_ids(
+                drive_scheduler,
+                agent.num_envs,
+                sequence_replay_envs,
+                agent.device,
+            )
+            # Replay must start from the same recurrent state that produced the
+            # collected frames, rather than from an artificial zero state.
+            replay_initial_hidden = algorithm.snapshot_student_rollout_state(
+                replay_env_ids
+            )
+            replay_student = drive_scheduler.student.index_select(
+                0, replay_env_ids
+            )
+            replay_pure = drive_scheduler.score_eval_mask.index_select(
+                0, replay_env_ids
+            )
+            metric_windows["sequence_replay_student_ratio"].append(
+                replay_student.float().mean().item()
+            )
+            metric_windows["sequence_replay_pure_ratio"].append(
+                replay_pure.float().mean().item()
+            )
+        metric_windows["student_drive_target_ratio"].append(
+            float(scheduled_student_drive_ratio)
+        )
+        for key, value in competence_gate.metrics().items():
+            metric_windows[key].append(value)
 
         for _step in range(num_steps_per_env):
             if sequence_training:
@@ -425,6 +703,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                     obs.index_select(0, replay_env_ids)
                     .detach()
                     .to(device="cpu", dtype=torch.float16)
+                )
+                state_rebuild_obs_frames.append(
+                    obs.detach().to(device="cpu", dtype=torch.float16)
                 )
             obs, step_metrics, dones = _lbc_step(
                 env,
@@ -439,11 +720,17 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 rollout_audit=rollout_audit,
                 stuck_command_threshold=stuck_command_threshold,
                 stuck_speed_threshold=stuck_speed_threshold,
+                online_dagger_updates=not sequence_training,
+                student_action_guard_enabled=student_action_guard_enabled,
+                student_action_guard_margin=student_action_guard_margin,
             )
+            competence_gate.observe(step_metrics)
+            step_metrics.update(competence_gate.metrics())
             if sequence_training:
                 sequence_done_frames.append(
                     dones.index_select(0, replay_env_ids).detach().to("cpu")
                 )
+                state_rebuild_done_frames.append(dones.detach().to("cpu"))
             for key, window in metric_windows.items():
                 if sequence_training and key in {
                     "grad_norm",
@@ -455,6 +742,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                     "temporal_loss",
                     "action_bound_loss",
                     "action_slew_loss",
+                    "action_tail_loss",
+                    "action_overshoot_loss",
                     "cos_sim",
                     "student_std",
                     "teacher_std",
@@ -467,7 +756,13 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             replay_obs = torch.stack(sequence_obs_frames, dim=1)
             replay_dones = torch.stack(sequence_done_frames, dim=1).bool()
             for _epoch in range(sequence_epochs):
-                replay_hidden = None
+                replay_hidden = (
+                    None
+                    if replay_initial_hidden is None
+                    else tuple(state.clone() for state in replay_initial_hidden)
+                )
+                algorithm.begin_sequence_update()
+                chunk_metrics = []
                 for start in range(0, num_steps_per_env, tbptt_steps):
                     end = min(start + tbptt_steps, num_steps_per_env)
                     chunk_obs = replay_obs[:, start:end].to(
@@ -475,22 +770,39 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                         dtype=torch.float32,
                     )
                     chunk_dones = replay_dones[:, start:end].to(agent.device)
-                    update_metrics, replay_hidden = algorithm.update_sequence(
+                    update_metrics, replay_hidden = algorithm.accumulate_sequence_chunk(
                         chunk_obs,
                         chunk_dones,
                         hidden_state=replay_hidden,
+                        loss_scale=float(end - start) / float(num_steps_per_env),
                     )
+                    chunk_metrics.append(update_metrics)
                     if replay_hidden is not None:
                         keep = (~chunk_dones[:, -1]).to(
                             replay_hidden[0].dtype
                         ).view(1, -1, 1)
-                        replay_hidden = tuple(state * keep for state in replay_hidden)
-                    for key, window in metric_windows.items():
-                        if key in update_metrics:
-                            window.append(update_metrics[key])
-            # Parameters changed after collection, so the live recurrent state
-            # must not be carried into the next frozen rollout.
-            algorithm.reset_student_rollout_state(agent.num_envs)
+                        replay_hidden = tuple(
+                            state.detach() * keep for state in replay_hidden
+                        )
+                grad_norm = algorithm.finish_sequence_update()
+                for key, window in metric_windows.items():
+                    values = [
+                        metrics[key] for metrics in chunk_metrics if key in metrics
+                    ]
+                    if values:
+                        window.append(sum(values) / len(values))
+                metric_windows["grad_norm"].append(grad_norm)
+
+            # Recompute the live state with the updated encoder. A hard zero
+            # reset in the middle of an episode creates a train/deploy mismatch.
+            rebuild_obs = torch.stack(list(state_rebuild_obs_frames), dim=1).to(
+                device=agent.device,
+                dtype=torch.float32,
+            )
+            rebuild_dones = torch.stack(
+                list(state_rebuild_done_frames), dim=1
+            ).bool().to(agent.device)
+            algorithm.rebuild_student_rollout_state(rebuild_obs, rebuild_dones)
             agent.learn(list_sample_data=None)
 
         # LR scheduler 步进
@@ -503,6 +815,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             def _avg(buf):
                 return sum(buf) / max(1, len(buf))
 
+            def _sum(buf):
+                return sum(buf)
+
             cur_lr = algorithm.optimizer.param_groups[0]["lr"]
             dt = time.time() - ep_start
 
@@ -514,11 +829,34 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             mean_temporal = _avg(metric_windows["temporal_loss"])
             mean_action_bound = _avg(metric_windows["action_bound_loss"])
             mean_action_slew = _avg(metric_windows["action_slew_loss"])
+            mean_action_tail = _avg(metric_windows["action_tail_loss"])
+            mean_action_overshoot = _avg(
+                metric_windows["action_overshoot_loss"]
+            )
             mean_cos = _avg(metric_windows["cos_sim"])
             mean_s_std = _avg(metric_windows["student_std"])
             mean_t_std = _avg(metric_windows["teacher_std"])
             mean_grad = _avg(metric_windows["grad_norm"])
             mean_drive_ratio = _avg(metric_windows["student_drive_ratio"])
+            mean_drive_target = _avg(
+                metric_windows["student_drive_target_ratio"]
+            )
+            mean_drive_cap = _avg(
+                metric_windows["student_drive_competence_cap"]
+            )
+            mean_readiness = _avg(
+                metric_windows["student_closed_loop_readiness"]
+            )
+            mean_failure_ema = _avg(metric_windows["student_failure_ema"])
+            mean_action_tail_ema = _avg(
+                metric_windows["student_action_tail_ema"]
+            )
+            mean_replay_student = _avg(
+                metric_windows["sequence_replay_student_ratio"]
+            )
+            mean_replay_pure = _avg(
+                metric_windows["sequence_replay_pure_ratio"]
+            )
             mean_depth_stale = _avg(metric_windows["depth_stale_ratio"])
             mean_depth_zero = _avg(metric_windows["depth_zero_ratio"])
             mean_depth_block = _avg(metric_windows["depth_block_ratio"])
@@ -548,10 +886,22 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             p95_action_disagreement = _avg(
                 metric_windows["action_disagreement_p95"]
             )
+            p99_joint_action_disagreement = _avg(
+                metric_windows["action_disagreement_joint_p99"]
+            )
+            mean_action_guard_ratio = _avg(
+                metric_windows["student_action_guard_ratio"]
+            )
+            mean_action_guard_margin = _avg(
+                metric_windows["student_action_guard_margin"]
+            )
             mean_teacher_rescue = _avg(metric_windows["teacher_rescue_ratio"])
             pure_episode_count = sum(metric_windows["pure_student_episode_count"])
             mean_pure_episode_reward = _avg(
                 metric_windows["pure_student_episode_reward"]
+            )
+            mean_pure_episode_length = _avg(
+                metric_windows["pure_student_episode_length"]
             )
             mean_pure_episode_failure = _avg(
                 metric_windows["pure_student_episode_failure_rate"]
@@ -559,32 +909,45 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             mean_pure_episode_timeout = _avg(
                 metric_windows["pure_student_episode_timeout_rate"]
             )
-            platform_score_count = sum(
+            platform_score_count = _sum(
                 metric_windows["student_platform_score_count"]
             )
-            platform_collector_ready = _avg(
-                metric_windows["student_platform_collector_ready"]
+            platform_score_available = platform_score_count > 0.0
+            platform_denominator = (
+                platform_score_count if platform_score_available else 1.0
             )
-            platform_delta_valid = _avg(
-                metric_windows["student_platform_delta_valid"]
+            # -1 means "collector unavailable"; zero remains a real score.
+            platform_total_score = (
+                _sum(metric_windows["student_platform_total_score_sum"])
+                / platform_denominator
+                if platform_score_available
+                else -1.0
             )
-
-            def _platform_mean(metric_name):
-                if platform_score_count <= 0:
-                    return 0.0
-                return sum(metric_windows[metric_name]) / platform_score_count
-
-            mean_platform_total_score = _platform_mean(
-                "student_platform_total_score_sum"
+            platform_time_score = (
+                _sum(metric_windows["student_platform_time_score_sum"])
+                / platform_denominator
+                if platform_score_available
+                else -1.0
             )
-            mean_platform_time_score = _platform_mean(
-                "student_platform_time_score_sum"
+            platform_pose_score = (
+                _sum(metric_windows["student_platform_pose_score_sum"])
+                / platform_denominator
+                if platform_score_available
+                else -1.0
             )
-            mean_platform_pose_score = _platform_mean(
-                "student_platform_pose_score_sum"
+            platform_energy_score = (
+                _sum(metric_windows["student_platform_energy_score_sum"])
+                / platform_denominator
+                if platform_score_available
+                else -1.0
             )
-            mean_platform_energy_score = _platform_mean(
-                "student_platform_energy_score_sum"
+            platform_collector_reachable = max(
+                metric_windows["student_platform_collector_reachable"],
+                default=0.0,
+            )
+            platform_delta_valid = max(
+                metric_windows["student_platform_delta_valid"],
+                default=0.0,
             )
             # angle_deg: 学生/教师 latent 的夹角（度）。两侧均 L2-normed，
             # 故 mse ≡ 2(1-cos)，真正可读指标是角度，越小越贴合。
@@ -597,10 +960,15 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"action_mse={mean_action_mse:.5f} cos_loss={mean_cosine_loss:.5f} "
                 f"l2={mean_l2:.4f}  "
                 f"temporal={mean_temporal:.5f}  "
-                f"action_bound={mean_action_bound:.5f} action_slew={mean_action_slew:.5f}  "
+                f"action_bound={mean_action_bound:.5f} action_slew={mean_action_slew:.5f} "
+                f"tail={mean_action_tail:.5f} overshoot={mean_action_overshoot:.5f}  "
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
-                f"student_drive_ratio={mean_drive_ratio:.3f}  "
+                f"student_drive={mean_drive_ratio:.3f}"
+                f"(schedule={mean_drive_target:.3f}, cap={mean_drive_cap:.3f}, "
+                f"ready={mean_readiness:.3f}) "
+                f"replay_student/pure={mean_replay_student:.3f}/"
+                f"{mean_replay_pure:.3f}  "
                 f"depth_invalid={mean_depth_invalid:.3f} "
                 f"depth_stale={mean_depth_stale:.3f} depth_zero={mean_depth_zero:.3f} "
                 f"depth_block={mean_depth_block:.3f}  "
@@ -617,16 +985,15 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"progress={mean_goal_progress:.4f}m "
                 f"stuck/rescue={mean_student_stuck:.3f}/{mean_teacher_rescue:.3f} "
                 f"action_gap={mean_action_disagreement:.4f}"
-                f"(p95={p95_action_disagreement:.4f})  "
+                f"(env_p95={p95_action_disagreement:.4f}, "
+                f"joint_p99={p99_joint_action_disagreement:.4f})  "
                 f"pure_student_eps={pure_episode_count:.0f} "
-                f"reward/fail/timeout={mean_pure_episode_reward:.3f}/"
+                f"reward/steps/fail/timeout={mean_pure_episode_reward:.3f}/"
+                f"{mean_pure_episode_length:.1f}/"
                 f"{mean_pure_episode_failure:.3f}/{mean_pure_episode_timeout:.3f} "
-                f"platform_student_n={platform_score_count:.0f} "
-                f"collector/valid={platform_collector_ready:.2f}/"
-                f"{platform_delta_valid:.2f} "
-                f"score/t/p/e={mean_platform_total_score:.2f}/"
-                f"{mean_platform_time_score:.2f}/{mean_platform_pose_score:.2f}/"
-                f"{mean_platform_energy_score:.2f} "
+                f"platform_score={platform_total_score:.2f}"
+                f"(n={platform_score_count:.0f}, collector="
+                f"{platform_collector_reachable:.0f}, valid={platform_delta_valid:.0f}) "
                 f"total_steps={algorithm.total_steps}  iter_time={dt:.2f}s"
             )
             if monitor is not None:
@@ -645,11 +1012,20 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_temporal_loss": mean_temporal,
                                 "lbc_action_bound_loss": mean_action_bound,
                                 "lbc_action_slew_loss": mean_action_slew,
+                                "lbc_action_tail_loss": mean_action_tail,
+                                "lbc_action_overshoot_loss": mean_action_overshoot,
                                 "lbc_student_std": mean_s_std,
                                 "lbc_teacher_std": mean_t_std,
                                 "lbc_grad_norm": mean_grad,
                                 "lbc_total_steps": algorithm.total_steps,
                                 "lbc_student_drive": mean_drive_ratio,
+                                "lbc_student_drive_target": mean_drive_target,
+                                "lbc_student_drive_competence_cap": mean_drive_cap,
+                                "lbc_student_closed_loop_readiness": mean_readiness,
+                                "lbc_student_failure_ema": mean_failure_ema,
+                                "lbc_student_action_tail_ema": mean_action_tail_ema,
+                                "lbc_sequence_replay_student_ratio": mean_replay_student,
+                                "lbc_sequence_replay_pure_ratio": mean_replay_pure,
                                 "lbc_depth_invalid": mean_depth_invalid,
                                 "lbc_depth_stale": mean_depth_stale,
                                 "lbc_depth_zero": mean_depth_zero,
@@ -673,23 +1049,30 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_student_stuck_ratio": mean_student_stuck,
                                 "lbc_action_disagreement_mean": mean_action_disagreement,
                                 "lbc_action_disagreement_p95": p95_action_disagreement,
+                                "lbc_action_disagreement_joint_p99": p99_joint_action_disagreement,
+                                "lbc_student_action_guard_ratio": mean_action_guard_ratio,
+                                "lbc_student_action_guard_margin": mean_action_guard_margin,
                                 "lbc_teacher_rescue_ratio": mean_teacher_rescue,
                                 "lbc_pure_student_episode_count": pure_episode_count,
                                 "lbc_pure_student_episode_reward": mean_pure_episode_reward,
+                                "lbc_pure_student_episode_length": mean_pure_episode_length,
                                 "lbc_pure_student_episode_failure_rate": mean_pure_episode_failure,
                                 "lbc_pure_student_episode_timeout_rate": mean_pure_episode_timeout,
                                 "lbc_student_platform_score_count": platform_score_count,
-                                "lbc_student_platform_total_score": mean_platform_total_score,
-                                "lbc_student_platform_time_score": mean_platform_time_score,
-                                "lbc_student_platform_pose_score": mean_platform_pose_score,
-                                "lbc_student_platform_energy_score": mean_platform_energy_score,
-                                "lbc_student_platform_collector_ready": platform_collector_ready,
+                                "lbc_student_platform_total_score": platform_total_score,
+                                "lbc_student_platform_time_score": platform_time_score,
+                                "lbc_student_platform_pose_score": platform_pose_score,
+                                "lbc_student_platform_energy_score": platform_energy_score,
+                                "lbc_student_platform_collector_reachable": platform_collector_reachable,
                                 "lbc_student_platform_delta_valid": platform_delta_valid,
                             }
                         }
                     )
                 except Exception as e:
                     logger.warning(f"[LBC-Loco] monitor.put_data failed: {e}")
+            # Each point now covers exactly one reporting interval.
+            for window in metric_windows.values():
+                window.clear()
 
         # Save whenever weights are being updated (teacher-drive or DAgger).
         if training_enabled:
@@ -735,32 +1118,74 @@ def _lbc_step(
     rollout_audit=None,
     stuck_command_threshold=0.12,
     stuck_speed_threshold=0.07,
+    online_dagger_updates=True,
+    student_action_guard_enabled=False,
+    student_action_guard_margin=0.35,
 ):
     """LBC 单步。按 student_drive 分发教师/学生驱动 env，update 返回 metrics。"""
     device = agent.device
 
     # 1. 选择驱动源
     if dagger_training:
-        teacher_actions, student_actions, step_metrics = (
-            algorithm.update_dagger_step(obs)
-        )
+        if online_dagger_updates:
+            teacher_actions, student_actions, step_metrics = (
+                algorithm.update_dagger_step(obs)
+            )
+        else:
+            teacher_actions, student_actions, step_metrics = (
+                algorithm.evaluate_dagger_step(obs)
+            )
         use_student = (
             drive_scheduler.sample(student_drive_ratio)
             if drive_scheduler is not None
             else torch.rand(student_actions.shape[0], 1, device=device)
             < student_drive_ratio
         )
-        actions = torch.where(use_student, student_actions, teacher_actions)
+        student_actions_for_env = student_actions
+        guard_applied = torch.zeros_like(use_student, dtype=torch.bool)
+        if student_action_guard_enabled:
+            margin = max(0.0, float(student_action_guard_margin))
+            guarded = teacher_actions + torch.clamp(
+                student_actions - teacher_actions,
+                min=-margin,
+                max=margin,
+            )
+            # Dedicated evaluation lanes must remain raw student policy. They
+            # provide an honest deployment-equivalent failure signal, while
+            # guarded training lanes stay recoverable and teach the tail away.
+            score_eval_mask = (
+                drive_scheduler.score_eval_mask.view(-1, 1)
+                if drive_scheduler is not None
+                else torch.zeros_like(use_student, dtype=torch.bool)
+            )
+            guard_applied = use_student & ~score_eval_mask
+            student_actions_for_env = torch.where(
+                score_eval_mask, student_actions, guarded
+            )
+        actions = torch.where(
+            use_student, student_actions_for_env, teacher_actions
+        )
         step_metrics["student_drive_ratio"] = use_student.float().mean().item()
         step_metrics["student_action_abs"] = student_actions.abs().mean().item()
         step_metrics["student_action_max"] = student_actions.abs().max().item()
         step_metrics["teacher_action_abs"] = teacher_actions.abs().mean().item()
         action_gap = (student_actions - teacher_actions).abs().mean(dim=-1)
+        joint_action_gap = (student_actions - teacher_actions).abs().reshape(-1)
         step_metrics["action_disagreement_mean"] = action_gap.mean().item()
         step_metrics["action_disagreement_p95"] = torch.quantile(
             action_gap.float(), 0.95
         ).item()
-        agent.learn(list_sample_data=None)
+        step_metrics["action_disagreement_joint_p99"] = torch.quantile(
+            joint_action_gap.float(), 0.99
+        ).item()
+        step_metrics["student_action_guard_ratio"] = (
+            guard_applied.float().mean().item()
+        )
+        step_metrics["student_action_guard_margin"] = float(
+            student_action_guard_margin
+        )
+        if online_dagger_updates:
+            agent.learn(list_sample_data=None)
     elif student_drive:
         # One student forward supplies both the action and metrics, so the LSTM
         # hidden state advances exactly once per environment frame.
@@ -776,11 +1201,15 @@ def _lbc_step(
         agent.learn(list_sample_data=None)
     actions_clipped = torch.clip(actions, -6.0, 6.0).to(device)
 
-    # 3. env.step
+    # Snapshot before stepping: platform scorers append completed episode
+    # scores inside env.step.  Without the pre-step cursor, those values cannot
+    # be attributed honestly to pure-student episodes.
     platform_score_snapshot = snapshot_platform_scores(env)
-    step_metrics["student_platform_collector_ready"] = float(
+    step_metrics["student_platform_collector_reachable"] = float(
         platform_score_snapshot is not None
     )
+
+    # 3. env.step
     step_data = env.step(actions_clipped)
     if step_data is None:
         raise RuntimeError("[LBC] env.step returned None")
@@ -822,17 +1251,24 @@ def _lbc_step(
     # Episode-level closed-loop metrics are only honest when the teacher has
     # never controlled that episode.  A teacher rescue makes the whole episode
     # ineligible instead of letting its later score masquerade as student score.
+    pure_done_for_score = torch.zeros_like(dones)
     if rollout_audit is not None:
         teacher_touched = rollout_audit["teacher_touched"]
         episode_reward = rollout_audit["episode_reward"]
+        episode_steps = rollout_audit["episode_steps"]
         teacher_touched.logical_or_(~student_mask)
         episode_reward.add_(rewards)
+        episode_steps.add_(1)
         pure_done = dones & ~teacher_touched
+        pure_done_for_score = pure_done
         pure_count = int(pure_done.sum().item())
         step_metrics["pure_student_episode_count"] = float(pure_count)
         if pure_count:
             step_metrics["pure_student_episode_reward"] = (
                 episode_reward[pure_done].mean().item()
+            )
+            step_metrics["pure_student_episode_length"] = (
+                episode_steps[pure_done].float().mean().item()
             )
             step_metrics["pure_student_episode_failure_rate"] = (
                 terminated[pure_done].float().mean().item()
@@ -840,18 +1276,18 @@ def _lbc_step(
             step_metrics["pure_student_episode_timeout_rate"] = (
                 truncated[pure_done].float().mean().item()
             )
-        platform_score_delta = collect_pure_student_score_delta(
-            platform_score_snapshot,
-            dones,
-            pure_done,
-        )
-        step_metrics["student_platform_delta_valid"] = float(
-            bool(platform_score_delta)
-        )
-        step_metrics.update(platform_score_delta)
         if dones.any():
             teacher_touched[dones] = False
             episode_reward[dones] = 0.0
+            episode_steps[dones] = 0
+
+    score_delta = collect_pure_student_score_delta(
+        platform_score_snapshot,
+        dones,
+        pure_done_for_score,
+    )
+    step_metrics["student_platform_delta_valid"] = float(bool(score_delta))
+    step_metrics.update(score_delta)
 
     # Observation layout starts with proprioception. Base planar velocity is
     # [0:2], commanded forward velocity is index 6, and goal distance is the

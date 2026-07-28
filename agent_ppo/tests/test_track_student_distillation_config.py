@@ -6,6 +6,7 @@ import sys
 import tomllib
 import unittest
 
+import torch
 import torch.nn as nn
 
 
@@ -90,9 +91,34 @@ class TrackStudentDistillationConfigTest(unittest.TestCase):
         self.assertFalse(distillation["student_drive"])
         self.assertTrue(distillation["dagger_training"])
         self.assertTrue(distillation["sequence_training"])
+        self.assertGreaterEqual(distillation["student_score_eval_envs"], 4)
+        self.assertGreaterEqual(distillation["sequence_replay_envs"], 16)
         self.assertGreaterEqual(distillation["tbptt_steps"], 16)
+        self.assertGreater(distillation["dagger_start_ratio"], 0.0)
         self.assertEqual(distillation["dagger_end_ratio"], 1.0)
-        self.assertFalse(distillation["rescue_enabled"])
+        self.assertTrue(distillation["rescue_enabled"])
+
+    def test_closed_loop_failure_gates_student_takeover(self):
+        distillation = self.config["track_lbc_loco"]
+        self.assertTrue(distillation["competence_gate_enabled"])
+        self.assertLessEqual(distillation["competence_initial_cap"], 0.15)
+        self.assertLess(distillation["competence_max_failure_rate"], 0.5)
+        self.assertGreater(distillation["action_tail_weight"], 0.0)
+        self.assertGreater(distillation["action_overshoot_weight"], 0.0)
+        self.assertTrue(distillation["student_action_guard_enabled"])
+        self.assertLess(
+            distillation["student_action_guard_min_margin"],
+            distillation["student_action_guard_max_margin"],
+        )
+
+    def test_tail_loss_targets_rare_joint_outliers(self):
+        teacher = torch.zeros(10, 12)
+        student = teacher.clone()
+        student[0, 0] = 6.0
+        algorithm = AlgorithmLBC.__new__(AlgorithmLBC)
+        algorithm.action_tail_fraction = 0.10
+        loss = algorithm._action_tail_loss(student, teacher)
+        self.assertGreater(float(loss), 0.0)
 
     def test_optimizer_updates_only_student_parameters(self):
         student = nn.Linear(4, 2)
