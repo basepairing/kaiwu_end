@@ -48,6 +48,16 @@ class _BaseEnv:
         self._scorer = scorer
 
 
+class _EnvMonitor:
+    def __init__(self, scorer):
+        self._scorer = scorer
+
+
+class _OpaquePlatformWrapper:
+    def __init__(self, robot):
+        self._runtime_robot_owner = robot
+
+
 class TestLbcLiveScore(unittest.TestCase):
     def test_dagger_reserves_student_only_scoring_lanes(self):
         workflow_path = (
@@ -154,6 +164,15 @@ class TestLbcLiveScore(unittest.TestCase):
         env = _Wrapper(object())
         self.assertIsNone(find_platform_scorer(env))
         self.assertIsNone(snapshot_platform_scores(env))
+
+    def test_finds_scorer_owned_by_monitor_through_private_platform_wrapper(self):
+        scorer = _FakeScorer()
+        robot = object.__new__(_BaseEnv)
+        robot._env_monitor = _EnvMonitor(scorer)
+        env = _OpaquePlatformWrapper(robot)
+
+        self.assertIs(find_platform_scorer(env), scorer)
+        self.assertIsNotNone(snapshot_platform_scores(env))
 
 
 if __name__ == "__main__":

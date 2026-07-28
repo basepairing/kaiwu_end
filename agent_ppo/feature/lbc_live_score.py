@@ -27,12 +27,22 @@ _SCORE_FIELDS = {
     "episode_energy_scores": "student_platform_energy_score_sum",
 }
 
-_WRAPPER_ATTRS = (
+_CONTAINER_ATTRS = (
     "env",
     "_env",
     "base_env",
     "_base_env",
     "unwrapped",
+    "wrapped_env",
+    "_wrapped_env",
+    "raw_env",
+    "_raw_env",
+    "robot",
+    "_robot",
+    "env_monitor",
+    "_env_monitor",
+    "monitor",
+    "_monitor",
 )
 
 _SCORER_ATTRS = (
@@ -42,6 +52,14 @@ _SCORER_ATTRS = (
     "base_scorer",
     "_score_manager",
     "score_manager",
+)
+
+_CONTAINER_NAME_HINTS = (
+    "env",
+    "robot",
+    "monitor",
+    "scorer",
+    "wrapper",
 )
 
 
@@ -61,7 +79,7 @@ class PlatformScoreSnapshot:
     terrain_buffers: dict[str, _BufferSnapshot]
 
 
-def find_platform_scorer(env: Any, max_depth: int = 8) -> Any | None:
+def find_platform_scorer(env: Any, max_depth: int = 12) -> Any | None:
     """Find BaseScorer through Kaiwu/Isaac wrapper layers without importing it."""
     queue: list[tuple[Any, int]] = [(env, 0)]
     seen: set[int] = set()
@@ -80,14 +98,41 @@ def find_platform_scorer(env: Any, max_depth: int = 8) -> Any | None:
         if depth >= max_depth:
             continue
 
-        for attr in _SCORER_ATTRS + _WRAPPER_ATTRS:
+        children: list[Any] = []
+        for attr in _SCORER_ATTRS + _CONTAINER_ATTRS:
             try:
                 child = getattr(obj, attr, None)
             except Exception:
                 continue
             if child is not None and child is not obj:
+                children.append(child)
+
+        # Kaiwu's runtime wrapper is platform-owned and its private child name
+        # has changed between releases. Inspect only environment-like fields
+        # from __dict__; this is bounded and avoids walking the Isaac scene.
+        try:
+            instance_vars = vars(obj)
+        except (TypeError, AttributeError):
+            instance_vars = {}
+        if isinstance(instance_vars, dict):
+            for name, child in instance_vars.items():
+                lowered = str(name).lower()
+                if not any(hint in lowered for hint in _CONTAINER_NAME_HINTS):
+                    continue
+                if child is not None and child is not obj:
+                    children.append(child)
+
+        for child in children:
+            if _is_traversable(child):
                 queue.append((child, depth + 1))
     return None
+
+
+def _is_traversable(value: Any) -> bool:
+    """Reject large/data-only objects while traversing wrapper ownership."""
+    if isinstance(value, (str, bytes, int, float, bool, complex, torch.Tensor)):
+        return False
+    return not isinstance(value, (dict, list, tuple, set))
 
 
 def snapshot_platform_scores(env: Any) -> PlatformScoreSnapshot | None:

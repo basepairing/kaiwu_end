@@ -369,6 +369,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "student_platform_time_score_sum": deque(maxlen=platform_score_window_steps),
         "student_platform_pose_score_sum": deque(maxlen=platform_score_window_steps),
         "student_platform_energy_score_sum": deque(maxlen=platform_score_window_steps),
+        "student_platform_collector_ready": deque(maxlen=log_interval),
+        "student_platform_delta_valid": deque(maxlen=log_interval),
     }
     for key, value in initial_aug_metrics.items():
         if key in metric_windows:
@@ -560,6 +562,12 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             platform_score_count = sum(
                 metric_windows["student_platform_score_count"]
             )
+            platform_collector_ready = _avg(
+                metric_windows["student_platform_collector_ready"]
+            )
+            platform_delta_valid = _avg(
+                metric_windows["student_platform_delta_valid"]
+            )
 
             def _platform_mean(metric_name):
                 if platform_score_count <= 0:
@@ -614,6 +622,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"reward/fail/timeout={mean_pure_episode_reward:.3f}/"
                 f"{mean_pure_episode_failure:.3f}/{mean_pure_episode_timeout:.3f} "
                 f"platform_student_n={platform_score_count:.0f} "
+                f"collector/valid={platform_collector_ready:.2f}/"
+                f"{platform_delta_valid:.2f} "
                 f"score/t/p/e={mean_platform_total_score:.2f}/"
                 f"{mean_platform_time_score:.2f}/{mean_platform_pose_score:.2f}/"
                 f"{mean_platform_energy_score:.2f} "
@@ -673,6 +683,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_student_platform_time_score": mean_platform_time_score,
                                 "lbc_student_platform_pose_score": mean_platform_pose_score,
                                 "lbc_student_platform_energy_score": mean_platform_energy_score,
+                                "lbc_student_platform_collector_ready": platform_collector_ready,
+                                "lbc_student_platform_delta_valid": platform_delta_valid,
                             }
                         }
                     )
@@ -766,6 +778,9 @@ def _lbc_step(
 
     # 3. env.step
     platform_score_snapshot = snapshot_platform_scores(env)
+    step_metrics["student_platform_collector_ready"] = float(
+        platform_score_snapshot is not None
+    )
     step_data = env.step(actions_clipped)
     if step_data is None:
         raise RuntimeError("[LBC] env.step returned None")
@@ -825,13 +840,15 @@ def _lbc_step(
             step_metrics["pure_student_episode_timeout_rate"] = (
                 truncated[pure_done].float().mean().item()
             )
-        step_metrics.update(
-            collect_pure_student_score_delta(
-                platform_score_snapshot,
-                dones,
-                pure_done,
-            )
+        platform_score_delta = collect_pure_student_score_delta(
+            platform_score_snapshot,
+            dones,
+            pure_done,
         )
+        step_metrics["student_platform_delta_valid"] = float(
+            bool(platform_score_delta)
+        )
+        step_metrics.update(platform_score_delta)
         if dones.any():
             teacher_touched[dones] = False
             episode_reward[dones] = 0.0

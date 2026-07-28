@@ -598,6 +598,13 @@ def build_monitor():
             .add_metric(metrics_name="lbc_student_platform_score_count",
                         expr="avg(lbc_student_platform_score_count{})")
             .end_panel()
+        .add_panel(name="评分采集诊断",
+                   name_en="lbc_student_platform_collector", type="line")
+            .add_metric(metrics_name="lbc_student_platform_collector_ready",
+                        expr="avg(lbc_student_platform_collector_ready{})")
+            .add_metric(metrics_name="lbc_student_platform_delta_valid",
+                        expr="avg(lbc_student_platform_delta_valid{})")
+            .end_panel()
         .end_group()
         .build()
     )
