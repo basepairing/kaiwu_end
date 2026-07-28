@@ -579,6 +579,25 @@ def build_monitor():
             .add_metric(metrics_name="lbc_pure_student_episode_timeout_rate",
                         expr="avg(lbc_pure_student_episode_timeout_rate{})")
             .end_panel()
+        .add_panel(name="纯学生平台总分",
+                   name_en="lbc_student_platform_total", type="line")
+            .add_metric(metrics_name="lbc_student_platform_total_score",
+                        expr="avg(lbc_student_platform_total_score{})")
+            .end_panel()
+        .add_panel(name="纯学生平台分项",
+                   name_en="lbc_student_platform_components", type="line")
+            .add_metric(metrics_name="lbc_student_platform_time_score",
+                        expr="avg(lbc_student_platform_time_score{})")
+            .add_metric(metrics_name="lbc_student_platform_pose_score",
+                        expr="avg(lbc_student_platform_pose_score{})")
+            .add_metric(metrics_name="lbc_student_platform_energy_score",
+                        expr="avg(lbc_student_platform_energy_score{})")
+            .end_panel()
+        .add_panel(name="纯学生评分样本",
+                   name_en="lbc_student_platform_samples", type="line")
+            .add_metric(metrics_name="lbc_student_platform_score_count",
+                        expr="avg(lbc_student_platform_score_count{})")
+            .end_panel()
         .end_group()
         .build()
     )

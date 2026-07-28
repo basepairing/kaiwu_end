@@ -333,6 +333,10 @@ class Config:
             logger.error(error_msg)
             raise Exception(error_msg)
 
+        if is_eval:
+            _apply_eval_depth_camera_override(usr_conf, logger)
+            _persist_eval_depth_camera_override(usr_conf_file, usr_conf, logger)
+
         # train_test 显存不足，将 num_envs 降为 1
         # reduce num_envs to 1 for train_test due to GPU memory
         if os.environ.get("KAIWU_TRAIN_TEST"):
@@ -350,6 +354,54 @@ class Config:
         logger.info(f"Stage: {stage.name}, task_type: {task_type}, model: {stage.model_class}")
 
         return usr_conf, usr_conf_file, is_eval, stage
+
+
+def _apply_eval_depth_camera_override(usr_conf, logger):
+    """Use the robot-calibrated depth camera during platform evaluation."""
+    if not isinstance(usr_conf, dict):
+        return
+
+    usr_conf.setdefault("env_conf", {})["task_name"] = "Unitree-Go2-Velocity-Camera"
+    if getattr(Config.CURRENT, "task_type", "standard") == "track":
+        usr_conf.setdefault("terrain", {})["mode"] = "track"
+    usr_conf.setdefault("camera", {})["depth_camera"] = {
+        "offset_pos": [0.377246, 0.025511, 0.022645],
+        "offset_rot": [0.944077, 0.026107, 0.321230, -0.069630],
+    }
+
+    if logger is not None:
+        logger.info(
+            "[eval] Applied calibrated depth camera override: "
+            "task_name=Unitree-Go2-Velocity-Camera, "
+            f"terrain.mode={usr_conf.get('terrain', {}).get('mode', 'standard')}, "
+            "offset_pos=[0.377246, 0.025511, 0.022645], "
+            "offset_rot=[0.944077, 0.026107, 0.321230, -0.069630]"
+        )
+
+
+def _persist_eval_depth_camera_override(conf_file, usr_conf, logger):
+    """Persist the override so platform environment workers read the same pose."""
+    if not isinstance(conf_file, str) or not conf_file.endswith("eval_env_conf.toml"):
+        return
+    if not isinstance(usr_conf, dict):
+        return
+    if not hasattr(toml, "dump"):
+        if logger is not None:
+            logger.warning(
+                "[eval] TOML dump unavailable; skip persisting depth camera override"
+            )
+        return
+
+    try:
+        with open(conf_file, "w", encoding="utf-8") as file:
+            toml.dump(usr_conf, file)
+        if logger is not None:
+            logger.info(f"[eval] Persisted depth camera override to {conf_file}")
+    except Exception as exc:
+        if logger is not None:
+            logger.warning(
+                f"[eval] Failed to persist depth camera override to {conf_file}: {exc}"
+            )
 
 
 def _infer_stage_from_task_name(usr_conf, logger):

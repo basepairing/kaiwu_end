@@ -56,6 +56,11 @@ ang_vel_yaw = [0.0, 0.0]
 [navigation]
 enabled = false
 
+[rl_navigation]
+# Keep the student command deterministic during platform evaluation.
+eval_command_override = true
+eval_command = [0.55, 0.0, 0.0]
+
 [track_lbc_loco]
 learning_rate = 1.0e-4
 lr_min = 1.0e-5
@@ -81,6 +86,9 @@ num_steps_per_env = 64
 # progressively longer closed-loop blocks to the student through DAgger.
 student_drive = false
 dagger_training = true
+# Keep one lane student-only from reset to done, providing an honest live
+# platform score even while the remaining DAgger lanes still use the teacher.
+student_score_eval_envs = 1
 sequence_training = true
 sequence_replay_envs = 8
 tbptt_steps = 16

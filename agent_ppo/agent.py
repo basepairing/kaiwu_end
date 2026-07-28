@@ -150,7 +150,7 @@ class Agent(BaseAgent):
         self.eval_maze_command = None
         self.eval_phase_maze_goal_dist_gate = 14.0
         self.eval_rl_nav_conf = {}
-        if is_eval and stage.task_type == "track" and not self.is_lbc:
+        if is_eval and stage.task_type == "track":
             train_stage_conf = self._load_train_stage_conf(stage)
             rl_nav_conf = train_stage_conf.get("rl_navigation", {}).copy()
             rl_nav_conf.update(usr_conf.get("rl_navigation", {}))
@@ -462,6 +462,7 @@ class Agent(BaseAgent):
         obs: standard [proprio+scan+depth], or Track [proprio+scan+goal+depth]
         Returns: [ActData(action=joint_actions[B, 12])]
         """
+        obs = self._apply_eval_command_to_obs(obs)
         obs_dict = self.algorithm._split_obs(obs)
 
         # 1. 学生: depth + proprio → LSTM → student_latent

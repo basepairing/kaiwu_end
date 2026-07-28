@@ -25,6 +25,10 @@ from collections import deque
 import torch
 
 from agent_ppo.conf.conf import Config
+from agent_ppo.feature.lbc_live_score import (
+    collect_pure_student_score_delta,
+    snapshot_platform_scores,
+)
 from agent_ppo.feature.lbc_sensor_augmentation import LBCSensorAugmenter
 
 
@@ -40,6 +44,7 @@ class _PersistentDriveScheduler:
         rescue_patience_steps=20,
         rescue_teacher_steps=40,
         rescue_enabled=True,
+        score_eval_envs=1,
     ):
         self.num_envs = int(num_envs)
         self.device = torch.device(device)
@@ -57,6 +62,11 @@ class _PersistentDriveScheduler:
         self.rescue_patience_steps = max(1, int(rescue_patience_steps))
         self.rescue_teacher_steps = max(1, int(rescue_teacher_steps))
         self.rescue_enabled = bool(rescue_enabled)
+        score_eval_envs = max(0, min(self.num_envs, int(score_eval_envs)))
+        self.score_eval_mask = torch.zeros(
+            self.num_envs, dtype=torch.bool, device=self.device
+        )
+        self.score_eval_mask[:score_eval_envs] = True
 
     def sample(self, ratio):
         expired = self.remaining <= 0
@@ -71,6 +81,10 @@ class _PersistentDriveScheduler:
                 (count,),
                 device=self.device,
             )
+        # These lanes are never teacher-driven. They provide honest,
+        # continuously refreshed student episode scores throughout DAgger.
+        self.student[self.score_eval_mask] = True
+        self.remaining[self.score_eval_mask] = self.max_steps
         self.remaining -= 1
         return self.student.unsqueeze(1)
 
@@ -80,6 +94,7 @@ class _PersistentDriveScheduler:
             self.remaining[mask] = 0
             self.student[mask] = False
             self.stuck_steps[mask] = 0
+        self.student[self.score_eval_mask] = True
 
     def observe_stuck(self, use_student, stuck):
         """Switch persistently stuck student rollouts to teacher recovery."""
@@ -88,7 +103,7 @@ class _PersistentDriveScheduler:
             return torch.zeros_like(stuck, dtype=torch.bool)
         use_student = use_student.bool().view(-1)
         stuck = stuck.bool().view(-1)
-        active = use_student & stuck
+        active = use_student & stuck & ~self.score_eval_mask
         self.stuck_steps[active] += 1
         self.stuck_steps[~active] = 0
         rescue = active & (self.stuck_steps >= self.rescue_patience_steps)
@@ -161,6 +176,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         1, int(lbc_conf.get("rescue_teacher_steps", 40))
     )
     rescue_enabled = bool(lbc_conf.get("rescue_enabled", True))
+    score_eval_envs = max(
+        0, min(agent.num_envs, int(lbc_conf.get("student_score_eval_envs", 1)))
+    )
     stuck_command_threshold = float(
         lbc_conf.get("stuck_command_threshold", 0.12)
     )
@@ -239,6 +257,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"save_time_interval_seconds={save_time_interval_seconds}, "
         f"num_steps_per_env={num_steps_per_env}, "
         f"student_drive={student_drive}, "
+        f"student_score_eval_envs={score_eval_envs}, "
         f"dagger_training={dagger_training}, "
         f"sequence_training={sequence_training}, "
         f"sequence_replay_envs={sequence_replay_envs}, "
@@ -279,6 +298,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         rescue_patience_steps,
         rescue_teacher_steps,
         rescue_enabled,
+        score_eval_envs,
     )
     rollout_audit = {
         "teacher_touched": torch.zeros(
@@ -299,6 +319,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         algorithm.eval_mode()
 
     # 指标 windows
+    platform_score_window_steps = max(
+        1, int(log_interval) * int(num_steps_per_env)
+    )
     metric_windows = {
         "grad_norm": deque(maxlen=log_interval),
         "total_loss": deque(maxlen=log_interval),
@@ -341,6 +364,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "pure_student_episode_reward": deque(maxlen=log_interval),
         "pure_student_episode_failure_rate": deque(maxlen=log_interval),
         "pure_student_episode_timeout_rate": deque(maxlen=log_interval),
+        "student_platform_score_count": deque(maxlen=platform_score_window_steps),
+        "student_platform_total_score_sum": deque(maxlen=platform_score_window_steps),
+        "student_platform_time_score_sum": deque(maxlen=platform_score_window_steps),
+        "student_platform_pose_score_sum": deque(maxlen=platform_score_window_steps),
+        "student_platform_energy_score_sum": deque(maxlen=platform_score_window_steps),
     }
     for key, value in initial_aug_metrics.items():
         if key in metric_windows:
@@ -529,6 +557,27 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             mean_pure_episode_timeout = _avg(
                 metric_windows["pure_student_episode_timeout_rate"]
             )
+            platform_score_count = sum(
+                metric_windows["student_platform_score_count"]
+            )
+
+            def _platform_mean(metric_name):
+                if platform_score_count <= 0:
+                    return 0.0
+                return sum(metric_windows[metric_name]) / platform_score_count
+
+            mean_platform_total_score = _platform_mean(
+                "student_platform_total_score_sum"
+            )
+            mean_platform_time_score = _platform_mean(
+                "student_platform_time_score_sum"
+            )
+            mean_platform_pose_score = _platform_mean(
+                "student_platform_pose_score_sum"
+            )
+            mean_platform_energy_score = _platform_mean(
+                "student_platform_energy_score_sum"
+            )
             # angle_deg: 学生/教师 latent 的夹角（度）。两侧均 L2-normed，
             # 故 mse ≡ 2(1-cos)，真正可读指标是角度，越小越贴合。
             angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, mean_cos))))
@@ -564,6 +613,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"pure_student_eps={pure_episode_count:.0f} "
                 f"reward/fail/timeout={mean_pure_episode_reward:.3f}/"
                 f"{mean_pure_episode_failure:.3f}/{mean_pure_episode_timeout:.3f} "
+                f"platform_student_n={platform_score_count:.0f} "
+                f"score/t/p/e={mean_platform_total_score:.2f}/"
+                f"{mean_platform_time_score:.2f}/{mean_platform_pose_score:.2f}/"
+                f"{mean_platform_energy_score:.2f} "
                 f"total_steps={algorithm.total_steps}  iter_time={dt:.2f}s"
             )
             if monitor is not None:
@@ -615,6 +668,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_pure_student_episode_reward": mean_pure_episode_reward,
                                 "lbc_pure_student_episode_failure_rate": mean_pure_episode_failure,
                                 "lbc_pure_student_episode_timeout_rate": mean_pure_episode_timeout,
+                                "lbc_student_platform_score_count": platform_score_count,
+                                "lbc_student_platform_total_score": mean_platform_total_score,
+                                "lbc_student_platform_time_score": mean_platform_time_score,
+                                "lbc_student_platform_pose_score": mean_platform_pose_score,
+                                "lbc_student_platform_energy_score": mean_platform_energy_score,
                             }
                         }
                     )
@@ -707,6 +765,7 @@ def _lbc_step(
     actions_clipped = torch.clip(actions, -6.0, 6.0).to(device)
 
     # 3. env.step
+    platform_score_snapshot = snapshot_platform_scores(env)
     step_data = env.step(actions_clipped)
     if step_data is None:
         raise RuntimeError("[LBC] env.step returned None")
@@ -766,6 +825,13 @@ def _lbc_step(
             step_metrics["pure_student_episode_timeout_rate"] = (
                 truncated[pure_done].float().mean().item()
             )
+        step_metrics.update(
+            collect_pure_student_score_delta(
+                platform_score_snapshot,
+                dones,
+                pure_done,
+            )
+        )
         if dones.any():
             teacher_touched[dones] = False
             episode_reward[dones] = 0.0

@@ -12,7 +12,11 @@ import torch.nn as nn
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from agent_ppo.conf.conf import Config, TrackLBCLocoConfig  # noqa: E402
+from agent_ppo.conf.conf import (  # noqa: E402
+    Config,
+    TrackLBCLocoConfig,
+    _apply_eval_depth_camera_override,
+)
 
 algorithm_spec = importlib.util.spec_from_file_location(
     "algorithm_lbc_under_test", ROOT / "agent_ppo" / "algorithm" / "algorithm_lbc.py"
@@ -44,6 +48,42 @@ class TrackStudentDistillationConfigTest(unittest.TestCase):
         commands = self.config["commands"]
         self.assertEqual(commands["limit"]["lin_vel_x"], [0.0, 0.8])
         self.assertEqual(commands["ranges"]["lin_vel_x"], [0.8, 0.8])
+        self.assertTrue(self.config["rl_navigation"]["eval_command_override"])
+        self.assertEqual(
+            self.config["rl_navigation"]["eval_command"], [0.55, 0.0, 0.0]
+        )
+
+    def test_depth_camera_matches_robot_calibration(self):
+        camera = self.config["camera"]["depth_camera"]
+        self.assertEqual(camera["offset_pos"], [0.377246, 0.025511, 0.022645])
+        self.assertEqual(
+            camera["offset_rot"],
+            [0.944077, 0.026107, 0.321230, -0.069630],
+        )
+
+    def test_eval_depth_camera_overrides_platform_defaults(self):
+        eval_config = {
+            "env_conf": {"task_name": "Unitree-Go2-Velocity-Camera"},
+            "terrain": {"mode": "standard"},
+            "camera": {
+                "depth_camera": {
+                    "offset_pos": [0.0, 0.0, 0.0],
+                    "offset_rot": [1.0, 0.0, 0.0, 0.0],
+                }
+            },
+        }
+
+        _apply_eval_depth_camera_override(eval_config, logger=None)
+
+        self.assertEqual(eval_config["terrain"]["mode"], "track")
+        self.assertEqual(
+            eval_config["camera"]["depth_camera"]["offset_pos"],
+            [0.377246, 0.025511, 0.022645],
+        )
+        self.assertEqual(
+            eval_config["camera"]["depth_camera"]["offset_rot"],
+            [0.944077, 0.026107, 0.321230, -0.069630],
+        )
 
     def test_distillation_uses_closed_loop_sequence_dagger(self):
         distillation = self.config["track_lbc_loco"]
