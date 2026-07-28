@@ -70,6 +70,30 @@ _CONTAINER_NAME_HINTS = (
     "vec",
 )
 
+_INFO_SCORE_ALIASES = {
+    "student_platform_total_score_sum": (
+        "episode_total_score",
+        "episode_total_scores",
+        "total_score",
+    ),
+    "student_platform_time_score_sum": (
+        "episode_step_score",
+        "episode_step_scores",
+        "time_score",
+        "step_score",
+    ),
+    "student_platform_pose_score_sum": (
+        "episode_pose_score",
+        "episode_pose_scores",
+        "pose_score",
+    ),
+    "student_platform_energy_score_sum": (
+        "episode_energy_score",
+        "episode_energy_scores",
+        "energy_score",
+    ),
+}
+
 
 @dataclass(frozen=True)
 class _BufferSnapshot:
@@ -87,11 +111,15 @@ class PlatformScoreSnapshot:
     terrain_buffers: dict[str, _BufferSnapshot]
 
 
-def find_platform_scorer(env: Any, max_depth: int = 12) -> Any | None:
+def find_platform_scorer(
+    env: Any,
+    max_depth: int = 12,
+    max_nodes: int = 256,
+) -> Any | None:
     """Find BaseScorer through Kaiwu/Isaac wrapper layers without importing it."""
     queue: list[tuple[Any, int]] = [(env, 0)]
     seen: set[int] = set()
-    while queue:
+    while queue and len(seen) < max_nodes:
         obj, depth = queue.pop(0)
         if obj is None or id(obj) in seen:
             continue
@@ -125,7 +153,13 @@ def find_platform_scorer(env: Any, max_depth: int = 12) -> Any | None:
         if isinstance(instance_vars, dict):
             for name, child in instance_vars.items():
                 lowered = str(name).lower()
-                if not any(hint in lowered for hint in _CONTAINER_NAME_HINTS):
+                class_name = type(child).__name__.lower() if child is not None else ""
+                module_name = type(child).__module__.lower() if child is not None else ""
+                if not (
+                    any(hint in lowered for hint in _CONTAINER_NAME_HINTS)
+                    or "score" in class_name
+                    or "score" in module_name
+                ):
                     continue
                 if child is not None and child is not obj:
                     children.append(child)
@@ -134,6 +168,137 @@ def find_platform_scorer(env: Any, max_depth: int = 12) -> Any | None:
             if _is_traversable(child):
                 queue.append((child, depth + 1))
     return None
+
+
+def collect_pure_student_scores_from_infos(
+    infos: Any,
+    dones: torch.Tensor,
+    pure_student_dones: torch.Tensor,
+) -> tuple[dict[str, float], bool]:
+    """Read real episode scores returned by ``env.step``.
+
+    Platform releases expose episode statistics in different places.  Some
+    keep a BaseScorer on a wrapper, while others only return final episode
+    dictionaries in ``infos``.  This fallback accepts both vector dictionaries
+    and per-environment dictionaries, but only exact score aliases; it never
+    treats reward as an official score.
+    """
+    done_mask = torch.as_tensor(dones).detach().cpu().bool().view(-1)
+    pure_mask = torch.as_tensor(pure_student_dones).detach().cpu().bool().view(-1)
+    if done_mask.numel() != pure_mask.numel():
+        return {}, False
+
+    records, recognized = _normalise_info_records(infos, done_mask.numel())
+    if not recognized:
+        return {}, False
+
+    result = {
+        "student_platform_score_count": 0.0,
+        **{metric_name: 0.0 for metric_name in _SCORE_FIELDS.values()},
+    }
+    for env_id in torch.nonzero(done_mask & pure_mask, as_tuple=False).view(-1).tolist():
+        values = _extract_score_record(records[env_id])
+        if values is None:
+            continue
+        result["student_platform_score_count"] += 1.0
+        for metric_name, value in values.items():
+            result[metric_name] += value
+    return (result if result["student_platform_score_count"] > 0 else {}), True
+
+
+def _normalise_info_records(infos: Any, num_envs: int) -> tuple[list[Any], bool]:
+    if isinstance(infos, (list, tuple)) and len(infos) == num_envs:
+        return list(infos), any(
+            _contains_score_alias(item) for item in infos if isinstance(item, dict)
+        )
+    if not isinstance(infos, dict):
+        return [None] * num_envs, False
+
+    records = [dict() for _ in range(num_envs)]
+    recognized = False
+    for key, value in infos.items():
+        key_name = str(key)
+        if key_name in {"final_info", "episode"} and isinstance(value, (list, tuple)):
+            if len(value) == num_envs:
+                recognized = recognized or any(
+                    _contains_score_alias(item)
+                    for item in value
+                    if isinstance(item, dict)
+                )
+                for env_id, item in enumerate(value):
+                    records[env_id][key_name] = item
+                continue
+        vector = _as_vector(value, num_envs)
+        if vector is not None:
+            for env_id, item in enumerate(vector):
+                records[env_id][key_name] = item
+            if _is_score_alias(key_name):
+                recognized = True
+        elif isinstance(value, dict):
+            recognized = recognized or _contains_score_alias(value)
+            for env_id in range(num_envs):
+                records[env_id][key_name] = value
+    return records, recognized
+
+
+def _as_vector(value: Any, num_envs: int) -> list[Any] | None:
+    if isinstance(value, torch.Tensor):
+        if value.ndim >= 1 and value.shape[0] == num_envs:
+            return value.detach().cpu().tolist()
+        return None
+    if isinstance(value, (list, tuple)) and len(value) == num_envs:
+        return list(value)
+    return None
+
+
+def _extract_score_record(record: Any) -> dict[str, float] | None:
+    found: dict[str, float] = {}
+    stack = [record]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if not isinstance(current, dict):
+            continue
+        lowered = {str(key).lower(): value for key, value in current.items()}
+        for metric_name, aliases in _INFO_SCORE_ALIASES.items():
+            if metric_name in found:
+                continue
+            for alias in aliases:
+                if alias not in lowered:
+                    continue
+                try:
+                    value = float(lowered[alias])
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(value):
+                    found[metric_name] = value
+                    break
+        stack.extend(value for value in current.values() if isinstance(value, dict))
+    return found if len(found) == len(_INFO_SCORE_ALIASES) else None
+
+
+def _is_score_alias(name: str) -> bool:
+    lowered = name.lower()
+    return any(
+        lowered in aliases
+        for aliases in _INFO_SCORE_ALIASES.values()
+    )
+
+
+def _contains_score_alias(value: dict[str, Any]) -> bool:
+    for key, child in value.items():
+        if _is_score_alias(str(key)):
+            return True
+        if isinstance(child, dict) and _contains_score_alias(child):
+            return True
+        if isinstance(child, (list, tuple)) and any(
+            _contains_score_alias(item) for item in child if isinstance(item, dict)
+        ):
+            return True
+    return False
 
 
 def _is_traversable(value: Any) -> bool:

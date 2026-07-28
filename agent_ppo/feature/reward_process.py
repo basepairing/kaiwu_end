@@ -1699,7 +1699,12 @@ class RewardProcess(RewardProcessBase):
         maze_goal_dist_gate: float = 14.0,
         maze_gate_obstacle_threshold: float = -0.80,
     ):
-        """Speed-scaled wall penalty: touching slowly is cheap, ramming is expensive."""
+        """Track-wide speed-scaled wall penalty with a stair exemption.
+
+        The former maze gate made this term almost inert on other track
+        sections. Walls remain costly everywhere, while genuine stair
+        traversal is exempted by the stair-pattern gate.
+        """
         robot = self._get_robot_asset()
         grid = self._height_grid()
         if grid is None:
@@ -1718,13 +1723,7 @@ class RewardProcess(RewardProcessBase):
             max=1.0,
         )
         penalty = touch_penalty + (impact_penalty - touch_penalty) * torch.square(speed_ratio)
-        gate = self._maze_context_gate(
-            grid,
-            goal_dist_gate=maze_goal_dist_gate,
-            obstacle_threshold=maze_gate_obstacle_threshold,
-            temperature=temperature,
-        )
-        return wall_intensity * penalty * gate
+        return wall_intensity * penalty * (1.0 - self._stair_context_gate())
 
     def _reward_wall_stall_penalty(
         self,
@@ -1965,7 +1964,71 @@ class RewardProcess(RewardProcessBase):
             return torch.zeros(self.env.num_envs, device=self.env.device)
         near = grid[:, body_y_start:body_y_end, :front_rows]
         wall_score = torch.sigmoid((obstacle_threshold - near) / max(temperature, 1e-6)).mean(dim=(1, 2))
-        return torch.clamp(wall_score - wall_score_threshold, min=0.0)
+        stair_safe = 1.0 - self._stair_context_gate()
+        return torch.clamp(wall_score - wall_score_threshold, min=0.0) * stair_safe
+
+    def _reward_wall_approach_speed(
+        self,
+        obstacle_threshold: float = -0.62,
+        front_rows: int = 9,
+        body_y_start: int = 3,
+        body_y_end: int = 13,
+        wall_score_threshold: float = 0.18,
+        safe_speed: float = 0.16,
+        temperature: float = 0.18,
+    ):
+        """Brake before a wall over the whole track, while exempting stairs.
+
+        Unlike the old maze-only terms this is active wherever a broad front
+        blocker is visible.  A stair-pattern gate prevents the desired
+        high-clearance stair approach from being trained as obstacle avoidance.
+        """
+        robot = self._get_robot_asset()
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+        front_rows = max(1, min(int(front_rows), grid.shape[2]))
+        sector = grid[:, body_y_start:body_y_end, :front_rows]
+        wall_score = self._wall_score_from_sector(
+            sector, obstacle_threshold, temperature
+        )
+        risk = torch.clamp(
+            (wall_score - wall_score_threshold)
+            / max(1.0 - wall_score_threshold, 1.0e-6),
+            min=0.0,
+            max=1.0,
+        )
+        excess_speed = torch.relu(robot.data.root_lin_vel_b[:, 0] - float(safe_speed))
+        return risk * torch.square(excess_speed) * (1.0 - self._stair_context_gate())
+
+    def _reward_wall_escape_heading(
+        self,
+        obstacle_threshold: float = -0.68,
+        front_rows: int = 6,
+        body_y_start: int = 3,
+        body_y_end: int = 13,
+        wall_score_threshold: float = 0.30,
+        desired_yaw_rate: float = 0.35,
+        temperature: float = 0.18,
+    ):
+        """Penalize continuing straight when blocked instead of turning out."""
+        robot = self._get_robot_asset()
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+        sector = grid[:, body_y_start:body_y_end, :front_rows]
+        wall_score = self._wall_score_from_sector(
+            sector, obstacle_threshold, temperature
+        )
+        blocked = torch.clamp(
+            (wall_score - wall_score_threshold)
+            / max(1.0 - wall_score_threshold, 1.0e-6),
+            min=0.0,
+            max=1.0,
+        )
+        yaw_rate = torch.abs(robot.data.root_ang_vel_b[:, 2])
+        straight_cost = torch.relu(float(desired_yaw_rate) - yaw_rate)
+        return blocked * straight_cost * (1.0 - self._stair_context_gate())
 
     def _reward_forward_free_space(self, obstacle_threshold: float = -0.30, front_rows: int = 6,
                                    body_y_start: int = 3, body_y_end: int = 13):

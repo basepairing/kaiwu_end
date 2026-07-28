@@ -14,6 +14,9 @@ _MODULE = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = _MODULE
 _SPEC.loader.exec_module(_MODULE)
 collect_pure_student_score_delta = _MODULE.collect_pure_student_score_delta
+collect_pure_student_scores_from_infos = (
+    _MODULE.collect_pure_student_scores_from_infos
+)
 find_platform_scorer = _MODULE.find_platform_scorer
 snapshot_platform_scores = _MODULE.snapshot_platform_scores
 
@@ -173,6 +176,31 @@ class TestLbcLiveScore(unittest.TestCase):
 
         self.assertIs(find_platform_scorer(env), scorer)
         self.assertIsNotNone(snapshot_platform_scores(env))
+
+    def test_collects_vector_episode_scores_from_step_infos(self):
+        infos = {
+            "episode_total_score": torch.tensor([81.0, 55.0]),
+            "episode_step_score": torch.tensor([72.0, 44.0]),
+            "episode_pose_score": torch.tensor([90.0, 66.0]),
+            "episode_energy_score": torch.tensor([78.0, 77.0]),
+        }
+        metrics, reachable = collect_pure_student_scores_from_infos(
+            infos,
+            dones=torch.tensor([True, True]),
+            pure_student_dones=torch.tensor([True, False]),
+        )
+        self.assertTrue(reachable)
+        self.assertEqual(metrics["student_platform_score_count"], 1.0)
+        self.assertEqual(metrics["student_platform_total_score_sum"], 81.0)
+
+    def test_does_not_mislabel_reward_as_platform_score(self):
+        metrics, reachable = collect_pure_student_scores_from_infos(
+            {"episode": [{"reward": 123.0}, {"reward": 456.0}]},
+            dones=torch.tensor([True, True]),
+            pure_student_dones=torch.tensor([True, True]),
+        )
+        self.assertEqual(metrics, {})
+        self.assertFalse(reachable)
 
 
 if __name__ == "__main__":

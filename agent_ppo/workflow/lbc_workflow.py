@@ -26,6 +26,7 @@ import torch
 
 from agent_ppo.feature.lbc_live_score import (
     collect_pure_student_score_delta,
+    collect_pure_student_scores_from_infos,
     snapshot_platform_scores,
 )
 
@@ -916,30 +917,31 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             platform_denominator = (
                 platform_score_count if platform_score_available else 1.0
             )
-            # -1 means "collector unavailable"; zero remains a real score.
+            # No sample is represented by count=0.  Do not draw a fabricated
+            # -1 "student score", which previously looked like a real failure.
             platform_total_score = (
                 _sum(metric_windows["student_platform_total_score_sum"])
                 / platform_denominator
                 if platform_score_available
-                else -1.0
+                else 0.0
             )
             platform_time_score = (
                 _sum(metric_windows["student_platform_time_score_sum"])
                 / platform_denominator
                 if platform_score_available
-                else -1.0
+                else 0.0
             )
             platform_pose_score = (
                 _sum(metric_windows["student_platform_pose_score_sum"])
                 / platform_denominator
                 if platform_score_available
-                else -1.0
+                else 0.0
             )
             platform_energy_score = (
                 _sum(metric_windows["student_platform_energy_score_sum"])
                 / platform_denominator
                 if platform_score_available
-                else -1.0
+                else 0.0
             )
             platform_collector_reachable = max(
                 metric_windows["student_platform_collector_reachable"],
@@ -1285,6 +1287,16 @@ def _lbc_step(
         platform_score_snapshot,
         dones,
         pure_done_for_score,
+    )
+    info_score_delta, info_collector_reachable = collect_pure_student_scores_from_infos(
+        infos,
+        dones,
+        pure_done_for_score,
+    )
+    if not score_delta and info_score_delta:
+        score_delta = info_score_delta
+    step_metrics["student_platform_collector_reachable"] = float(
+        platform_score_snapshot is not None or info_collector_reachable
     )
     step_metrics["student_platform_delta_valid"] = float(bool(score_delta))
     step_metrics.update(score_delta)
