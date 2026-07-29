@@ -412,6 +412,10 @@ max_reward = 1.0 # 此项单步奖励上限。
 weight = -1.5 # 防止朝目标反方向倒退。
 [rewards.backward_penalty.params] # 后退惩罚参数。
 deadband = 0.03 # 小于 0.03m/s 的轻微后退不计入。
+obstacle_threshold = -0.68
+front_rows = 6
+wall_score_threshold = 0.26
+temperature = 0.18
 
 [rewards.goal_heading_alignment] # 朝向目标奖励。
 weight = 0.30 # 降低静态朝向刷分。
@@ -578,6 +582,16 @@ wall_score_threshold = 0.30
 desired_yaw_rate = 0.35
 temperature = 0.18
 
+[rewards.wall_escape_motion]
+weight = 2.0 # 死角中奖励受控倒退并转向，楼梯上下文自动豁免。
+[rewards.wall_escape_motion.params]
+obstacle_threshold = -0.68
+front_rows = 6
+wall_score_threshold = 0.30
+target_reverse_speed = 0.16
+target_yaw_rate = 0.45
+temperature = 0.18
+
 [rewards.wall_stall_penalty] # 贴墙卡住惩罚。
 weight = -0.50 # 只作迷宫辅助。
 [rewards.wall_stall_penalty.params] # 卡墙惩罚参数。
@@ -633,12 +647,21 @@ memory_size = 96 # 记忆最近 96 个探索点，避免重复刷。
 goal_heading_std = 1.0 # 探索方向和目标方向的容忍度。
 
 [rewards.maze_no_progress]
-weight = -3.0 # 即使仍在移动，只要长期没有刷新目标距离也判定为绕圈。
+weight = -5.0 # 长时间没有刷新目标进展时强制尝试新通道。
 [rewards.maze_no_progress.params]
 improvement_epsilon = 0.18
-grace_steps = 80
-ramp_steps = 120
-reset_steps = 300
+grace_steps = 60
+ramp_steps = 100
+reset_steps = 900
+goal_radius = 1.0
+
+[rewards.maze_looping]
+weight = -4.0 # 对走了很长路径却仍回到原区域的真实闭环轨迹施罚。
+[rewards.maze_looping.params]
+min_steps = 80
+window_steps = 300
+min_travel = 1.0
+min_efficiency = 0.22
 goal_radius = 1.0
 
 [rewards.stuck_penalty] # 卡住惩罚。
