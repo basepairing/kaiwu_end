@@ -14,7 +14,65 @@ import torch
 import torch.nn.functional as F
 
 
-def depth_camera_image(env) -> torch.Tensor:
+_HEIGHT_SCAN_ROWS = 16
+_HEIGHT_SCAN_COLS = 16
+_HEIGHT_SCAN_DIM = _HEIGHT_SCAN_ROWS * _HEIGHT_SCAN_COLS
+_NEAR_HALF_COLS = 5
+_TEACHER_SIDE_ROWS = 4
+
+
+def zero_near_height_scan(
+    obs: torch.Tensor,
+    scan_start: int,
+    near_cols: int = _NEAR_HALF_COLS,
+) -> torch.Tensor:
+    """Zero a configurable number of near scan columns without changing shape.
+
+    ``near_cols=0`` is used by the retrained Track Teacher so that its policy
+    can observe the same near-wall cells that drive collision/stall rewards.
+    The old five-column default remains available for legacy checkpoints.
+
+    Isaac Lab observation terms are tensors shaped ``(num_envs, term_dim)``;
+    preprocessing must preserve that contract.
+    Source: https://isaac-sim.github.io/IsaacLab/v2.3.0/_modules/isaaclab/managers/manager_term_cfg.html#ObservationTermCfg
+    """
+    scan_end = scan_start + _HEIGHT_SCAN_DIM
+    if obs.shape[-1] < scan_end:
+        raise ValueError(
+            f"Observation dim {obs.shape[-1]} is too small for height_scan "
+            f"slice [{scan_start}:{scan_end}]."
+        )
+
+    near_cols = int(near_cols)
+    if not 0 <= near_cols <= _HEIGHT_SCAN_COLS:
+        raise ValueError(
+            f"near_cols must be in [0, {_HEIGHT_SCAN_COLS}], got {near_cols}."
+        )
+
+    masked_obs = obs.clone()
+    scan = masked_obs[..., scan_start:scan_end].reshape(
+        *masked_obs.shape[:-1], _HEIGHT_SCAN_ROWS, _HEIGHT_SCAN_COLS
+    )
+    if near_cols:
+        scan[..., :, :near_cols] = 0.0
+    return masked_obs
+
+
+def zero_track_teacher_height_scan(
+    obs: torch.Tensor, scan_start: int
+) -> torch.Tensor:
+    """Match the privileged scan mask used to train Track Teacher 8605."""
+    masked_obs = zero_near_height_scan(obs, scan_start)
+    scan_end = scan_start + _HEIGHT_SCAN_DIM
+    scan = masked_obs[..., scan_start:scan_end].reshape(
+        *masked_obs.shape[:-1], _HEIGHT_SCAN_ROWS, _HEIGHT_SCAN_COLS
+    )
+    scan[..., :_TEACHER_SIDE_ROWS, :] = 0.0
+    scan[..., -_TEACHER_SIDE_ROWS:, :] = 0.0
+    return masked_obs
+
+
+def depth_camera_image(env, apply_training_augmentation: bool = True) -> torch.Tensor:
     """从 TiledCamera 读取 flatten 归一化深度图，并施加 sim2real 增强。
 
     对应 `velocity_env_cfg.py :: DepthImageCfg` 里 `mdp.depth_camera_image` 调用的
@@ -67,7 +125,7 @@ def depth_camera_image(env) -> torch.Tensor:
     depth[out_of_range] = 0.0
 
     N, H, W = depth.shape
-    training = getattr(env, "_is_training", True)
+    training = getattr(env, "_is_training", True) and apply_training_augmentation
 
     if training:
         # --- Pixel dropout: 随机置零像素，模拟缺失深度 ---

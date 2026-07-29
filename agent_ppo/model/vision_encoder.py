@@ -174,16 +174,12 @@ class VisionEncoder(nn.Module):
         dones: torch.Tensor = None,
         hidden_state: Tuple[torch.Tensor, torch.Tensor] = None,
     ):
-        """Encode a replayed trajectory without touching the live hidden state.
+        """Replay a trajectory through the LSTM without changing live state.
 
-        Args:
-            depth_images: [B, T, H, W, C] or [B, T, C, H, W].
-            proprio: [B, T, proprio_dim].
-            dones: [B, T], where dones[:, t] resets state before t + 1.
-            hidden_state: optional truncated-BPTT state from the previous chunk.
-
-        Returns:
-            L2-normalized latents [B, T, output_dim] and detached final state.
+        ``dones[:, t]`` resets the recurrent state before frame ``t + 1``.
+        The returned hidden state is detached so callers can use truncated BPTT.
+        PyTorch LSTM state/sequence contract:
+        https://docs.pytorch.org/docs/2.12/generated/torch.nn.LSTM.html
         """
         if depth_images.ndim != 5 or proprio.ndim != 3:
             raise ValueError(
@@ -232,15 +228,13 @@ class VisionEncoder(nn.Module):
                 keep = (~dones[:, step - 1].bool()).to(h.dtype).view(1, -1, 1)
                 h = h * keep
                 c = c * keep
-
             cnn_features = self.cnn(depth_images[:, step])
             rnn_input = torch.cat([cnn_features, proprio[:, step]], dim=-1)
             rnn_output, (h, c) = self.rnn(rnn_input.unsqueeze(1), (h, c))
             outputs.append(self.rnn_output_layer(rnn_output[:, 0]))
 
         features = F.normalize(torch.stack(outputs, dim=1), p=2.0, dim=-1)
-        final_state = (h.detach(), c.detach())
-        return features, final_state
+        return features, (h.detach(), c.detach())
 
     def get_output_dim(self) -> int:
         return self.rnn_output_dim

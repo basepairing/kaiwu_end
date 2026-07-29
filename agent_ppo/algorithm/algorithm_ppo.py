@@ -120,17 +120,6 @@ class AlgorithmPPO:
         max_std_cfg = getattr(Config.CURRENT, "max_normalized_std", None)
         self.min_std = torch.tensor(min_std_cfg, device=device) if min_std_cfg is not None else None
         self.max_std = torch.tensor(max_std_cfg, device=device) if max_std_cfg is not None else None
-        self.action_anchor_ema = float(getattr(Config.CURRENT, "action_anchor_ema", 0.0))
-        self.action_anchor_ema_max = float(
-            getattr(Config.CURRENT, "action_anchor_ema_max", self.action_anchor_ema)
-        )
-        self.soft_reference_kl = float(getattr(Config.CURRENT, "soft_reference_kl", 0.0))
-        self.reference_kl_anchor_gain = float(
-            getattr(Config.CURRENT, "reference_kl_anchor_gain", 0.0)
-        )
-        self.reference_kl_coef = float(getattr(Config.CURRENT, "reference_kl_coef", 0.0))
-        self.hard_reference_kl = float(getattr(Config.CURRENT, "hard_reference_kl", 0.0))
-        self.target_update_kl = float(getattr(Config.CURRENT, "target_update_kl", 0.0))
 
         # Training state
         # 训练状态
@@ -140,18 +129,6 @@ class AlgorithmPPO:
         # Storage (to be initialized)
         # 存储（待初始化）
         self.storage = None
-        self.reference_actor_critic = None
-        self.action_anchor_coef = 0.0
-        self.last_reference_anchor_alpha = 0.0
-
-    def set_reference_policy(self, reference_model: nn.Module, action_anchor_coef: float = 0.0):
-        """Freeze the preloaded policy and use it as a cumulative-drift anchor."""
-        self.reference_actor_critic = reference_model
-        self.action_anchor_coef = float(action_anchor_coef)
-        if self.reference_actor_critic is not None:
-            self.reference_actor_critic.eval()
-            for param in self.reference_actor_critic.parameters():
-                param.requires_grad_(False)
 
     def init_storage(
         self,
@@ -253,10 +230,6 @@ class AlgorithmPPO:
         mean_value_loss = 0
         mean_surrogate_loss = 0
         mean_entropy_loss = 0
-        mean_action_anchor_loss = 0
-        mean_reference_kl = 0
-        mean_update_kl = 0
-        num_updates = 0
 
         # Get mini-batch generator
         # 获取mini-batch生成器
@@ -322,17 +295,6 @@ class AlgorithmPPO:
             mu_batch = self.actor_critic.action_mean
             sigma_batch = self.actor_critic.action_std
 
-            update_kl = self._gaussian_kl(
-                old_mu_batch.detach(), old_sigma_batch.detach(), mu_batch, sigma_batch
-            ).mean()
-            if self.target_update_kl > 0.0 and update_kl > 1.5 * self.target_update_kl:
-                if self.logger:
-                    self.logger.warning(
-                        f"[PPO] update KL guard stopped remaining mini-batches: "
-                        f"kl={update_kl.item():.6f}, target={self.target_update_kl:.6f}"
-                    )
-                break
-
             # Adaptive learning rate
             # 自适应学习率
             self._update_learning_rate(mu_batch, sigma_batch, old_mu_batch, old_sigma_batch)
@@ -343,25 +305,10 @@ class AlgorithmPPO:
                 actions_log_prob_batch, old_actions_log_prob_batch, advantages_batch
             )
             value_loss = self._compute_value_loss(value_batch, returns_batch, target_values_batch)
-            action_anchor_loss = self._compute_action_anchor_loss(obs_batch, mu_batch)
-            reference_kl = self._compute_reference_kl(obs_batch, mu_batch, sigma_batch)
-            if self.hard_reference_kl > 0.0 and reference_kl > self.hard_reference_kl:
-                if self.logger:
-                    self.logger.warning(
-                        f"[PPO] reference KL hard guard skipped mini-batch: "
-                        f"kl={reference_kl.item():.6f}, hard={self.hard_reference_kl:.6f}"
-                    )
-                continue
 
             # Combine losses
             # 组合损失
-            loss = (
-                surrogate_loss
-                + self.value_loss_coef * value_loss
-                - self.entropy_coef * entropy_batch.mean()
-                + self.action_anchor_coef * action_anchor_loss
-                + self.reference_kl_coef * reference_kl
-            )
+            loss = surrogate_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_batch.mean()
 
             # NaN/Inf guard: skip this mini-batch update entirely if loss is invalid
             # NaN/Inf 防护：如果 loss 非法则跳过此 mini-batch 更新，避免坏梯度写入参数
@@ -398,7 +345,6 @@ class AlgorithmPPO:
 
             nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
             self.optimizer.step()
-            self._blend_actor_towards_reference(reference_kl)
 
             # Clamp action std: replace NaN/Inf, then enforce configured bounds.
             # 清洗并夹住 std：替换 NaN/Inf，然后限制到配置的上下限。
@@ -422,112 +368,23 @@ class AlgorithmPPO:
             sl = surrogate_loss.item()
             vl = value_loss.item()
             el = entropy_batch.mean().item()
-            al = action_anchor_loss.item()
             mean_surrogate_loss += sl if not (sl != sl) else 0.0
             mean_value_loss += vl if not (vl != vl) else 0.0
             mean_entropy_loss += el if not (el != el) else 0.0
-            mean_action_anchor_loss += al if not (al != al) else 0.0
-            mean_reference_kl += reference_kl.item() if torch.isfinite(reference_kl) else 0.0
-            mean_update_kl += update_kl.item() if torch.isfinite(update_kl) else 0.0
-            num_updates += 1
 
         # Average losses
         # 平均损失
-        num_updates = max(1, num_updates)
+        num_updates = self.num_learning_epochs * self.num_mini_batches
         mean_value_loss /= num_updates
         mean_surrogate_loss /= num_updates
         mean_entropy_loss /= num_updates
-        mean_action_anchor_loss /= num_updates
-        mean_reference_kl /= num_updates
-        mean_update_kl /= num_updates
 
         # Report metrics
         # 上报指标
-        self._report_training_metrics(
-            mean_surrogate_loss,
-            mean_value_loss,
-            mean_entropy_loss,
-            mean_action_anchor_loss,
-            mean_reference_kl,
-            mean_update_kl,
-        )
+        self._report_training_metrics(mean_surrogate_loss, mean_value_loss, mean_entropy_loss)
 
         self.train_step += 1
         return mean_surrogate_loss, mean_value_loss, mean_entropy_loss
-
-    def _compute_action_anchor_loss(
-        self,
-        obs_batch: torch.Tensor,
-        mu_batch: torch.Tensor,
-    ) -> torch.Tensor:
-        if self.reference_actor_critic is None or self.action_anchor_coef <= 0.0:
-            return mu_batch.new_tensor(0.0)
-
-        with torch.no_grad():
-            ref_mu = self.reference_actor_critic.act_inference(obs_batch)
-        return torch.mean(torch.square(mu_batch - ref_mu.detach()))
-
-    @staticmethod
-    def _gaussian_kl(old_mu, old_sigma, new_mu, new_sigma):
-        """Per-sample diagonal Gaussian KL, averaged across action dimensions."""
-        old_sigma = torch.clamp(old_sigma, min=1.0e-5)
-        new_sigma = torch.clamp(new_sigma, min=1.0e-5)
-        kl = (
-            torch.log(new_sigma / old_sigma)
-            + (torch.square(old_sigma) + torch.square(old_mu - new_mu))
-            / (2.0 * torch.square(new_sigma))
-            - 0.5
-        )
-        return kl.mean(dim=-1)
-
-    def _compute_reference_kl(self, obs_batch, mu_batch, sigma_batch):
-        if self.reference_actor_critic is None or self.reference_kl_coef <= 0.0:
-            return mu_batch.new_tensor(0.0)
-        with torch.no_grad():
-            ref_mu = self.reference_actor_critic.act_inference(obs_batch)
-            ref_sigma = getattr(self.reference_actor_critic, "std", None)
-            if ref_sigma is None:
-                return mu_batch.new_tensor(0.0)
-            while ref_sigma.dim() < ref_mu.dim():
-                ref_sigma = ref_sigma.unsqueeze(0)
-            ref_sigma = ref_sigma.expand_as(ref_mu)
-        return self._gaussian_kl(ref_mu.detach(), ref_sigma.detach(), mu_batch, sigma_batch).mean()
-
-    def _blend_actor_towards_reference(self, reference_kl=None):
-        if self.reference_actor_critic is None or self.action_anchor_ema <= 0.0:
-            self.last_reference_anchor_alpha = 0.0
-            return
-
-        alpha = min(max(self.action_anchor_ema, 0.0), 1.0)
-        # A fixed EMA is sufficient near the reference policy, but it allows a
-        # small systematic update to accumulate indefinitely.  Once policy KL
-        # crosses the soft threshold, smoothly strengthen the pullback before
-        # the hard guard has to discard whole mini-batches.
-        if reference_kl is not None and self.soft_reference_kl > 0.0:
-            kl_value = float(reference_kl.detach().item())
-            hard = max(self.hard_reference_kl, self.soft_reference_kl + 1.0e-8)
-            drift_ratio = min(
-                max((kl_value - self.soft_reference_kl) / (hard - self.soft_reference_kl), 0.0),
-                1.0,
-            )
-            alpha *= 1.0 + self.reference_kl_anchor_gain * drift_ratio
-        alpha = min(alpha, max(self.action_anchor_ema_max, self.action_anchor_ema))
-        self.last_reference_anchor_alpha = alpha
-
-        ref_state = self.reference_actor_critic.state_dict()
-        with torch.no_grad():
-            for name, param in self.actor_critic.named_parameters():
-                if name not in ref_state:
-                    continue
-                if not (
-                    name.startswith("actor.")
-                    or name.startswith("actor_encoder.")
-                    or name in ("std", "log_std")
-                ):
-                    continue
-                param.data.mul_(1.0 - alpha).add_(
-                    ref_state[name].to(param.device), alpha=alpha
-                )
 
     def _update_learning_rate(
         self,
@@ -611,9 +468,6 @@ class AlgorithmPPO:
         mean_surrogate_loss: float,
         mean_value_loss: float,
         mean_entropy_loss: float,
-        mean_action_anchor_loss: float = 0.0,
-        mean_reference_kl: float = 0.0,
-        mean_update_kl: float = 0.0,
     ):
         """
         Report training metrics to monitor
@@ -625,17 +479,7 @@ class AlgorithmPPO:
                 "policy_loss": mean_surrogate_loss,
                 "value_loss": mean_value_loss,
                 "entropy_loss": mean_entropy_loss,
-                "action_anchor_loss": mean_action_anchor_loss,
-                "reference_policy_kl": mean_reference_kl,
-                "ppo_update_kl": mean_update_kl,
-                "reference_anchor_alpha": self.last_reference_anchor_alpha,
-                "total_loss": (
-                    mean_surrogate_loss
-                    + mean_value_loss
-                    + mean_entropy_loss
-                    + self.action_anchor_coef * mean_action_anchor_loss
-                    + self.reference_kl_coef * mean_reference_kl
-                ),
+                "total_loss": mean_surrogate_loss + mean_value_loss + mean_entropy_loss,
                 "learning_rate": self.learning_rate,
             }
             if self.monitor:

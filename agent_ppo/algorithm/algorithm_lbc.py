@@ -51,8 +51,17 @@ class AlgorithmLBC:
         max_grad_norm: float = 1.0,
         proprio_dim: int = 45,
         scan_dim: int = 256,
-        goal_dim: int = 0,
+        num_goal_obs: int = 0,
         depth_shape: Tuple[int, int, int] = (180, 320, 1),
+        action_consistency_weight: float = 0.0,
+        latent_cosine_weight: float = 0.0,
+        temporal_consistency_weight: float = 0.0,
+        action_bound_weight: float = 0.0,
+        action_slew_weight: float = 0.0,
+        action_soft_limit: float = 2.5,
+        hard_sample_weight: float = 0.0,
+        latent_temperature: float = 1.5,
+        action_temperature: float = 1.25,
     ):
         self.device = device
         self.mode = "loco"
@@ -61,8 +70,29 @@ class AlgorithmLBC:
         self.learning_rate = learning_rate
         self.proprio_dim = proprio_dim
         self.scan_dim = scan_dim
-        self.goal_dim = goal_dim
+        self.num_goal_obs = num_goal_obs
         self.depth_shape = depth_shape  # (H, W, C)
+        self.action_consistency_weight = float(action_consistency_weight)
+        self.latent_cosine_weight = float(latent_cosine_weight)
+        self.temporal_consistency_weight = float(temporal_consistency_weight)
+        self.action_bound_weight = float(action_bound_weight)
+        self.action_slew_weight = float(action_slew_weight)
+        self.action_soft_limit = float(action_soft_limit)
+        self.hard_sample_weight = float(hard_sample_weight)
+        # 连续动作/latent 蒸馏没有分类 softmax logits，不能直接套 KL 温度。
+        # 这里的 temperature 只软化 loss 梯度：目标最优点仍是 teacher latent/action，
+        # 但 teacher 在楼梯/避障处的尖锐输出不会用 MSE 把学生拉得过猛。
+        self.latent_temperature = max(0.25, float(latent_temperature))
+        self.action_temperature = max(0.25, float(action_temperature))
+        self.student_checkpoint_loaded = False
+        self._prev_teacher_latent = None
+        self._prev_student_latent = None
+        self._prev_teacher_actions = None
+        self._prev_student_actions = None
+        self._prev_temporal_valid = None
+        self.command_dropout_probability = 0.0
+        self.last_action_dropout_probability = 0.0
+        self.student_input_dropout_scale = 1.0
 
         # Student: vision encoder (trainable)
         self.vision_encoder = vision_encoder.to(device)
@@ -80,19 +110,6 @@ class AlgorithmLBC:
         # Training state
         self.current_iteration = 0
         self.total_steps = 0
-        self.student_checkpoint_loaded = False
-        self.action_consistency_weight = 0.0
-        self.latent_cosine_weight = 0.0
-        self.temporal_consistency_weight = 0.0
-        self.action_bound_weight = 0.0
-        self.action_slew_weight = 0.0
-        self.action_soft_limit = 2.7
-        self.hard_sample_weight = 0.0
-        self._previous_teacher_latent = None
-        self._previous_student_latent = None
-        self._previous_teacher_action = None
-        self._previous_student_action = None
-        self._temporal_valid = None
 
         # Logging buffers
         self.mse_buffer = deque(maxlen=100)
@@ -106,13 +123,6 @@ class AlgorithmLBC:
             for p in module.parameters():
                 p.requires_grad = False
 
-    def configure_temporal_consistency(self, weight: float) -> None:
-        """Configure delta-latent matching used for recurrent drift control."""
-        self.temporal_consistency_weight = max(0.0, float(weight))
-        self._previous_teacher_latent = None
-        self._previous_student_latent = None
-        self._temporal_valid = None
-
     def configure_distillation_losses(
         self,
         action_weight: float = 0.0,
@@ -120,26 +130,144 @@ class AlgorithmLBC:
         temporal_weight: float = 0.0,
         action_bound_weight: float = 0.0,
         action_slew_weight: float = 0.0,
-        action_soft_limit: float = 2.7,
+        action_soft_limit: float = 2.5,
         hard_sample_weight: float = 0.0,
+        latent_temperature: float = 1.5,
+        action_temperature: float = 1.25,
     ) -> None:
-        """Configure latent, action and temporal teacher-student supervision."""
+        """Configure extra Track-LBC losses from TOML at workflow startup."""
         self.action_consistency_weight = max(0.0, float(action_weight))
         self.latent_cosine_weight = max(0.0, float(cosine_weight))
+        self.temporal_consistency_weight = max(0.0, float(temporal_weight))
         self.action_bound_weight = max(0.0, float(action_bound_weight))
         self.action_slew_weight = max(0.0, float(action_slew_weight))
         self.action_soft_limit = max(0.5, float(action_soft_limit))
         self.hard_sample_weight = max(0.0, float(hard_sample_weight))
-        self._previous_teacher_action = None
-        self._previous_student_action = None
-        self.configure_temporal_consistency(temporal_weight)
+        self.latent_temperature = max(0.25, float(latent_temperature))
+        self.action_temperature = max(0.25, float(action_temperature))
+        self._prev_teacher_latent = None
+        self._prev_student_latent = None
+        self._prev_teacher_actions = None
+        self._prev_student_actions = None
+        self._prev_temporal_valid = None
 
-    def _weighted_action_mse(self, student_actions, teacher_actions):
-        """Focus imitation on large teacher motions used on stairs/recovery."""
-        error = (student_actions - teacher_actions).pow(2).mean(dim=-1)
+    def configure_student_input_dropout(
+        self,
+        command_probability: float = 0.0,
+        last_action_probability: float = 0.0,
+    ) -> None:
+        """Mask shortcut-prone proprio fields only on the student's encoder path."""
+        self.command_dropout_probability = min(
+            1.0, max(0.0, float(command_probability))
+        )
+        self.last_action_dropout_probability = min(
+            1.0, max(0.0, float(last_action_probability))
+        )
+
+    def set_student_input_dropout_scale(self, scale: float) -> None:
+        """Ramp shortcut dropout with the sensor curriculum."""
+        self.student_input_dropout_scale = min(1.0, max(0.0, float(scale)))
+
+    def _student_encoder_proprio(self, proprio: torch.Tensor) -> torch.Tensor:
+        """Return student-only proprio with per-environment command/history masks."""
+        scale = self.student_input_dropout_scale
+        command_probability = self.command_dropout_probability * scale
+        action_probability = self.last_action_dropout_probability * scale
+        if (command_probability <= 0.0 or self.proprio_dim < 9) and (
+            action_probability <= 0.0 or self.proprio_dim < 45
+        ):
+            return proprio
+
+        masked = proprio.clone()
+        batch = proprio.shape[0]
+        if command_probability > 0.0 and self.proprio_dim >= 9:
+            drop = torch.rand(batch, 1, device=proprio.device) < command_probability
+            masked[:, 6:9] = torch.where(
+                drop, torch.zeros_like(masked[:, 6:9]), masked[:, 6:9]
+            )
+        if action_probability > 0.0 and self.proprio_dim >= 45:
+            drop = torch.rand(batch, 1, device=proprio.device) < action_probability
+            masked[:, 33:45] = torch.where(
+                drop, torch.zeros_like(masked[:, 33:45]), masked[:, 33:45]
+            )
+        return masked
+
+    def _reduce_weighted(self, values: torch.Tensor, weights: torch.Tensor | None):
+        """Reduce per-sample losses, optionally emphasizing stair/high-edge states."""
+        if weights is None:
+            return values.mean()
+        weights = weights.to(device=values.device, dtype=values.dtype).detach()
+        return (values * weights).sum() / weights.sum().clamp_min(1.0)
+
+    def _terrain_sample_weights(self, obs: Dict[str, torch.Tensor]):
+        """Build per-sample weights from clean teacher height_scan."""
+        height_scan = obs.get("height_scan")
+        empty = {
+            "stair_weight_mean": 0.0,
+            "stair_weight_max": 1.0,
+            "stair_edge_strength": 0.0,
+        }
+        if height_scan is None or height_scan.ndim != 2 or height_scan.shape[-1] != self.scan_dim:
+            return None, empty
+        side = int(self.scan_dim ** 0.5)
+        if side * side != self.scan_dim:
+            return None, empty
+        grid = height_scan.view(height_scan.shape[0], side, side)
+        front_cols = max(2, side // 2)
+        row0 = max(0, side // 4)
+        row1 = min(side, side - side // 4)
+        sector = grid[:, row0:row1, :front_cols]
+        dx = (sector[:, :, 1:] - sector[:, :, :-1]).abs().reshape(height_scan.shape[0], -1)
+        dy = (sector[:, 1:, :] - sector[:, :-1, :]).abs().reshape(height_scan.shape[0], -1)
+        edges = torch.cat((dx, dy), dim=1)
+        if edges.shape[1] == 0:
+            return None, empty
+        edge_strength = torch.quantile(edges, 0.90, dim=1)
+        stair_signal = torch.clamp((edge_strength - 0.045) / 0.13, 0.0, 1.0)
+        # Terrain is a weak prior only.  The old fixed 5x stair multiplier made
+        # flat gait regress; dynamic teacher/student disagreement below selects
+        # hard recovery frames without turning every stair frame into a winner.
+        terrain_weight = min(0.25, self.hard_sample_weight)
+        weights = 1.0 + terrain_weight * stair_signal
+        return weights, {
+            "stair_weight_mean": weights.mean().item(),
+            "stair_weight_max": weights.max().item(),
+            "stair_edge_strength": edge_strength.mean().item(),
+        }
+
+    def _hard_sample_weights(self, student_actions, teacher_actions):
+        """Mine bounded hard examples from action demand and current disagreement."""
+        if self.hard_sample_weight <= 0.0:
+            return torch.ones(
+                teacher_actions.shape[0],
+                device=teacher_actions.device,
+                dtype=teacher_actions.dtype,
+            )
         demand = teacher_actions.detach().abs().amax(dim=-1)
-        hard = torch.clamp((demand - 0.8) / 1.2, 0.0, 1.0)
-        weights = 1.0 + self.hard_sample_weight * hard
+        demand_signal = torch.clamp((demand - 0.8) / 1.2, 0.0, 1.0)
+        disagreement = (student_actions.detach() - teacher_actions.detach()).abs().mean(dim=-1)
+        disagreement_signal = torch.clamp(disagreement / 0.75, 0.0, 1.0)
+        hard_signal = torch.maximum(demand_signal, disagreement_signal)
+        return 1.0 + self.hard_sample_weight * hard_signal
+
+    def _weighted_action_mse(self, student_actions, teacher_actions, sample_weights=None):
+        """Up-weight high-amplitude teacher actions and stair/high-edge frames."""
+        beta = max(self.action_temperature, 1.0e-6)
+        error = F.smooth_l1_loss(
+            student_actions,
+            teacher_actions,
+            beta=beta,
+            reduction="none",
+        ).mean(dim=-1)
+        if sample_weights is None:
+            weights = self._hard_sample_weights(student_actions, teacher_actions)
+        else:
+            # ``sample_weights`` already contains the hard-example term (and
+            # optionally the weak terrain term). Multiplying hard weights here
+            # again would square them and overfit stairs/recovery frames.
+            weights = sample_weights.to(
+                device=error.device, dtype=error.dtype
+            ).detach()
         return (error * weights).sum() / weights.sum().clamp_min(1.0)
 
     def _action_bound_loss(self, student_actions):
@@ -150,70 +278,71 @@ class AlgorithmLBC:
         """将 flat tensor obs 切分为 dict；dict 则直接返回。
 
         Training layout:
-            [ proprio | height_scan | optional UWB goal | depth ]
-        Deployment layout (real robot has no height_scan):
-            [ proprio | optional UWB goal | depth ]
+            [ proprio | height_scan | optional goal | depth(H*W*C) ]
+        Deployment layout:
+            [ proprio | optional goal | depth(H*W*C) ]
         """
         if isinstance(obs, dict):
-            if self.goal_dim > 0 and "goal" not in obs:
-                raise KeyError("Track LBC observation is missing UWB goal features")
+            if self.num_goal_obs > 0 and "goal" not in obs:
+                raise KeyError("Track LBC observation is missing goal features")
             return obs
 
-        H, W, C = self.depth_shape
         if obs.ndim != 2:
-            got = tuple(obs.shape)
-            raise ValueError(
-                f"LBC observation must be a 2-D tensor, got {got}"
-            )
+            raise ValueError(f"LBC observation must be 2-D, got {tuple(obs.shape)}")
 
-        p_end = self.proprio_dim
+        H, W, C = self.depth_shape
         depth_dim = H * W * C
-        train_dim = self.proprio_dim + self.scan_dim + self.goal_dim + depth_dim
-        deploy_dim = self.proprio_dim + self.goal_dim + depth_dim
-        got_dim = obs.shape[1]
+        train_dim = self.proprio_dim + self.scan_dim + self.num_goal_obs + depth_dim
+        deploy_dim = self.proprio_dim + self.num_goal_obs + depth_dim
+        got_dim = obs.shape[-1]
 
+        proprio = obs[:, : self.proprio_dim]
         if got_dim == train_dim:
-            s_end = p_end + self.scan_dim
-            g_end = s_end + self.goal_dim
-            height_scan = obs[:, p_end:s_end]
+            scan_start = self.proprio_dim
+            scan_end = scan_start + self.scan_dim
+            goal_start = scan_end
+            height_scan = obs[:, scan_start:scan_end]
         elif got_dim == deploy_dim:
-            s_end = p_end
-            g_end = s_end + self.goal_dim
+            goal_start = self.proprio_dim
             height_scan = None
         else:
             raise ValueError(
-                f"LBC observation shape mismatch: expected [B, {train_dim}] "
-                f"during distillation or [B, {deploy_dim}] on the real robot "
+                f"LBC obs dim mismatch: expected {train_dim} during training or "
+                f"{deploy_dim} on deployment, got {got_dim} "
                 f"(proprio={self.proprio_dim}, scan={self.scan_dim}, "
-                f"goal={self.goal_dim}, depth={H}x{W}x{C}), got {tuple(obs.shape)}"
+                f"goal={self.num_goal_obs}, depth={depth_dim})."
             )
 
-        proprio = obs[:, :p_end]
-        goal = obs[:, s_end:g_end]
-        depth_image = obs[:, g_end:].reshape(-1, H, W, C)
-        return {
+        goal_end = goal_start + self.num_goal_obs
+        goal = obs[:, goal_start:goal_end] if self.num_goal_obs > 0 else None
+        depth_flat = obs[:, goal_end:]
+        depth_image = depth_flat.reshape(-1, H, W, C)
+        out = {
             "proprio": proprio,
             "height_scan": height_scan,
-            "goal": goal,
             "depth_image": depth_image,
         }
+        if goal is not None:
+            out["goal"] = goal
+        return out
 
     @staticmethod
     def _require_height_scan(obs):
         height_scan = obs.get("height_scan")
         if height_scan is None:
             raise ValueError(
-                "height_scan is required for teacher supervision during LBC "
+                "height_scan is required for LBC teacher supervision during "
                 "training, but is intentionally absent in real-robot inference"
             )
         return height_scan
 
-    def _build_actor_input(self, proprio, latent, goal):
-        parts = [proprio, latent]
-        if self.goal_dim > 0:
-            if goal is None or goal.shape[-1] != self.goal_dim:
+    def _actor_input(self, obs: Dict[str, torch.Tensor], latent: torch.Tensor) -> torch.Tensor:
+        parts = [obs["proprio"], latent]
+        if self.num_goal_obs > 0:
+            goal = obs.get("goal")
+            if goal is None or goal.shape[-1] != self.num_goal_obs:
                 raise ValueError(
-                    f"Expected goal features with dim={self.goal_dim}, got "
+                    f"Expected goal dim={self.num_goal_obs}, got "
                     f"{None if goal is None else tuple(goal.shape)}"
                 )
             parts.append(goal)
@@ -234,12 +363,7 @@ class AlgorithmLBC:
         with torch.no_grad():
             # Teacher encoder: height_scan → latent
             teacher_latent = self.teacher_encoder(self._require_height_scan(obs))
-            # Concatenate proprio + latent
-            policy_input = self._build_actor_input(
-                obs["proprio"], teacher_latent, obs.get("goal")
-            )
-            # Actor generates actions
-            actions = self.teacher_actor(policy_input)
+            actions = self.teacher_actor(self._actor_input(obs, teacher_latent))
         return actions
 
     def act_student(self, obs) -> torch.Tensor:
@@ -251,52 +375,17 @@ class AlgorithmLBC:
         with torch.no_grad():
             student_latent = self.vision_encoder(
                 depth_image=obs["depth_image"],
-                proprio=obs["proprio"],
+                proprio=self._student_encoder_proprio(obs["proprio"]),
                 masks=None,
             )
-            policy_input = self._build_actor_input(
-                obs["proprio"], student_latent, obs.get("goal")
-            )
-            actions = self.teacher_actor(policy_input)
+            actions = self.teacher_actor(self._actor_input(obs, student_latent))
         return actions
-
-    def evaluate_student_step(self, obs):
-        """Run one stateful student forward and return action plus metrics.
-
-        Keeping action generation and metric calculation in one call is
-        important for the LSTM: forwarding the same frame twice would advance
-        its hidden state twice and make closed-loop evaluation inaccurate.
-        """
-        with torch.no_grad():
-            obs_parts = self._split_obs(obs)
-            loss_dict = self.compute_latent_loss(obs_parts)
-            teacher_latent = loss_dict["teacher_latent"]
-            student_latent = loss_dict["student_latent"]
-            actor_input = self._build_actor_input(
-                obs_parts["proprio"], student_latent, obs_parts.get("goal")
-            )
-            actions = self.teacher_actor(actor_input)
-            return actions, {
-                "total_loss": loss_dict["loss"].item(),
-                "mse_loss": loss_dict["mse_loss"].item(),
-                "l2_distance": loss_dict["l2_distance"].item(),
-                "action_mse_loss": loss_dict["action_mse_loss"].item(),
-                "cosine_loss": loss_dict["cosine_loss"].item(),
-                "temporal_loss": loss_dict["temporal_loss"].item(),
-                "action_bound_loss": loss_dict["action_bound_loss"].item(),
-                "action_slew_loss": loss_dict["action_slew_loss"].item(),
-                "grad_norm": 0.0,
-                "cos_sim": F.cosine_similarity(
-                    student_latent, teacher_latent, dim=-1
-                ).mean().item(),
-                "student_std": student_latent.std(dim=0).mean().item(),
-                "teacher_std": teacher_latent.std(dim=0).mean().item(),
-            }
 
     def compute_latent_loss(
         self,
         obs,
         masks: torch.Tensor = None,
+        teacher_obs=None,
     ) -> Dict[str, Any]:
         """Compute latent feature distillation loss.
         计算潜在特征蒸馏损失。
@@ -316,120 +405,162 @@ class AlgorithmLBC:
                 - "teacher_latent" / "student_latent": 用于调试
         """
         obs = self._split_obs(obs)
+        teacher_obs = self._split_obs(teacher_obs) if teacher_obs is not None else obs
 
-        # Teacher forward (frozen)
+        # Teacher forward (frozen).  Teacher target stays clean; augmentation is
+        # only for the student-visible input, otherwise Track goal/command noise
+        # can move teacher_actor labels and create inconsistent supervision.
         with torch.no_grad():
-            teacher_latent = self.teacher_encoder(self._require_height_scan(obs))
+            teacher_latent = self.teacher_encoder(self._require_height_scan(teacher_obs))
+            teacher_actions = self.teacher_actor(self._actor_input(teacher_obs, teacher_latent))
 
         # Student forward (trainable) — LSTM 吃 cnn_feat+proprio
         student_latent = self.vision_encoder(
             depth_image=obs["depth_image"],
-            proprio=obs["proprio"],
+            proprio=self._student_encoder_proprio(obs["proprio"]),
             masks=masks,
         )
 
-        # MSE loss
+        student_actions = self.teacher_actor(self._actor_input(obs, student_latent))
+        student_actions_for_loss = self.teacher_actor(self._actor_input(teacher_obs, student_latent))
+        terrain_weights, terrain_weight_metrics = self._terrain_sample_weights(teacher_obs)
+        hard_weights = self._hard_sample_weights(
+            student_actions_for_loss, teacher_actions
+        )
+        sample_weights = hard_weights
+        if terrain_weights is not None:
+            sample_weights = sample_weights * terrain_weights
+
+        # Latent loss
         # 不用默认的 reduction='mean'（会同时按 batch 和 dim 取均值，
         # 导致 loss 数值被 latent_dim 稀释 32 倍，难以观察）。
-        # 改为：先在 dim 维 sum，再在 batch 维 mean，等价于"逐样本平方距离的均值"。
+        # mse_loss 仍然保留做监控；真正反传用 tempered_latent_loss。
+        # latent_temperature 使用 SmoothL1 beta 软化梯度，目标最优点不变：
+        # T≈1.0 追老师更硬；T=1.5 适合 1500 轮 Track 老师，兼顾楼梯/避障尖锐动作和学生稳定性。
         per_sample_sq = (student_latent - teacher_latent).pow(2).sum(dim=-1)  # [B]
-        mse_loss = per_sample_sq.mean()
-
-        # L2 distance (for monitoring)
-        with torch.no_grad():
-            l2_distance = per_sample_sq.sqrt().mean()
-
-        # Directly match the final joint actions. The actor is frozen, but the
-        # student branch keeps gradients with respect to its latent input.
-        teacher_actor_input = self._build_actor_input(
-            obs["proprio"], teacher_latent, obs.get("goal")
+        mse_loss = self._reduce_weighted(per_sample_sq, sample_weights)
+        tempered_latent_per_sample = F.smooth_l1_loss(
+            student_latent,
+            teacher_latent,
+            beta=max(self.latent_temperature, 1.0e-6),
+            reduction="none",
+        ).sum(dim=-1)
+        tempered_latent_loss = self._reduce_weighted(tempered_latent_per_sample, sample_weights)
+        cosine_per_sample = 1.0 - F.cosine_similarity(
+            student_latent, teacher_latent, dim=-1
         )
-        student_actor_input = self._build_actor_input(
-            obs["proprio"], student_latent, obs.get("goal")
+        cosine_loss = self._reduce_weighted(cosine_per_sample, sample_weights)
+        action_consistency_loss = self._weighted_action_mse(
+            student_actions_for_loss, teacher_actions, sample_weights=sample_weights
         )
-        with torch.no_grad():
-            teacher_actions = self.teacher_actor(teacher_actor_input)
-        student_actions = self.teacher_actor(student_actor_input)
-        action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
         action_bound_loss = self._action_bound_loss(student_actions)
-        cosine_loss = (
-            1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
-        ).mean()
 
-        temporal_loss = student_latent.new_zeros(())
-        action_slew_loss = student_latent.new_zeros(())
+        zero = student_latent.sum() * 0.0
+        temporal_consistency_loss = zero
+        action_slew_loss = zero
         if (
-            (self.temporal_consistency_weight > 0.0 or self.action_slew_weight > 0.0)
-            and self._previous_teacher_latent is not None
-            and self._previous_student_latent is not None
-            and self._temporal_valid is not None
+            self._prev_teacher_latent is not None
+            and self._prev_student_latent is not None
+            and self._prev_teacher_actions is not None
+            and self._prev_student_actions is not None
+            and self._prev_temporal_valid is not None
+            and self._prev_teacher_latent.shape == teacher_latent.shape
+            and self._prev_student_latent.shape == student_latent.shape
+            and self._prev_teacher_actions.shape == teacher_actions.shape
+            and self._prev_student_actions.shape == student_actions_for_loss.shape
         ):
-            valid = self._temporal_valid
+            valid = self._prev_temporal_valid
+            if masks is not None:
+                valid = valid & masks.to(device=valid.device, dtype=torch.bool)
             if valid.any():
-                teacher_delta = teacher_latent - self._previous_teacher_latent
-                student_delta = student_latent - self._previous_student_latent
-                temporal_per_sample = (student_delta - teacher_delta).pow(2).sum(dim=-1)
-                temporal_loss = temporal_per_sample[valid].mean()
-                if (
-                    self._previous_teacher_action is not None
-                    and self._previous_student_action is not None
-                ):
-                    teacher_action_delta = teacher_actions - self._previous_teacher_action
-                    student_action_delta = student_actions - self._previous_student_action
-                    slew_error = (student_action_delta - teacher_action_delta).pow(2).mean(dim=-1)
-                    action_slew_loss = slew_error[valid].mean()
+                teacher_delta = teacher_latent - self._prev_teacher_latent
+                student_delta = student_latent - self._prev_student_latent
+                temporal_consistency_loss = (
+                    student_delta[valid] - teacher_delta[valid]
+                ).pow(2).sum(dim=-1).mean()
+                teacher_action_delta = teacher_actions - self._prev_teacher_actions
+                student_action_delta = student_actions_for_loss - self._prev_student_actions
+                action_slew_loss = (
+                    student_action_delta[valid] - teacher_action_delta[valid]
+                ).pow(2).mean(dim=-1).mean()
 
-        self._previous_teacher_latent = teacher_latent.detach()
-        self._previous_student_latent = student_latent.detach()
-        self._previous_teacher_action = teacher_actions.detach()
-        self._previous_student_action = student_actions.detach()
-        self._temporal_valid = torch.ones(
-            student_latent.shape[0], dtype=torch.bool, device=student_latent.device
-        )
         total_loss = (
-            mse_loss
-            + self.action_consistency_weight * action_mse_loss
+            tempered_latent_loss
             + self.latent_cosine_weight * cosine_loss
-            + self.temporal_consistency_weight * temporal_loss
+            + self.action_consistency_weight * action_consistency_loss
+            + self.temporal_consistency_weight * temporal_consistency_loss
             + self.action_bound_weight * action_bound_loss
             + self.action_slew_weight * action_slew_loss
         )
 
+        # L2 distance (for monitoring)
+        with torch.no_grad():
+            l2_distance = per_sample_sq.sqrt().mean()
+            self._prev_teacher_latent = teacher_latent.detach().clone()
+            self._prev_student_latent = student_latent.detach().clone()
+            self._prev_teacher_actions = teacher_actions.detach().clone()
+            self._prev_student_actions = student_actions_for_loss.detach().clone()
+            self._prev_temporal_valid = torch.ones(
+                student_latent.shape[0], dtype=torch.bool, device=student_latent.device
+            )
+
         return {
             "loss": total_loss,
+            "latent_loss": tempered_latent_loss,
+            "tempered_latent_loss": tempered_latent_loss,
             "mse_loss": mse_loss,
-            "l2_distance": l2_distance,
-            "action_mse_loss": action_mse_loss,
             "cosine_loss": cosine_loss,
-            "temporal_loss": temporal_loss,
+            "action_mse_loss": action_consistency_loss,
+            "action_consistency_loss": action_consistency_loss,
+            "temporal_loss": temporal_consistency_loss,
+            "temporal_consistency_loss": temporal_consistency_loss,
             "action_bound_loss": action_bound_loss,
             "action_slew_loss": action_slew_loss,
+            "l2_distance": l2_distance,
             "teacher_latent": teacher_latent.detach(),
             "student_latent": student_latent.detach(),
             "teacher_actions": teacher_actions.detach(),
             "student_actions": student_actions.detach(),
+            "student_actions_for_loss": student_actions_for_loss.detach(),
+            "stair_weight_mean": student_latent.new_tensor(float(terrain_weight_metrics["stair_weight_mean"])),
+            "stair_weight_max": student_latent.new_tensor(float(terrain_weight_metrics["stair_weight_max"])),
+            "stair_edge_strength": student_latent.new_tensor(float(terrain_weight_metrics["stair_edge_strength"])),
+            "latent_temperature": student_latent.new_tensor(float(self.latent_temperature)),
+            "action_temperature": student_latent.new_tensor(float(self.action_temperature)),
+            "hard_weight_mean": hard_weights.mean().detach(),
         }
 
     def update(
         self,
         obs,
         masks: torch.Tensor = None,
+        teacher_obs=None,
     ) -> Dict[str, float]:
         """Perform one gradient update (loco distillation)."""
-        loss_dict = self.compute_latent_loss(obs, masks)
-        return self._apply_latent_update(loss_dict)
+        loss_dict = self.compute_latent_loss(obs, masks, teacher_obs=teacher_obs)
+        return self.update_from_loss(loss_dict)
 
-    def update_dagger_step(self, obs, masks: torch.Tensor = None):
-        """Update on the current state and return teacher/student actions.
+    def reset_student_hidden_states(self, dones: torch.Tensor):
+        """Reset LSTM hidden states of student encoder (for terminated envs)。
 
-        The student latent used for its action comes from the same forward pass
-        as the distillation loss. This keeps the recurrent hidden state aligned
-        with environment time while DAgger visits student-induced states.
+        Args:
+            dones: Episode termination flag [num_envs,]，True=terminated。
         """
-        loss_dict = self.compute_latent_loss(obs, masks)
+        if hasattr(self.vision_encoder, "reset_hidden_state_for_envs"):
+            done_ids = dones.nonzero(as_tuple=False).squeeze(-1)
+            if done_ids.numel() > 0:
+                self.vision_encoder.reset_hidden_state_for_envs(done_ids)
+        if self._prev_temporal_valid is not None:
+            done_mask = dones.to(self._prev_temporal_valid.device, dtype=torch.bool).view(-1)
+            if done_mask.shape[0] == self._prev_temporal_valid.shape[0]:
+                self._prev_temporal_valid[done_mask] = False
+
+    def update_dagger_step(self, obs, masks: torch.Tensor = None, teacher_obs=None):
+        """Update on current states and return teacher/student actions."""
+        loss_dict = self.compute_latent_loss(obs, masks, teacher_obs=teacher_obs)
         teacher_actions = loss_dict["teacher_actions"]
         student_actions = loss_dict["student_actions"]
-        metrics = self._apply_latent_update(loss_dict)
+        metrics = self.update_from_loss(loss_dict)
         return teacher_actions, student_actions, metrics
 
     def compute_sequence_loss(
@@ -437,12 +568,13 @@ class AlgorithmLBC:
         obs_sequence: torch.Tensor,
         dones: torch.Tensor,
         hidden_state=None,
+        teacher_obs_sequence: torch.Tensor = None,
     ) -> Dict[str, Any]:
-        """Compute distillation losses on a frozen student rollout.
+        """Distill a frozen rollout with truncated BPTT.
 
-        ``obs_sequence`` uses [B, T, observation_dim]. The vision LSTM is
-        unrolled across T while terminal transitions reset only their own
-        recurrent state. The live inference hidden state is never modified.
+        Student frames may contain depth/UWB corruption.  Teacher frames retain
+        the clean height scan while sharing the command actually shown to the
+        student, matching the one-step distillation contract.
         """
         if obs_sequence.ndim != 3:
             raise ValueError(
@@ -453,122 +585,211 @@ class AlgorithmLBC:
             raise ValueError(
                 f"Expected dones {(batch_size, sequence_length)}, got {tuple(dones.shape)}"
             )
+        if teacher_obs_sequence is None:
+            teacher_obs_sequence = obs_sequence
+        if teacher_obs_sequence.shape != obs_sequence.shape:
+            raise ValueError(
+                "Student and teacher replay observations must have the same shape, "
+                f"got {tuple(obs_sequence.shape)} and {tuple(teacher_obs_sequence.shape)}"
+            )
 
-        flat_obs = self._split_obs(obs_sequence.reshape(-1, obs_dim))
-        proprio = flat_obs["proprio"].reshape(batch_size, sequence_length, -1)
-        height_scan = self._require_height_scan(flat_obs).reshape(
-            batch_size, sequence_length, -1
-        )
-        depth_image = flat_obs["depth_image"].reshape(
+        student_obs = self._split_obs(obs_sequence.reshape(-1, obs_dim))
+        teacher_obs = self._split_obs(teacher_obs_sequence.reshape(-1, obs_dim))
+        proprio = student_obs["proprio"].reshape(batch_size, sequence_length, -1)
+        student_proprio = self._student_encoder_proprio(
+            proprio.reshape(-1, proprio.shape[-1])
+        ).reshape_as(proprio)
+        depth_image = student_obs["depth_image"].reshape(
             batch_size, sequence_length, *self.depth_shape
         )
-        goal = flat_obs.get("goal")
-        if goal is not None:
-            goal = goal.reshape(batch_size, sequence_length, -1)
 
         with torch.no_grad():
             teacher_latent = self.teacher_encoder(
-                height_scan.reshape(-1, self.scan_dim)
+                self._require_height_scan(teacher_obs)
             ).reshape(batch_size, sequence_length, -1)
-
         student_latent, final_hidden = self.vision_encoder.forward_sequence(
             depth_images=depth_image,
-            proprio=proprio,
+            proprio=student_proprio,
             dones=dones,
             hidden_state=hidden_state,
         )
 
-        per_sample_sq = (student_latent - teacher_latent).pow(2).sum(dim=-1)
-        mse_loss = per_sample_sq.mean()
+        flat_teacher_latent = teacher_latent.reshape(-1, self.latent_dim)
+        flat_student_latent = student_latent.reshape(-1, self.latent_dim)
         with torch.no_grad():
-            l2_distance = per_sample_sq.sqrt().mean()
+            teacher_actions = self.teacher_actor(
+                self._actor_input(teacher_obs, flat_teacher_latent)
+            )
+        student_actions = self.teacher_actor(
+            self._actor_input(student_obs, flat_student_latent)
+        )
+        student_actions_for_loss = self.teacher_actor(
+            self._actor_input(teacher_obs, flat_student_latent)
+        )
 
-        flat_proprio = proprio.reshape(-1, proprio.shape[-1])
-        flat_goal = None if goal is None else goal.reshape(-1, goal.shape[-1])
-        teacher_actor_input = self._build_actor_input(
-            flat_proprio,
-            teacher_latent.reshape(-1, teacher_latent.shape[-1]),
-            flat_goal,
+        terrain_weights, terrain_metrics = self._terrain_sample_weights(teacher_obs)
+        hard_weights = self._hard_sample_weights(
+            student_actions_for_loss, teacher_actions
         )
-        student_actor_input = self._build_actor_input(
-            flat_proprio,
-            student_latent.reshape(-1, student_latent.shape[-1]),
-            flat_goal,
+        sample_weights = hard_weights
+        if terrain_weights is not None:
+            sample_weights = sample_weights * terrain_weights
+
+        per_sample_sq = (flat_student_latent - flat_teacher_latent).pow(2).sum(dim=-1)
+        mse_loss = self._reduce_weighted(per_sample_sq, sample_weights)
+        latent_per_sample = F.smooth_l1_loss(
+            flat_student_latent,
+            flat_teacher_latent,
+            beta=max(self.latent_temperature, 1.0e-6),
+            reduction="none",
+        ).sum(dim=-1)
+        latent_loss = self._reduce_weighted(latent_per_sample, sample_weights)
+        cosine_per_sample = 1.0 - F.cosine_similarity(
+            flat_student_latent, flat_teacher_latent, dim=-1
         )
-        with torch.no_grad():
-            teacher_actions = self.teacher_actor(teacher_actor_input)
-        student_actions = self.teacher_actor(student_actor_input)
-        action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
+        cosine_loss = self._reduce_weighted(cosine_per_sample, sample_weights)
+        action_loss = self._weighted_action_mse(
+            student_actions_for_loss,
+            teacher_actions,
+            sample_weights=sample_weights,
+        )
         action_bound_loss = self._action_bound_loss(student_actions)
-        cosine_loss = (
-            1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
-        ).mean()
 
-        temporal_loss = student_latent.new_zeros(())
-        action_slew_loss = student_latent.new_zeros(())
-        if (
-            (self.temporal_consistency_weight > 0.0 or self.action_slew_weight > 0.0)
-            and sequence_length > 1
-        ):
+        zero = flat_student_latent.sum() * 0.0
+        temporal_loss = zero
+        action_slew_loss = zero
+        if sequence_length > 1:
             valid = ~dones[:, :-1].bool()
             if valid.any():
                 teacher_delta = teacher_latent[:, 1:] - teacher_latent[:, :-1]
                 student_delta = student_latent[:, 1:] - student_latent[:, :-1]
-                temporal_error = (student_delta - teacher_delta).pow(2).sum(dim=-1)
-                temporal_loss = temporal_error[valid].mean()
-                teacher_action_seq = teacher_actions.reshape(batch_size, sequence_length, -1)
-                student_action_seq = student_actions.reshape(batch_size, sequence_length, -1)
-                action_delta_error = (
+                temporal_loss = (
+                    student_delta - teacher_delta
+                ).pow(2).sum(dim=-1)[valid].mean()
+                teacher_action_seq = teacher_actions.reshape(
+                    batch_size, sequence_length, -1
+                )
+                student_action_seq = student_actions_for_loss.reshape(
+                    batch_size, sequence_length, -1
+                )
+                action_slew_loss = (
                     (student_action_seq[:, 1:] - student_action_seq[:, :-1])
                     - (teacher_action_seq[:, 1:] - teacher_action_seq[:, :-1])
-                ).pow(2).mean(dim=-1)
-                action_slew_loss = action_delta_error[valid].mean()
+                ).pow(2).mean(dim=-1)[valid].mean()
 
         total_loss = (
-            mse_loss
-            + self.action_consistency_weight * action_mse_loss
+            latent_loss
             + self.latent_cosine_weight * cosine_loss
+            + self.action_consistency_weight * action_loss
             + self.temporal_consistency_weight * temporal_loss
             + self.action_bound_weight * action_bound_loss
             + self.action_slew_weight * action_slew_loss
         )
+        with torch.no_grad():
+            l2_distance = per_sample_sq.sqrt().mean()
+
         return {
             "loss": total_loss,
+            "latent_loss": latent_loss,
+            "tempered_latent_loss": latent_loss,
             "mse_loss": mse_loss,
-            "l2_distance": l2_distance,
-            "action_mse_loss": action_mse_loss,
             "cosine_loss": cosine_loss,
+            "action_mse_loss": action_loss,
+            "action_consistency_loss": action_loss,
             "temporal_loss": temporal_loss,
+            "temporal_consistency_loss": temporal_loss,
             "action_bound_loss": action_bound_loss,
             "action_slew_loss": action_slew_loss,
-            "teacher_latent": teacher_latent.detach().reshape(-1, self.latent_dim),
-            "student_latent": student_latent.detach().reshape(-1, self.latent_dim),
+            "l2_distance": l2_distance,
+            "teacher_latent": flat_teacher_latent.detach(),
+            "student_latent": flat_student_latent.detach(),
             "teacher_actions": teacher_actions.detach(),
             "student_actions": student_actions.detach(),
+            "student_actions_for_loss": student_actions_for_loss.detach(),
+            "stair_weight_mean": flat_student_latent.new_tensor(
+                float(terrain_metrics["stair_weight_mean"])
+            ),
+            "stair_weight_max": flat_student_latent.new_tensor(
+                float(terrain_metrics["stair_weight_max"])
+            ),
+            "stair_edge_strength": flat_student_latent.new_tensor(
+                float(terrain_metrics["stair_edge_strength"])
+            ),
+            "latent_temperature": flat_student_latent.new_tensor(
+                float(self.latent_temperature)
+            ),
+            "action_temperature": flat_student_latent.new_tensor(
+                float(self.action_temperature)
+            ),
+            "hard_weight_mean": hard_weights.mean().detach(),
             "final_hidden": final_hidden,
         }
 
-    def update_sequence(self, obs_sequence, dones, hidden_state=None):
+    def update_sequence(
+        self,
+        obs_sequence,
+        dones,
+        hidden_state=None,
+        teacher_obs_sequence=None,
+    ):
         """Apply one truncated-BPTT update and return the next chunk state."""
-        loss_dict = self.compute_sequence_loss(obs_sequence, dones, hidden_state)
+        loss_dict = self.compute_sequence_loss(
+            obs_sequence,
+            dones,
+            hidden_state=hidden_state,
+            teacher_obs_sequence=teacher_obs_sequence,
+        )
         final_hidden = loss_dict["final_hidden"]
-        metrics = self._apply_latent_update(loss_dict)
+        metrics = self.update_from_loss(loss_dict)
         return metrics, final_hidden
 
     def reset_student_rollout_state(self, batch_size: int) -> None:
-        """Reset live recurrent and one-step metric state after weight updates."""
+        """Reset live recurrent state after replay updates changed weights."""
         self.vision_encoder.reset_hidden_state(
             batch_size=batch_size,
             device=self.device,
         )
-        self._previous_teacher_latent = None
-        self._previous_student_latent = None
-        self._previous_teacher_action = None
-        self._previous_student_action = None
-        self._temporal_valid = None
+        self._prev_teacher_latent = None
+        self._prev_student_latent = None
+        self._prev_teacher_actions = None
+        self._prev_student_actions = None
+        self._prev_temporal_valid = None
 
-    def _apply_latent_update(self, loss_dict) -> Dict[str, float]:
-        """Backpropagate a previously computed latent distillation loss."""
+    def evaluate_student_step(self, obs):
+        """Student action plus metrics without gradient update."""
+        with torch.no_grad():
+            loss_dict = self.compute_latent_loss(obs)
+            metrics = {
+                "loss": loss_dict["loss"].item(),
+                "total_loss": loss_dict["loss"].item(),
+                "latent_loss": loss_dict["latent_loss"].item(),
+                "tempered_latent_loss": loss_dict["tempered_latent_loss"].item(),
+                "mse_loss": loss_dict["mse_loss"].item(),
+                "l2_distance": loss_dict["l2_distance"].item(),
+                "action_mse_loss": loss_dict["action_mse_loss"].item(),
+                "action_consistency_loss": loss_dict["action_consistency_loss"].item(),
+                "cosine_loss": loss_dict["cosine_loss"].item(),
+                "temporal_loss": loss_dict["temporal_loss"].item(),
+                "temporal_consistency_loss": loss_dict["temporal_consistency_loss"].item(),
+                "action_bound_loss": loss_dict["action_bound_loss"].item(),
+                "action_slew_loss": loss_dict["action_slew_loss"].item(),
+                "stair_weight_mean": loss_dict["stair_weight_mean"].item(),
+                "stair_weight_max": loss_dict["stair_weight_max"].item(),
+                "stair_edge_strength": loss_dict["stair_edge_strength"].item(),
+                "grad_norm": 0.0,
+                "cos_sim": F.cosine_similarity(
+                    loss_dict["student_latent"], loss_dict["teacher_latent"], dim=-1
+                ).mean().item(),
+                "student_std": loss_dict["student_latent"].std(dim=0).mean().item(),
+                "teacher_std": loss_dict["teacher_latent"].std(dim=0).mean().item(),
+                "latent_temperature": float(self.latent_temperature),
+                "action_temperature": float(self.action_temperature),
+                "hard_weight_mean": loss_dict["hard_weight_mean"].item(),
+            }
+        return loss_dict["student_actions"], metrics
+
+    def update_from_loss(self, loss_dict) -> Dict[str, float]:
+        """Backpropagate a precomputed LBC loss."""
         loss = loss_dict["loss"]
 
         self.optimizer.zero_grad()
@@ -593,47 +814,30 @@ class AlgorithmLBC:
             student_norm = s_lat.norm(dim=-1).mean().item()
 
         return {
+            "loss": loss.item(),
             "total_loss": loss.item(),
+            "latent_loss": loss_dict["latent_loss"].item(),
+            "tempered_latent_loss": loss_dict["tempered_latent_loss"].item(),
             "mse_loss": mse_val,
-            "l2_distance": l2_dist,
-            "action_mse_loss": loss_dict["action_mse_loss"].item(),
             "cosine_loss": loss_dict["cosine_loss"].item(),
+            "action_mse_loss": loss_dict["action_mse_loss"].item(),
+            "action_consistency_loss": loss_dict["action_consistency_loss"].item(),
             "temporal_loss": loss_dict["temporal_loss"].item(),
+            "temporal_consistency_loss": loss_dict["temporal_consistency_loss"].item(),
             "action_bound_loss": loss_dict["action_bound_loss"].item(),
             "action_slew_loss": loss_dict["action_slew_loss"].item(),
+            "stair_weight_mean": loss_dict["stair_weight_mean"].item(),
+            "stair_weight_max": loss_dict["stair_weight_max"].item(),
+            "stair_edge_strength": loss_dict["stair_edge_strength"].item(),
+            "l2_distance": l2_dist,
             "grad_norm": grad_norm.item(),
             "cos_sim": cos_sim,
             "student_std": student_std,
             "teacher_std": teacher_std,
             "student_norm": student_norm,
-        }
-
-    def reset_student_hidden_states(self, dones: torch.Tensor):
-        """Reset LSTM hidden states of student encoder (for terminated envs)。
-
-        Args:
-            dones: Episode termination flag [num_envs,]，True=terminated。
-        """
-        if hasattr(self.vision_encoder, "reset_hidden_state_for_envs"):
-            done_ids = dones.nonzero(as_tuple=False).squeeze(-1)
-            if done_ids.numel() > 0:
-                self.vision_encoder.reset_hidden_state_for_envs(done_ids)
-        if self._temporal_valid is not None:
-            done_mask = dones.bool().view(-1)
-            if done_mask.shape[0] == self._temporal_valid.shape[0]:
-                self._temporal_valid[done_mask] = False
-
-    def student_hidden_state_metrics(self) -> Dict[str, float]:
-        """Return recurrent-state norms for detecting long-horizon drift."""
-        if not hasattr(self.vision_encoder, "get_hidden_state"):
-            return {"lstm_hidden_norm": 0.0, "lstm_cell_norm": 0.0}
-        hidden = self.vision_encoder.get_hidden_state()
-        if hidden is None:
-            return {"lstm_hidden_norm": 0.0, "lstm_cell_norm": 0.0}
-        h, c = hidden
-        return {
-            "lstm_hidden_norm": h.norm(dim=-1).mean().item(),
-            "lstm_cell_norm": c.norm(dim=-1).mean().item(),
+            "latent_temperature": float(self.latent_temperature),
+            "action_temperature": float(self.action_temperature),
+            "hard_weight_mean": loss_dict["hard_weight_mean"].item(),
         }
 
     def update_episode_stats(
@@ -699,7 +903,9 @@ class AlgorithmLBC:
             "current_iteration": self.current_iteration,
             "total_steps": self.total_steps,
             "learning_rate": self.learning_rate,
-            "goal_dim": self.goal_dim,
+            "goal_dim": self.num_goal_obs,
+            "latent_temperature": self.latent_temperature,
+            "action_temperature": self.action_temperature,
         }
         saved.update(kwargs)
 
@@ -723,9 +929,9 @@ class AlgorithmLBC:
                 )
 
         checkpoint_goal_dim = int(ckpt.get("goal_dim", 0))
-        if checkpoint_goal_dim != self.goal_dim:
+        if checkpoint_goal_dim != self.num_goal_obs:
             raise ValueError(
-                f"LBC checkpoint goal_dim mismatch: expected {self.goal_dim}, "
+                f"LBC checkpoint goal_dim mismatch: expected {self.num_goal_obs}, "
                 f"got {checkpoint_goal_dim} at {path}"
             )
 
@@ -805,4 +1011,36 @@ class AlgorithmLBC:
         # critic.* 和 log_std 按设计丢弃
 
         # 确保教师冻结
+        self._freeze_teacher()
+
+    def load_teacher_from_lbc_ckpt(self, ckpt_path: str):
+        """Load only the frozen teacher saved inside an LBC checkpoint.
+
+        This intentionally leaves the VisionEncoder and optimizer untouched so
+        ``start_from_teacher=true`` always starts a genuinely fresh student,
+        even when the selected package contains only a previous LBC checkpoint.
+        """
+        checkpoint = torch.load(
+            ckpt_path, weights_only=False, map_location=self.device
+        )
+        if checkpoint.get("format") != "lbc_loco":
+            raise ValueError(
+                f"Expected an lbc_loco checkpoint at {ckpt_path}, "
+                f"got format={checkpoint.get('format')!r}."
+            )
+        checkpoint_goal_dim = int(checkpoint.get("goal_dim", 0))
+        if checkpoint_goal_dim != self.num_goal_obs:
+            raise ValueError(
+                f"LBC checkpoint goal_dim mismatch: expected {self.num_goal_obs}, "
+                f"got {checkpoint_goal_dim} at {ckpt_path}"
+            )
+        if "teacher_encoder_state_dict" not in checkpoint:
+            raise ValueError(f"Missing teacher_encoder_state_dict in {ckpt_path}")
+        if "teacher_actor_state_dict" not in checkpoint:
+            raise ValueError(f"Missing teacher_actor_state_dict in {ckpt_path}")
+
+        self.teacher_encoder.load_state_dict(
+            checkpoint["teacher_encoder_state_dict"]
+        )
+        self.teacher_actor.load_state_dict(checkpoint["teacher_actor_state_dict"])
         self._freeze_teacher()

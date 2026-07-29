@@ -6,11 +6,12 @@
 
 import torch
 
-from agent_ppo.feature.adaptive_terrain_command import adaptive_stair_speed, smooth_adaptive_speed
 from agent_ppo.feature.terrain_gate import worker_gate_monitor_stats
 from agent_ppo.feature.phase_semantics import (
+    adaptive_stair_speed,
     estimate_maze_phase_from_goal_feature,
     nan_terrain_gate_from_height_scan,
+    smooth_adaptive_speed,
 )
 
 

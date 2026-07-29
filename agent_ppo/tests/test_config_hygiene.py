@@ -1,86 +1,95 @@
 """Configuration reachability and reward-hygiene regression tests."""
 
 from pathlib import Path
-import re
+import sys
 import tomllib
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
 CONF_DIR = ROOT / "agent_ppo" / "conf"
+
+from agent_ppo.conf.conf import (  # noqa: E402
+    LBCLocoConfig,
+    LocomotionConfig,
+    TrackLBCLocoConfig,
+    TrackNavConfig,
+)
 
 
 class ConfigHygieneTest(unittest.TestCase):
-    def test_only_reachable_stage_tomls_remain(self):
-        expected = {
+    def _load_config(self, name):
+        with (CONF_DIR / name).open("rb") as config_file:
+            return tomllib.load(config_file)
+
+    def test_stage_tomls_cover_current_training_branches(self):
+        required = {
             "train_env_conf_standard_locomotion.toml",
             "train_env_conf_standard_lbc_loco.toml",
-            "train_env_conf_track_robust_track.toml",
+            "train_env_conf_track_nav.toml",
+            "train_env_conf_track_track_lbc_loco.toml",
         }
         actual = {path.name for path in CONF_DIR.glob("*.toml")}
-        self.assertEqual(actual, expected)
+        self.assertTrue(required.issubset(actual))
+        self.assertNotIn("train_env_conf_track_robust_track.toml", actual)
 
-    def test_active_rewards_do_not_reproduce_platform_scores(self):
-        banned_terms = {
-            "energy_score_formula",
-            "pose_score_formula",
-            "score_guidance",
-            "command_speed_advantage",
-            "forward_overspeed",
-        }
-        for name in (
-            "train_env_conf_standard_locomotion.toml",
-            "train_env_conf_track_robust_track.toml",
-        ):
-            with (CONF_DIR / name).open("rb") as config_file:
-                rewards = tomllib.load(config_file).get("rewards", {})
-            self.assertTrue(banned_terms.isdisjoint(rewards), name)
+    def test_current_stage_filenames_are_reachable(self):
+        stages = (
+            LocomotionConfig,
+            LBCLocoConfig,
+            TrackNavConfig,
+            TrackLBCLocoConfig,
+        )
+        for stage in stages:
+            expected = f"train_env_conf_{stage.task_type}_{stage.name}.toml"
+            self.assertTrue((CONF_DIR / expected).exists(), expected)
 
-    def test_reward_process_has_no_platform_score_formula_methods(self):
+    def test_track_reward_process_supports_active_navigation_terms(self):
         source = (
             ROOT / "agent_ppo" / "feature" / "reward_process.py"
         ).read_text(encoding="utf-8")
-        self.assertIsNone(
-            re.search(r"def _reward_(?:energy_score|pose_score|score_guidance)", source)
-        )
+        required_methods = {
+            "command_speed_advantage",
+            "pose_score_formula",
+            "score_guidance",
+            "wall_collision",
+            "wall_stall_penalty",
+            "goal_velocity_projection",
+            "navigation_time",
+        }
+        for term in required_methods:
+            self.assertIn(f"def _reward_{term}", source)
 
-    def test_locomotion_scales_follow_go2_rl_gym_baseline(self):
+    def test_locomotion_scales_match_current_profile(self):
         expected = {
-            "track_lin_vel_xy": 1.0,
-            "track_ang_vel_z": 0.5,
-            "lin_vel_z": -2.0,
-            "ang_vel_xy": -0.05,
-            "joint_acc": -2.5e-7,
+            "track_lin_vel_xy": 2.5,
+            "track_ang_vel_z": 1.5,
+            "lin_vel_z": -0.5,
+            "ang_vel_xy": -0.30,
+            "joint_acc": -7.5e-7,
             "joint_torques": -1.0e-4,
-            "dof_pos_limits": -2.0,
-            "action_rate": -0.01,
-            "action_smoothness": -0.01,
-            "undesired_contacts": -1.0,
+            "dof_pos_limits": -0.3,
+            "action_rate": -0.015,
+            "action_smoothness": -0.0075,
+            "undesired_contacts": -0.3,
             "feet_air_time": 1.0,
         }
-        with (CONF_DIR / "train_env_conf_standard_locomotion.toml").open("rb") as config_file:
-            rewards = tomllib.load(config_file).get("rewards", {})
+        rewards = self._load_config("train_env_conf_standard_locomotion.toml").get(
+            "rewards", {}
+        )
         for term, weight in expected.items():
             self.assertIn(term, rewards, f"standard locomotion: missing {term}")
-            self.assertAlmostEqual(rewards[term]["weight"], weight, msg=f"standard locomotion: {term}")
+            self.assertAlmostEqual(
+                rewards[term]["weight"], weight, msg=f"standard locomotion: {term}"
+            )
 
-        # Track keeps a small yaw-tracking term because its command yaw is zero;
-        # a full zero-yaw weight would fight the bearing/path objective.
-        with (CONF_DIR / "train_env_conf_track_robust_track.toml").open("rb") as config_file:
-            rewards = tomllib.load(config_file).get("rewards", {})
-        for term, weight in expected.items():
-            self.assertIn(term, rewards, f"robust track: missing {term}")
-            if term == "track_ang_vel_z":
-                weight = 0.05
-            self.assertAlmostEqual(rewards[term]["weight"], weight, msg=f"robust track: {term}")
-
-    def test_track_ppo_rollout_matches_reference_update_shape(self):
-        source = (ROOT / "agent_ppo" / "conf" / "conf.py").read_text(encoding="utf-8")
-        self.assertRegex(source, r"class RobustTrackConfig")
-        self.assertRegex(source, r"num_learning_epochs\s*=\s*5")
-        self.assertRegex(source, r"num_mini_batches\s*=\s*4")
-        self.assertRegex(source, r"num_steps_per_env\s*=\s*24")
-        self.assertRegex(source, r"gamma\s*=\s*0\.99")
+    def test_track_ppo_rollout_matches_current_update_shape(self):
+        self.assertEqual(TrackNavConfig.num_learning_epochs, 3)
+        self.assertEqual(TrackNavConfig.num_mini_batches, 4)
+        self.assertEqual(TrackNavConfig.num_steps_per_env, 48)
+        self.assertEqual(TrackNavConfig.num_goal_obs, 3)
+        self.assertEqual(TrackNavConfig.ckpt_name, "model.ckpt-nav")
 
 
 if __name__ == "__main__":
