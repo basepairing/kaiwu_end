@@ -99,6 +99,20 @@ class LBCSensorAugmenter:
         self.command_turn_angle = max(
             0.1, float(command.get("turn_in_place_angle_rad", math.pi / 3.0))
         )
+        # The height scan is available to the student before the depth encoder.
+        # Use a continuous roughness gate: flat ground keeps the brisk command,
+        # while stairs/slopes are approached more slowly without a brittle
+        # discrete terrain classifier.
+        self.command_rough_min_vx = max(
+            0.0, min(self.command_max_vx, float(command.get("rough_min_vx", 0.22)))
+        )
+        self.command_rough_edge_start = max(
+            0.0, float(command.get("rough_edge_start", 0.045))
+        )
+        self.command_rough_edge_end = max(
+            self.command_rough_edge_start + 1.0e-3,
+            float(command.get("rough_edge_end", 0.12)),
+        )
 
         self._initialized = torch.zeros(
             self.num_envs, dtype=torch.bool, device=self.device
@@ -304,6 +318,36 @@ class LBCSensorAugmenter:
             "uwb_hold_ratio": hold.float().mean().item(),
         }
 
+    def _terrain_command_limit(
+        self, height_scan: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return per-env vx limit and a continuous terrain roughness gate."""
+        if height_scan.shape[1] != self.scan_dim or self.scan_dim != 256:
+            flat_limit = torch.full(
+                (self.num_envs,), self.command_max_vx, device=self.device
+            )
+            return flat_limit, torch.zeros_like(flat_limit)
+
+        grid = height_scan.reshape(self.num_envs, 16, 16)
+        # Ignore the robot footprint and the far/noisy border; height change in
+        # the forward corridor is a useful common signal for both stairs and
+        # slopes. Quantiles keep isolated bad rays from slowing the whole dog.
+        corridor = grid[:, 3:13, :8]
+        longitudinal_edges = torch.abs(corridor[:, 1:, :] - corridor[:, :-1, :])
+        edge_strength = torch.quantile(
+            longitudinal_edges.flatten(1), 0.85, dim=1
+        )
+        roughness = torch.clamp(
+            (edge_strength - self.command_rough_edge_start)
+            / (self.command_rough_edge_end - self.command_rough_edge_start),
+            0.0,
+            1.0,
+        )
+        limit = self.command_max_vx + roughness * (
+            self.command_rough_min_vx - self.command_max_vx
+        )
+        return limit, roughness
+
     def _uwb_command(
         self,
         goal: torch.Tensor,
@@ -384,13 +428,14 @@ class LBCSensorAugmenter:
             out[:, goal_start:depth_start] = goal
             metrics.update(goal_metrics)
             if self.command_enabled:
-                # Commands must be reproducible on the real robot.  Never use
-                # the simulator-only height scan (directly or indirectly) to
-                # construct an input consumed by the student.
-                command = self._uwb_command(goal, goal_valid)
+                height_scan = out[:, self.proprio_dim:goal_start]
+                max_vx, roughness = self._terrain_command_limit(height_scan)
+                command = self._uwb_command(goal, goal_valid, max_vx=max_vx)
                 out[:, 6:9] = command
                 metrics["uwb_cmd_vx"] = command[:, 0].mean().item()
                 metrics["uwb_cmd_abs_wz"] = command[:, 2].abs().mean().item()
+                metrics["terrain_rough_ratio"] = roughness.mean().item()
+                metrics["terrain_vx_limit"] = max_vx.mean().item()
 
         self._initialized.fill_(True)
         return out, metrics

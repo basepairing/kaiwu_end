@@ -1192,33 +1192,11 @@ class RewardProcess(RewardProcessBase):
         vx = robot.data.root_lin_vel_b[:, 0]
         return torch.clamp(vx / max(target_speed, 1e-6), min=0.0, max=max_reward)
 
-    def _reward_backward_penalty(
-        self,
-        deadband: float = 0.03,
-        obstacle_threshold: float = -0.68,
-        front_rows: int = 6,
-        wall_score_threshold: float = 0.26,
-        temperature: float = 0.18,
-    ):
-        """Penalize ordinary reversing, but allow it as a dead-end escape."""
+    def _reward_backward_penalty(self, deadband: float = 0.03):
+        """Penalize walking backward relative to the robot head direction."""
         robot = self._get_robot_asset()
         vx = robot.data.root_lin_vel_b[:, 0]
-        reverse = torch.clamp(-(vx + deadband), min=0.0)
-        grid = self._height_grid()
-        if grid is None:
-            return reverse
-        cols = max(1, min(int(front_rows), grid.shape[2]))
-        wall_score = self._wall_score_from_sector(
-            grid[:, 3:13, :cols], obstacle_threshold, temperature
-        )
-        blocked = torch.clamp(
-            (wall_score - float(wall_score_threshold))
-            / max(1.0 - float(wall_score_threshold), 1.0e-6),
-            0.0,
-            1.0,
-        )
-        escape_gate = blocked * (1.0 - self._stair_context_gate())
-        return reverse * (1.0 - escape_gate)
+        return torch.clamp(-(vx + deadband), min=0.0)
 
     def _reward_goal_heading_alignment(self, std: float = 0.75):
         """Reward facing the target with the head before moving forward."""
@@ -1721,12 +1699,7 @@ class RewardProcess(RewardProcessBase):
         maze_goal_dist_gate: float = 14.0,
         maze_gate_obstacle_threshold: float = -0.80,
     ):
-        """Track-wide speed-scaled wall penalty with a stair exemption.
-
-        The former maze gate made this term almost inert on other track
-        sections. Walls remain costly everywhere, while genuine stair
-        traversal is exempted by the stair-pattern gate.
-        """
+        """Speed-scaled wall penalty: touching slowly is cheap, ramming is expensive."""
         robot = self._get_robot_asset()
         grid = self._height_grid()
         if grid is None:
@@ -1745,7 +1718,13 @@ class RewardProcess(RewardProcessBase):
             max=1.0,
         )
         penalty = touch_penalty + (impact_penalty - touch_penalty) * torch.square(speed_ratio)
-        return wall_intensity * penalty * (1.0 - self._stair_context_gate())
+        gate = self._maze_context_gate(
+            grid,
+            goal_dist_gate=maze_goal_dist_gate,
+            obstacle_threshold=maze_gate_obstacle_threshold,
+            temperature=temperature,
+        )
+        return wall_intensity * penalty * gate
 
     def _reward_wall_stall_penalty(
         self,
@@ -1881,12 +1860,24 @@ class RewardProcess(RewardProcessBase):
 
         if (
             not hasattr(self.env, "_rl_nav_visit_pos")
+            or not hasattr(self.env, "_rl_nav_visit_path")
+            or not hasattr(self.env, "_rl_nav_path_length")
+            or not hasattr(self.env, "_rl_nav_prev_pos")
             or self.env._rl_nav_visit_pos.shape[0] != num_envs
             or self.env._rl_nav_visit_pos.shape[1] != memory_size
         ):
             self.env._rl_nav_visit_pos = torch.zeros(num_envs, memory_size, 2, device=device)
             self.env._rl_nav_visit_valid = torch.zeros(num_envs, memory_size, dtype=torch.bool, device=device)
             self.env._rl_nav_visit_ptr = torch.zeros(num_envs, dtype=torch.long, device=device)
+            self.env._rl_nav_visit_path = torch.zeros(num_envs, memory_size, device=device)
+            self.env._rl_nav_path_length = torch.zeros(num_envs, device=device)
+            self.env._rl_nav_prev_pos = pos.clone()
+
+        step_distance = torch.linalg.norm(pos - self.env._rl_nav_prev_pos, dim=1)
+        # Ignore reset/teleport jumps when accumulating travelled distance.
+        step_distance = torch.where(step_distance < 1.0, step_distance, torch.zeros_like(step_distance))
+        self.env._rl_nav_path_length = self.env._rl_nav_path_length + step_distance
+        self.env._rl_nav_prev_pos = pos.clone()
 
         visit_pos = self.env._rl_nav_visit_pos
         valid = self.env._rl_nav_visit_valid
@@ -1909,6 +1900,7 @@ class RewardProcess(RewardProcessBase):
             add_ptr = ptr[novel]
             visit_pos[add_ids, add_ptr] = pos[novel]
             valid[add_ids, add_ptr] = True
+            self.env._rl_nav_visit_path[add_ids, add_ptr] = self.env._rl_nav_path_length[novel]
             ptr[novel] = (add_ptr + 1) % memory_size
 
         try:
@@ -1917,10 +1909,46 @@ class RewardProcess(RewardProcessBase):
                 visit_pos[done] = 0.0
                 valid[done] = False
                 ptr[done] = 0
+                self.env._rl_nav_visit_path[done] = 0.0
+                self.env._rl_nav_path_length[done] = 0.0
+                self.env._rl_nav_prev_pos[done] = pos[done]
         except Exception:
             pass
 
         return reward
+
+    def _reward_maze_revisit_penalty(
+        self,
+        revisit_radius: float = 0.65,
+        min_path_gap: float = 2.5,
+        goal_radius: float = 1.0,
+    ):
+        """Penalize returning to an old maze location after a real detour.
+
+        Spatial proximity alone would punish normal slow walking.  Requiring a
+        travelled-path gap distinguishes a loop from remaining near the most
+        recently recorded point.
+        """
+        robot = self._get_robot_asset()
+        pos = robot.data.root_pos_w[:, :2]
+        valid = getattr(self.env, "_rl_nav_visit_valid", None)
+        visit_pos = getattr(self.env, "_rl_nav_visit_pos", None)
+        visit_path = getattr(self.env, "_rl_nav_visit_path", None)
+        path_length = getattr(self.env, "_rl_nav_path_length", None)
+        if valid is None or visit_pos is None or visit_path is None or path_length is None:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+
+        spatial = torch.linalg.norm(visit_pos - pos.unsqueeze(1), dim=2)
+        path_gap = path_length.unsqueeze(1) - visit_path
+        loop = valid & (spatial < float(revisit_radius)) & (path_gap > float(min_path_gap))
+        loop_score = loop.any(dim=1).float()
+
+        _, goal_dist = self._goal_delta_body()
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros_like(goal_dist)
+        maze_gate = self._maze_context_gate(grid) * (1.0 - self._stair_context_gate())
+        return loop_score * maze_gate * (goal_dist > float(goal_radius)).float()
 
     def _reward_maze_no_progress(
         self,
@@ -1966,63 +1994,6 @@ class RewardProcess(RewardProcessBase):
         )
         return penalty * maze_gate * (distance > float(goal_radius)).float()
 
-    def _reward_maze_looping(
-        self,
-        min_steps: int = 80,
-        window_steps: int = 300,
-        min_travel: float = 1.0,
-        min_efficiency: float = 0.22,
-        goal_radius: float = 1.0,
-    ):
-        """Penalize travelled loops with little net displacement."""
-        robot = self._get_robot_asset()
-        pos = robot.data.root_pos_w[:, :2]
-        done = self._done_mask()
-        anchor = getattr(self.env, "_maze_loop_anchor", None)
-        previous = getattr(self.env, "_maze_loop_previous", None)
-        travelled = getattr(self.env, "_maze_loop_travelled", None)
-        age = getattr(self.env, "_maze_loop_age", None)
-        if anchor is None or anchor.shape != pos.shape:
-            anchor = pos.clone()
-            previous = pos.clone()
-            travelled = torch.zeros(pos.shape[0], device=pos.device)
-            age = torch.zeros(pos.shape[0], dtype=torch.long, device=pos.device)
-
-        travelled = travelled + torch.linalg.norm(pos - previous, dim=1)
-        age = age + 1
-        displacement = torch.linalg.norm(pos - anchor, dim=1)
-        efficiency = displacement / torch.clamp(travelled, min=1.0e-4)
-        enough_motion = torch.clamp(
-            (travelled - float(min_travel)) / max(float(min_travel), 1.0e-4),
-            0.0,
-            1.0,
-        )
-        loop_score = enough_motion * torch.clamp(
-            (float(min_efficiency) - efficiency)
-            / max(float(min_efficiency), 1.0e-4),
-            0.0,
-            1.0,
-        )
-        loop_score = loop_score * (age >= int(min_steps)).float()
-        grid = self._height_grid()
-        maze_gate = (
-            torch.zeros_like(loop_score)
-            if grid is None
-            else self._maze_context_gate(grid) * (1.0 - self._stair_context_gate())
-        )
-        _, distance = self._goal_delta_body()
-        result = loop_score * maze_gate * (distance > float(goal_radius)).float()
-
-        reset = done | (age >= int(window_steps))
-        anchor = torch.where(reset.unsqueeze(1), pos, anchor)
-        travelled = torch.where(reset, torch.zeros_like(travelled), travelled)
-        age = torch.where(reset, torch.zeros_like(age), age)
-        self.env._maze_loop_anchor = anchor.clone()
-        self.env._maze_loop_previous = pos.clone()
-        self.env._maze_loop_travelled = travelled.clone()
-        self.env._maze_loop_age = age.clone()
-        return result
-
     def _reward_wall_buffer(
         self,
         obstacle_threshold: float = -0.75,
@@ -2043,127 +2014,7 @@ class RewardProcess(RewardProcessBase):
             return torch.zeros(self.env.num_envs, device=self.env.device)
         near = grid[:, body_y_start:body_y_end, :front_rows]
         wall_score = torch.sigmoid((obstacle_threshold - near) / max(temperature, 1e-6)).mean(dim=(1, 2))
-        stair_safe = 1.0 - self._stair_context_gate()
-        return torch.clamp(wall_score - wall_score_threshold, min=0.0) * stair_safe
-
-    def _reward_wall_approach_speed(
-        self,
-        obstacle_threshold: float = -0.62,
-        front_rows: int = 9,
-        body_y_start: int = 3,
-        body_y_end: int = 13,
-        wall_score_threshold: float = 0.18,
-        safe_speed: float = 0.16,
-        temperature: float = 0.18,
-    ):
-        """Brake before a wall over the whole track, while exempting stairs.
-
-        Unlike the old maze-only terms this is active wherever a broad front
-        blocker is visible.  A stair-pattern gate prevents the desired
-        high-clearance stair approach from being trained as obstacle avoidance.
-        """
-        robot = self._get_robot_asset()
-        grid = self._height_grid()
-        if grid is None:
-            return torch.zeros(self.env.num_envs, device=self.env.device)
-        front_rows = max(1, min(int(front_rows), grid.shape[2]))
-        sector = grid[:, body_y_start:body_y_end, :front_rows]
-        wall_score = self._wall_score_from_sector(
-            sector, obstacle_threshold, temperature
-        )
-        risk = torch.clamp(
-            (wall_score - wall_score_threshold)
-            / max(1.0 - wall_score_threshold, 1.0e-6),
-            min=0.0,
-            max=1.0,
-        )
-        excess_speed = torch.relu(robot.data.root_lin_vel_b[:, 0] - float(safe_speed))
-        return risk * torch.square(excess_speed) * (1.0 - self._stair_context_gate())
-
-    def _reward_wall_escape_heading(
-        self,
-        obstacle_threshold: float = -0.68,
-        front_rows: int = 6,
-        body_y_start: int = 3,
-        body_y_end: int = 13,
-        wall_score_threshold: float = 0.30,
-        desired_yaw_rate: float = 0.35,
-        temperature: float = 0.18,
-    ):
-        """Penalize failing to turn toward the more open side when blocked."""
-        robot = self._get_robot_asset()
-        grid = self._height_grid()
-        if grid is None:
-            return torch.zeros(self.env.num_envs, device=self.env.device)
-        cols = max(1, min(int(front_rows), grid.shape[2]))
-        sector = grid[:, body_y_start:body_y_end, :cols]
-        wall_score = self._wall_score_from_sector(
-            sector, obstacle_threshold, temperature
-        )
-        blocked = torch.clamp(
-            (wall_score - wall_score_threshold)
-            / max(1.0 - wall_score_threshold, 1.0e-6),
-            min=0.0,
-            max=1.0,
-        )
-        split = max(1, sector.shape[1] // 2)
-        left_risk = self._wall_score_from_sector(
-            sector[:, :split], obstacle_threshold, temperature
-        )
-        right_risk = self._wall_score_from_sector(
-            sector[:, -split:], obstacle_threshold, temperature
-        )
-        open_difference = left_risk - right_risk
-        _, _, goal_dir = self._goal_vector_body()
-        goal_turn = torch.sign(goal_dir[:, 1])
-        desired_turn = torch.where(
-            open_difference.abs() > 0.04,
-            -torch.sign(open_difference),
-            goal_turn,
-        )
-        desired_turn = torch.where(
-            desired_turn == 0.0, torch.ones_like(desired_turn), desired_turn
-        )
-        signed_yaw = robot.data.root_ang_vel_b[:, 2] * desired_turn
-        wrong_or_slow = torch.relu(float(desired_yaw_rate) - signed_yaw)
-        return blocked * wrong_or_slow * (1.0 - self._stair_context_gate())
-
-    def _reward_wall_escape_motion(
-        self,
-        obstacle_threshold: float = -0.68,
-        front_rows: int = 6,
-        wall_score_threshold: float = 0.30,
-        target_reverse_speed: float = 0.16,
-        target_yaw_rate: float = 0.45,
-        temperature: float = 0.18,
-    ):
-        """Reward a controlled reverse-and-turn manoeuvre out of dead ends."""
-        robot = self._get_robot_asset()
-        grid = self._height_grid()
-        if grid is None:
-            return torch.zeros(self.env.num_envs, device=self.env.device)
-        cols = max(1, min(int(front_rows), grid.shape[2]))
-        wall_score = self._wall_score_from_sector(
-            grid[:, 3:13, :cols], obstacle_threshold, temperature
-        )
-        blocked = torch.clamp(
-            (wall_score - float(wall_score_threshold))
-            / max(1.0 - float(wall_score_threshold), 1.0e-6),
-            0.0,
-            1.0,
-        )
-        reverse = torch.clamp(
-            -robot.data.root_lin_vel_b[:, 0] / max(float(target_reverse_speed), 1.0e-6),
-            0.0,
-            1.0,
-        )
-        turning = torch.clamp(
-            robot.data.root_ang_vel_b[:, 2].abs()
-            / max(float(target_yaw_rate), 1.0e-6),
-            0.0,
-            1.0,
-        )
-        return blocked * reverse * turning * (1.0 - self._stair_context_gate())
+        return torch.clamp(wall_score - wall_score_threshold, min=0.0)
 
     def _reward_forward_free_space(self, obstacle_threshold: float = -0.30, front_rows: int = 6,
                                    body_y_start: int = 3, body_y_end: int = 13):

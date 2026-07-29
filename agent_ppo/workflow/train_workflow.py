@@ -1062,7 +1062,7 @@ def _sample_uniform_range_values(range_values, shape, device, dtype):
     return low + (high - low) * torch.rand(shape, device=device, dtype=dtype)
 
 
-def _infer_maze_phase_mask_from_obs(obs, usr_conf):
+def _infer_maze_phase_mask_from_obs(obs, usr_conf, env=None):
     """Infer the maze-phase boolean mask from goal-distance features in policy obs.
 
     Track navigation appends goal features at obs[301:304]:
@@ -1072,6 +1072,24 @@ def _infer_maze_phase_mask_from_obs(obs, usr_conf):
     """
     if obs is None or not hasattr(obs, "shape") or obs.shape[-1] < 304:
         return None
+
+    # Prefer the same authoritative world/segment phase used by track_goal.
+    # Goal distance alone is ambiguous on folded tracks and used to activate
+    # maze commands on slopes/stairs (or miss the actual maze entrance).
+    if env is not None:
+        try:
+            from agent_ppo.feature.track_goal import track_phase
+
+            isaac_env = _resolve_wrapped_isaac_env(env)
+            if isaac_env is not None:
+                phase = track_phase(isaac_env)
+                maze_gate = phase.get("maze_gate")
+                if maze_gate is not None and maze_gate.shape[0] == obs.shape[0]:
+                    return maze_gate.to(device=obs.device) > 0.5
+        except Exception:
+            # Keep the observation-only fallback for wrappers without direct
+            # access to the Isaac environment.
+            pass
 
     rl_nav_conf = usr_conf.get("rl_navigation", {})
     goal_start = int(rl_nav_conf.get("goal_start", 301))
@@ -1234,7 +1252,7 @@ def _apply_phase_conditioned_command(
     if not bool(rl_nav_conf.get("phase_command_enabled", False)):
         return obs, critic_obs, {}
 
-    maze_phase = _infer_maze_phase_mask_from_obs(obs, usr_conf)
+    maze_phase = _infer_maze_phase_mask_from_obs(obs, usr_conf, env=env)
     if maze_phase is None:
         return obs, critic_obs, {}
 

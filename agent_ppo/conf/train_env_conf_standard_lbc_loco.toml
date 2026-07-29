@@ -235,10 +235,10 @@ student_drive = false
 [camera.depth_camera]
 # Camera mount position in robot base frame (x forward, y left, z up), unit m, calibrated per machine.
 # 相机在机器人 base 系下的安装位置 (x前, y左, z上)，单位 m，逐台校准。
-offset_pos = [0.377246, 0.025511, 0.022645]
+offset_pos = [0.486886, 0.024533, 0.079897]
 # Camera mount orientation quaternion (w, x, y, z), world convention, calibrated per machine.
 # 相机安装姿态 quaternion (w, x, y, z)，world convention，逐台校准。
-offset_rot = [0.944077, 0.026107, 0.321230, -0.069630]
+offset_rot = [0.995199, -0.001619, 0.097217, 0.011225]
 
 # No [rewards] section.
 # 不配置 [rewards]

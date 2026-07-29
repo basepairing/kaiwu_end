@@ -150,7 +150,7 @@ class Agent(BaseAgent):
         self.eval_maze_command = None
         self.eval_phase_maze_goal_dist_gate = 14.0
         self.eval_rl_nav_conf = {}
-        if is_eval and stage.task_type == "track":
+        if is_eval and stage.task_type == "track" and not self.is_lbc:
             train_stage_conf = self._load_train_stage_conf(stage)
             rl_nav_conf = train_stage_conf.get("rl_navigation", {}).copy()
             rl_nav_conf.update(usr_conf.get("rl_navigation", {}))
@@ -281,16 +281,21 @@ class Agent(BaseAgent):
             maze_command = self.eval_maze_command.to(
                 device=obs.device, dtype=obs.dtype
             ).expand(obs.shape[0], -1)
-            nav_obs[:, 6:9] = torch.where(
+            # The platform supplies lateral/yaw commands during evaluation.
+            # Only schedule the forward-speed anchor here; overwriting all
+            # three components made the teacher unable to turn in the maze.
+            phase_command = torch.where(
                 maze_phase.unsqueeze(1), maze_command, pre_command
             )
+            nav_obs[:, 6] = phase_command[:, 0]
             return nav_obs
         if self.eval_command_override is None:
             return obs
         nav_obs = obs.clone()
-        nav_obs[:, 6:9] = self.eval_command_override.to(
+        # Preserve evaluator/UWB vy and yaw; this override is a speed anchor.
+        nav_obs[:, 6] = self.eval_command_override.to(
             device=obs.device, dtype=obs.dtype
-        )
+        )[0]
         return nav_obs
 
     def _init_flat(self, num_proprio, num_scan, stage):
@@ -462,7 +467,6 @@ class Agent(BaseAgent):
         obs: standard [proprio+scan+depth], or Track [proprio+scan+goal+depth]
         Returns: [ActData(action=joint_actions[B, 12])]
         """
-        obs = self._apply_eval_command_to_obs(obs)
         obs_dict = self.algorithm._split_obs(obs)
 
         # 1. 学生: depth + proprio → LSTM → student_latent

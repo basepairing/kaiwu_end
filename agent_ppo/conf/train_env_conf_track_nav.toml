@@ -108,7 +108,7 @@ stair_adaptive_down_speed_min = 0.14 # 陡台阶下行最低速度。
 stair_adaptive_unknown_speed_min = 0.25 # 方向暂不明确时保守但不原地磨蹭。
 stair_adaptive_unknown_speed_max = 0.34
 stair_adaptive_speed_alpha = 0.18 # 低通滤波，抑制深度噪声造成的命令摆动。
-maze_lin_vel_x = [0.12, 0.22] # 迷宫近障碍区域进一步降速。
+maze_lin_vel_x = [0.18, 0.30] # 迷宫保持足够脱困动量；近墙再由安全奖励主动减速。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
 goal_command_enabled = true # 用 Track 三维目标生成与真机 UWB 同语义的平滑速度/yaw 训练锚点。
@@ -412,10 +412,6 @@ max_reward = 1.0 # 此项单步奖励上限。
 weight = -1.5 # 防止朝目标反方向倒退。
 [rewards.backward_penalty.params] # 后退惩罚参数。
 deadband = 0.03 # 小于 0.03m/s 的轻微后退不计入。
-obstacle_threshold = -0.68
-front_rows = 6
-wall_score_threshold = 0.26
-temperature = 0.18
 
 [rewards.goal_heading_alignment] # 朝向目标奖励。
 weight = 0.30 # 降低静态朝向刷分。
@@ -545,7 +541,7 @@ temperature = 0.18 # 门控软化温度；越小越接近硬判断。
 front_cols = 12 # 观察前方 12 列高度扫描。
 
 [rewards.wall_collision] # 撞墙惩罚。
-weight = -9.0 # 强化真实碰墙和高速撞击惩罚。
+weight = -3.0 # 保留防撞，但降低固定扫描几何对未知地形的过拟合。
 [rewards.wall_collision.params] # 撞墙惩罚参数。
 obstacle_threshold = -0.70 # 墙体高度阈值。
 front_cols = 4 # 只看最前方 4 列判断即将撞墙。
@@ -553,44 +549,12 @@ body_y_start = 3 # 横向检测区域起始。
 body_y_end = 13 # 横向检测区域结束。
 wall_score_threshold = 0.45 # 墙体分数超过 0.45 才认为危险明显。
 temperature = 0.18 # 墙体判断软化温度。
-touch_penalty = 0.25 # 即使低速贴墙也给予明确惩罚。
-slow_speed = 0.0 # 从静止贴墙开始连续计罚，避免学会蹭墙。
-impact_speed = 0.35 # 0.35m/s 以上按高速撞击处理。
+touch_penalty = 0.12 # 轻微接触惩罚比例。
+slow_speed = 0.15 # 低于此速度认为是慢速贴墙。
+impact_speed = 0.55 # 高于此速度撞墙视为冲击。
 impact_penalty = 1.60 # 高速撞墙额外惩罚倍率。
 maze_goal_dist_gate = 20.0 # 只在接近迷宫/终点区域启用墙相关逻辑。
 maze_gate_obstacle_threshold = -0.70 # 迷宫门控使用的障碍阈值。
-
-[rewards.wall_approach_speed]
-weight = -6.0 # 整条赛道临墙仍高速前进时强制减速；楼梯上下文自动豁免。
-[rewards.wall_approach_speed.params]
-obstacle_threshold = -0.62
-front_rows = 9
-body_y_start = 3
-body_y_end = 13
-wall_score_threshold = 0.18
-safe_speed = 0.16
-temperature = 0.18
-
-[rewards.wall_escape_heading]
-weight = -0.80 # 前方被封堵仍直走时惩罚，促使原地/小半径转向脱困。
-[rewards.wall_escape_heading.params]
-obstacle_threshold = -0.68
-front_rows = 6
-body_y_start = 3
-body_y_end = 13
-wall_score_threshold = 0.30
-desired_yaw_rate = 0.35
-temperature = 0.18
-
-[rewards.wall_escape_motion]
-weight = 2.0 # 死角中奖励受控倒退并转向，楼梯上下文自动豁免。
-[rewards.wall_escape_motion.params]
-obstacle_threshold = -0.68
-front_rows = 6
-wall_score_threshold = 0.30
-target_reverse_speed = 0.16
-target_yaw_rate = 0.45
-temperature = 0.18
 
 [rewards.wall_stall_penalty] # 贴墙卡住惩罚。
 weight = -0.50 # 只作迷宫辅助。
@@ -646,22 +610,20 @@ radius = 0.55 # 位置间隔超过 0.55m 才算新的探索点。
 memory_size = 96 # 记忆最近 96 个探索点，避免重复刷。
 goal_heading_std = 1.0 # 探索方向和目标方向的容忍度。
 
-[rewards.maze_no_progress]
-weight = -5.0 # 长时间没有刷新目标进展时强制尝试新通道。
-[rewards.maze_no_progress.params]
-improvement_epsilon = 0.18
-grace_steps = 60
-ramp_steps = 100
-reset_steps = 900
+[rewards.maze_revisit_penalty] # 走出一段距离后回到旧位置，视为真实绕圈。
+weight = -0.45
+[rewards.maze_revisit_penalty.params]
+revisit_radius = 0.65
+min_path_gap = 2.5
 goal_radius = 1.0
 
-[rewards.maze_looping]
-weight = -4.0 # 对走了很长路径却仍回到原区域的真实闭环轨迹施罚。
-[rewards.maze_looping.params]
-min_steps = 80
-window_steps = 300
-min_travel = 1.0
-min_efficiency = 0.22
+[rewards.maze_no_progress]
+weight = -3.0 # 即使仍在移动，只要长期没有刷新目标距离也判定为绕圈。
+[rewards.maze_no_progress.params]
+improvement_epsilon = 0.18
+grace_steps = 80
+ramp_steps = 120
+reset_steps = 300
 goal_radius = 1.0
 
 [rewards.stuck_penalty] # 卡住惩罚。
