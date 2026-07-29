@@ -176,6 +176,10 @@ def build_monitor():
             .add_metric(metrics_name="reward_base_lateral_vel",
                         expr="avg(reward_base_lateral_vel{})")
             .end_panel()
+        .add_panel(name="非指令偏航惩罚", name_en="reward_uncommanded_yaw_rate", type="line")
+            .add_metric(metrics_name="reward_uncommanded_yaw_rate",
+                        expr="avg(reward_uncommanded_yaw_rate{})")
+            .end_panel()
         .add_panel(name="pitch roll 角速度惩罚", name_en="reward_ang_vel_xy", type="line")
             .add_metric(metrics_name="reward_ang_vel_xy",
                         expr="avg(reward_ang_vel_xy{})")
@@ -198,6 +202,10 @@ def build_monitor():
         .add_panel(name="步态对称性惩罚", name_en="reward_air_time_variance_penalty", type="line")
             .add_metric(metrics_name="reward_air_time_variance_penalty",
                         expr="avg(reward_air_time_variance_penalty{})")
+            .end_panel()
+        .add_panel(name="对角步态对称惩罚", name_en="reward_diagonal_gait_symmetry", type="line")
+            .add_metric(metrics_name="reward_diagonal_gait_symmetry",
+                        expr="avg(reward_diagonal_gait_symmetry{})")
             .end_panel()
         .add_panel(name="原地旋转惩罚", name_en="reward_pivot_turning", type="line")
             .add_metric(metrics_name="reward_pivot_turning",

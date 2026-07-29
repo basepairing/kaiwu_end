@@ -538,7 +538,13 @@ class RewardProcess(RewardProcessBase):
         asset = self._get_robot_asset()
         return torch.sum(torch.square(asset.data.joint_vel), dim=1)
 
-    def _reward_base_lateral_vel(self, command_name: str = "base_velocity"):
+    def _reward_base_lateral_vel(
+        self,
+        command_name: str = "base_velocity",
+        min_forward_command: float = 0.15,
+        max_lateral_command: float = 0.08,
+        max_yaw_command: float = 0.18,
+    ):
         """Penalize untracked lateral (Y-axis) velocity to prevent crab walking.
 
         惩罚**未被指令覆盖**的侧向速度，防止螃蟹步或横向侧滑。
@@ -554,19 +560,32 @@ class RewardProcess(RewardProcessBase):
         asset = self._get_robot_asset()
         cmd_vy = self._tracking_command(command_name)[:, 1]
         actual_vy = asset.data.root_lin_vel_b[:, 1]
-        return torch.square(actual_vy - cmd_vy)
+        command = self._tracking_command(command_name)
+        straight_gate = (
+            (command[:, 0] > min_forward_command)
+            & (torch.abs(command[:, 1]) < max_lateral_command)
+            & (torch.abs(command[:, 2]) < max_yaw_command)
+        )
+        return straight_gate.float() * torch.square(actual_vy - cmd_vy)
 
     def _reward_uncommanded_yaw_rate(
         self,
         command_name: str = "base_velocity",
         yaw_cmd_threshold: float = 0.05,
         deadband: float = 0.05,
+        min_forward_command: float = 0.15,
+        max_lateral_command: float = 0.08,
     ):
         """Penalize yaw rotation when the yaw command is near zero."""
         asset = self._get_robot_asset()
         cmd_yaw = self._tracking_command(command_name)[:, 2]
         yaw_rate = torch.abs(asset.data.root_ang_vel_b[:, 2])
-        no_turn_cmd = torch.abs(cmd_yaw) < yaw_cmd_threshold
+        command = self._tracking_command(command_name)
+        no_turn_cmd = (
+            (torch.abs(cmd_yaw) < yaw_cmd_threshold)
+            & (command[:, 0] > min_forward_command)
+            & (torch.abs(command[:, 1]) < max_lateral_command)
+        )
         excess_yaw = torch.clamp(yaw_rate - deadband, min=0.0)
         return no_turn_cmd.float() * torch.square(excess_yaw)
 
@@ -588,6 +607,8 @@ class RewardProcess(RewardProcessBase):
         command_name: str = "base_velocity",
         min_command: float = 0.10,
         max_phase_time: float = 0.40,
+        max_lateral_command: float = 0.08,
+        max_yaw_command: float = 0.18,
     ):
         """Penalize phase mismatch inside the two diagonal trot pairs.
 
@@ -620,8 +641,13 @@ class RewardProcess(RewardProcessBase):
         contact_error = torch.square(current_contact[:, 0] - current_contact[:, 3])
         contact_error += torch.square(current_contact[:, 1] - current_contact[:, 2])
 
-        moving = torch.norm(self._tracking_command(command_name)[:, :2], dim=1) > min_command
-        return moving.float() * (air_error + contact_error)
+        command = self._tracking_command(command_name)
+        straight_motion = (
+            (command[:, 0] > min_command)
+            & (torch.abs(command[:, 1]) < max_lateral_command)
+            & (torch.abs(command[:, 2]) < max_yaw_command)
+        )
+        return straight_motion.float() * (air_error + contact_error)
 
     def _reward_pivot_turning(
         self,
