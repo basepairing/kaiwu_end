@@ -14,6 +14,10 @@ import time
 from typing import Dict, Optional, Tuple
 from agent_ppo.conf.conf import Config
 from agent_ppo.feature.definition import RolloutStorage
+from agent_ppo.feature.velocity_curriculum import (
+    VelocityCurriculum,
+    sample_rollout_velocity_stats,
+)
 from tools.train_env_conf_validate import check_usr_conf
 from tools.utils import load_reward_keys_from_monitor_config
 import torch
@@ -460,7 +464,7 @@ class TrackSim2RealAugmenter:
 
 
 
-class VelocityCurriculum:
+class _LegacyInlineVelocityCurriculum:
     """Performance-based velocity curriculum, mirroring terrain curriculum logic.
 
     Promotes to next velocity stage when mean reward_track_lin_vel_xy >
@@ -881,8 +885,20 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     # 閫熷害璇剧▼锛氱嫭绔嬩簬鍦板舰璇剧▼鎵╁ぇ閫熷害鎸囦护鑼冨洿銆?    # 鍦板舰闅惧害鐢?TOML difficulty_range=[0,1.0] + 10 涓绋嬫。浣嶇嫭绔嬮檺鍒讹紝
     # 鍒濆鏀剧疆绛夌骇涓婇檺涓?0锛涢€熷害鑼冨洿鐢?VelocityCurriculum 閫愰樁鎵╁ぇ銆?
     vel_curriculum = None
+    vel_runtime_updates = False
     if "velocity_curriculum" in usr_conf:
-        vel_curriculum = VelocityCurriculum(logger, usr_conf)
+        vel_runtime_updates = bool(
+            usr_conf["velocity_curriculum"].get("runtime_command_updates", False)
+        )
+        if vel_runtime_updates:
+            vel_curriculum = VelocityCurriculum(logger, usr_conf)
+            last_obs, last_critic_obs = vel_curriculum.initialize_runtime(
+                env, last_obs, last_critic_obs
+            )
+        else:
+            # Standard configs also use Isaac Lab's built-in terrain
+            # curriculum; preserve their established command update path.
+            vel_curriculum = _LegacyInlineVelocityCurriculum(logger, usr_conf)
 
     nav_controller = None
     sim2real = None
@@ -942,18 +958,47 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
         # Phase 1.5: Velocity Curriculum Check (performance-based, before ep_infos.clear)
         # 闃舵1.5锛氶€熷害璇剧▼妫€鏌ワ紙鎬ц兘椹卞姩锛屽繀椤诲湪 ep_infos.clear() 涔嬪墠璋冪敤锛?
-        vel_reset = False
+        vel_stage_changed = False
         if vel_curriculum is not None:
-            last_obs, last_critic_obs, vel_reset = vel_curriculum.check_and_update(
+            last_obs, last_critic_obs, vel_stage_changed = vel_curriculum.check_and_update(
                 ep_infos, usr_conf, env, last_obs, last_critic_obs, rollout_stats=storage_stats
             )
-        # If env.reset was triggered by a stage change, stale accumulated rewards
-        # from interrupted episodes must be discarded to prevent corrupting rewbuffer.
-        if vel_reset:
-            cur_reward_sum.zero_()
-            cur_episode_length.zero_()
-            if nav_controller is not None:
-                nav_controller.reset(agent.num_envs, agent.device)
+            contact_penalty = getattr(vel_curriculum, "last_contact_penalty", None)
+            stuck_penalty = getattr(vel_curriculum, "last_stuck_penalty", None)
+            standing_speed = getattr(vel_curriculum, "last_standing_speed", None)
+            if contact_penalty is not None:
+                storage_stats["vel_curriculum_contact_penalty"] = (
+                    contact_penalty
+                )
+            if stuck_penalty is not None:
+                storage_stats["vel_curriculum_stuck_penalty"] = (
+                    stuck_penalty
+                )
+            if standing_speed is not None:
+                storage_stats["vel_curriculum_standing_speed"] = (
+                    standing_speed
+                )
+            if vel_runtime_updates:
+                storage_stats["vel_curriculum_safety_available"] = float(
+                    vel_curriculum.last_safety_available
+                )
+                storage_stats["vel_curriculum_safety_ok"] = float(
+                    vel_curriculum.last_safety_ok
+                )
+                storage_stats["vel_curriculum_safety_age"] = float(
+                    vel_curriculum.safety_age_updates
+                )
+        if vel_stage_changed:
+            if vel_runtime_updates:
+                logger.info(
+                    "[VelocityCurriculum] Runtime commands and observation command "
+                    "slices were updated without resetting physical episodes."
+                )
+            else:
+                cur_reward_sum.zero_()
+                cur_episode_length.zero_()
+                if nav_controller is not None:
+                    nav_controller.reset(agent.num_envs, agent.device)
 
         # Phase 2: Policy Update
         # 闃舵2锛氱瓥鐣ユ洿鏂?        # framework=True lets the framework directly call back to the business layer,
@@ -1234,45 +1279,9 @@ def _compute_advantages_and_returns(
 
 
 def _sample_rollout_tracking_stats(storage, usr_conf, logger=None):
-    """Estimate velocity-tracking curriculum metrics from rollout critic obs.
+    """Return moving-only curriculum metrics and fixed low-speed diagnostics."""
 
-    This avoids waiting for completed episodes.  With long stable episodes,
-    ``infos["episode"]`` may be absent for many PPO updates, so an episode-only
-    curriculum can remain stuck at zero even though the policy is already
-    tracking commands well.
-
-    critic_obs layout:
-      [0:3] base_lin_vel, [9:12] velocity command.
-    """
-    critic_obs = getattr(storage, "privileged_observations", None)
-    if critic_obs is None or storage.step <= 0 or critic_obs.shape[-1] < 12:
-        return {}
-
-    reward_conf = usr_conf.get("rewards", {}).get("track_lin_vel_xy", {})
-    params = reward_conf.get("params", {})
-    weight = abs(float(reward_conf.get("weight", 1.0)))
-    std = float(params.get("std", 0.25))
-    if weight <= 1e-6:
-        weight = 1.0
-    if std <= 1e-6:
-        if logger is not None:
-            logger.warning(
-                "[VelocityCurriculumDebug] invalid track_lin_vel_xy std in TOML; "
-                f"std={std}, falling back to 0.25"
-            )
-        std = 0.25
-
-    rollout_critic_obs = critic_obs[:storage.step]
-    actual_xy = rollout_critic_obs[..., 0:2]
-    command_xy = rollout_critic_obs[..., 9:11]
-    squared_error = torch.sum(torch.square(actual_xy - command_xy), dim=-1)
-    tracking_ratio = torch.exp(-squared_error / (std * std)).mean().item()
-    tracking_reward = tracking_ratio * weight
-
-    return {
-        "rollout_track_lin_vel_xy_ratio": tracking_ratio,
-        "rollout_track_lin_vel_xy_reward": tracking_reward,
-    }
+    return sample_rollout_velocity_stats(storage, usr_conf, logger)
 
 
 def _get_isaac_env(env):

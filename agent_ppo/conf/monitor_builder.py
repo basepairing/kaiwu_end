@@ -153,6 +153,22 @@ def build_monitor():
             .add_metric(metrics_name="vel_curriculum_stage",
                         expr="avg(vel_curriculum_stage{})")
             .end_panel()
+        .add_panel(name="课程站立速度", name_en="vel_curriculum_standing_speed", type="line")
+            .add_metric(metrics_name="vel_curriculum_standing_speed",
+                        expr="avg(vel_curriculum_standing_speed{})")
+            .end_panel()
+        .add_panel(name="课程安全闸", name_en="vel_curriculum_safety_gate", type="line")
+            .add_metric(metrics_name="contact_penalty",
+                        expr="avg(vel_curriculum_contact_penalty{})")
+            .add_metric(metrics_name="stuck_penalty",
+                        expr="avg(vel_curriculum_stuck_penalty{})")
+            .add_metric(metrics_name="safety_available",
+                        expr="avg(vel_curriculum_safety_available{})")
+            .add_metric(metrics_name="safety_ok",
+                        expr="avg(vel_curriculum_safety_ok{})")
+            .add_metric(metrics_name="safety_age",
+                        expr="avg(vel_curriculum_safety_age{})")
+            .end_panel()
         .end_group()
 
         # ==============================================================
@@ -299,6 +315,14 @@ def build_monitor():
             .add_metric(metrics_name="reward_goal_velocity_projection",
                         expr="avg(reward_goal_velocity_projection{})")
             .end_panel()
+        .add_panel(name="命令相对超速", name_en="reward_command_relative_overspeed", type="line")
+            .add_metric(metrics_name="reward_command_relative_overspeed",
+                        expr="avg(reward_command_relative_overspeed{})")
+            .end_panel()
+        .add_panel(name="绝对速度域超速", name_en="reward_forward_overspeed_penalty", type="line")
+            .add_metric(metrics_name="reward_forward_overspeed_penalty",
+                        expr="avg(reward_forward_overspeed_penalty{})")
+            .end_panel()
         .add_panel(name="逆向惩罚", name_en="reward_goal_backtrack_penalty", type="line")
             .add_metric(metrics_name="reward_goal_backtrack_penalty",
                         expr="avg(reward_goal_backtrack_penalty{})")
@@ -426,6 +450,46 @@ def build_monitor():
         .add_panel(name="pitch roll 角速度", name_en="obs_ang_vel_xy", type="line")
             .add_metric(metrics_name="obs_ang_vel_xy",
                         expr="avg(obs_ang_vel_xy{})")
+            .end_panel()
+        .end_group()
+
+        # Fixed command buckets expose slow-gait regressions without changing
+        # the official evaluation configuration.  The 0.10-0.15 guard bucket
+        # should remain empty: commands are either exact zero or >= 0.15.
+        .add_group(group_name="低速步态诊断", group_name_en="low_speed_gait")
+        .add_panel(name="速度桶样本占比", name_en="velocity_bucket_coverage", type="line")
+            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_sample_ratio{})")
+            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_sample_ratio{})")
+            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_sample_ratio{})")
+            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_sample_ratio{})")
+            .end_panel()
+        .add_panel(name="速度桶前向MAE", name_en="velocity_bucket_mae", type="line")
+            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_mae{})")
+            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_mae{})")
+            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_mae{})")
+            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_mae{})")
+            .end_panel()
+        .add_panel(name="速度桶相对超速", name_en="velocity_bucket_overspeed", type="line")
+            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_relative_overspeed{})")
+            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_relative_overspeed{})")
+            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_relative_overspeed{})")
+            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_relative_overspeed{})")
+            .end_panel()
+        .add_panel(name="速度桶实际前向速度", name_en="velocity_bucket_actual_vx", type="line")
+            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_actual_vx{})")
+            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_actual_vx{})")
+            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_actual_vx{})")
+            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_actual_vx{})")
+            .end_panel()
+        .add_panel(name="速度桶机身俯仰横滚角速度", name_en="velocity_bucket_ang_vel_xy", type="line")
+            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_ang_vel_xy{})")
+            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_ang_vel_xy{})")
+            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_ang_vel_xy{})")
+            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_ang_vel_xy{})")
+            .end_panel()
+        .add_panel(name="精确零速站立", name_en="exact_stop_gait", type="line")
+            .add_metric(metrics_name="sample_ratio", expr="avg(vel_exact_stop_sample_ratio{})")
+            .add_metric(metrics_name="actual_xy_speed", expr="avg(vel_exact_stop_actual_xy_speed{})")
             .end_panel()
         .end_group()
         .build()

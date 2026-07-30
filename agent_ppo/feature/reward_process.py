@@ -1064,6 +1064,38 @@ class RewardProcess(RewardProcessBase):
         overspeed = torch.clamp(vx - speed_limit, min=0.0)
         return torch.square(overspeed / max(scale, 1e-6))
 
+    def _reward_command_relative_overspeed(
+        self,
+        command_name: str = "base_velocity",
+        max_command: float = 0.60,
+        deadband: float = 0.06,
+        scale: float = 0.15,
+        max_penalty: float = 4.0,
+    ):
+        """Bound the penalty for moving faster than the current command.
+
+        Goal progress is intentionally capped rather than made negative above
+        the command.  This separate term supplies the missing corrective
+        gradient for slow commands while its deadband and hard cap preserve the
+        short velocity transients needed on stairs.
+        """
+        robot = self._get_robot_asset()
+        actual_vx = robot.data.root_lin_vel_b[:, 0]
+        max_command_value = max(float(max_command), 0.0)
+        command_vx = torch.clamp(
+            self._tracking_command(command_name)[:, 0],
+            min=0.0,
+            max=max_command_value,
+        )
+        # The absolute-domain term owns vx > max_command.  Saturating here
+        # prevents two quadratic penalties from stacking on the same excess.
+        bounded_actual_vx = torch.clamp(actual_vx, max=max_command_value)
+        excess = torch.relu(
+            bounded_actual_vx - command_vx - max(float(deadband), 0.0)
+        )
+        penalty = torch.square(excess / max(float(scale), 1.0e-6))
+        return torch.clamp(penalty, max=max(float(max_penalty), 0.0))
+
     def _reward_goal_backtrack_penalty(
         self,
         deadband: float = 0.02,

@@ -62,9 +62,54 @@ lin_vel_y = [-0.0, 0.0]
 ang_vel_z = [-1.2, 1.2]
 
 [commands.ranges]
-lin_vel_x = [0.0, 0.60]  # 覆盖停止、起步、真机慢走到0.6上限；不再只训练高速步态。
+lin_vel_x = [0.50, 0.60]  # Warm-start先保住旧模型的稳定步态，再由速度课程逐步引入慢速。
 lin_vel_y = [0.0, 0.0]
 ang_vel_yaw = [0.0, 0.0]  # 不让随机 yaw command 与避障方向互相打架。
+
+[velocity_curriculum]
+# 只扩展训练命令的前向速度下界；评估配置和 commands.limit 保持不变。
+runtime_command_updates = true
+promote_threshold = 0.70
+demote_threshold = 0.45
+promote_count = 5
+demote_count = 3
+min_stage_updates = [60, 80, 100, 100]
+demote_grace_updates = 8
+moving_command_threshold = 0.15
+
+# 精确零速样本单独训练站立，避免连续采样落入 0.05-0.15 的奖励冲突区。
+# 官方评估时策略观测由下方 eval_command_override 固定为 0.55，因此该保护带
+# 不会造成评估命令盲区；vel_bin_010_015 coverage 应保持为 0。
+standing_fraction = 0.10
+max_standing_speed = 0.10
+
+# 追踪达标但接触或卡障恶化时禁止晋级，并允许自动降级。
+require_safety_metrics = true
+safety_metric_max_age_updates = 20
+max_undesired_contact_penalty = 0.03
+max_stuck_penalty = 0.02
+enforce_constant_upper = true
+enforce_zero_lateral_yaw = true
+
+[[velocity_curriculum.stages]]
+lin_vel_x = [0.50, 0.60]
+lin_vel_y = [0.0, 0.0]
+ang_vel_yaw = [0.0, 0.0]
+
+[[velocity_curriculum.stages]]
+lin_vel_x = [0.35, 0.60]
+lin_vel_y = [0.0, 0.0]
+ang_vel_yaw = [0.0, 0.0]
+
+[[velocity_curriculum.stages]]
+lin_vel_x = [0.20, 0.60]
+lin_vel_y = [0.0, 0.0]
+ang_vel_yaw = [0.0, 0.0]
+
+[[velocity_curriculum.stages]]
+lin_vel_x = [0.15, 0.60]
+lin_vel_y = [0.0, 0.0]
+ang_vel_yaw = [0.0, 0.0]
 
 [navigation]
 enabled = false
@@ -319,7 +364,7 @@ weight = 2.20
 [rewards.goal_velocity_projection.params]
 max_speed = 0.60
 command_name = "base_velocity"
-min_command = 0.10
+min_command = 0.15
 relieve_when_blocked = true
 blocker_obstacle_threshold = -0.62
 blocker_temperature = 0.16
@@ -330,6 +375,15 @@ weight = -0.35  # 只惩罚越过真机支持域，不压制0.15-0.60内的速�
 [rewards.forward_overspeed_penalty.params]
 speed_limit = 0.60
 scale = 0.10
+
+[rewards.command_relative_overspeed]
+weight = -0.20  # Conservative bounded correction for charging above a slow command.
+[rewards.command_relative_overspeed.params]
+command_name = "base_velocity"
+max_command = 0.60
+deadband = 0.06
+scale = 0.15
+max_penalty = 4.0
 
 [rewards.goal_backtrack_penalty]
 weight = -2.0
@@ -456,7 +510,7 @@ blocked_detour_bonus = 0.65  # 被墙挡住时，绕行探索也能获得有限�
 [rewards.stuck_penalty]
 weight = -1.4
 [rewards.stuck_penalty.params]
-min_command = 0.05
+min_command = 0.15
 still_speed = 0.13
 
 # Dormant asymmetric Sim-to-Real implementation.  It is intentionally disabled
