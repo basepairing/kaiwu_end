@@ -106,7 +106,7 @@ lag_penalty_scale = 1.25
 min_command = 0.10
 
 [rewards.track_ang_vel_z]
-weight = 0.05
+weight = 0.20  # 恢复转向学习信号；过低会让迷宫内掉头和出墙角能力退化。
 [rewards.track_ang_vel_z.params]
 std = 0.35
 command_name = "base_velocity"
@@ -206,7 +206,7 @@ weight = -0.04  # 脚撞障碍/台阶侧面惩罚；减轻一点，避免把台�
 weight = -1.0e-4
 
 [rewards.base_lateral_vel]
-weight = -0.12
+weight = 0.0  # 暂停参与优化：真机回正项曾压低前进/转向能力，保留指标用于消融观察。
 [rewards.base_lateral_vel.params]
 command_name = "base_velocity"
 min_forward_command = 0.15
@@ -220,7 +220,7 @@ weight = -0.025
 # physical robot.  The yaw term automatically switches off for real turn
 # commands, so maze cornering is not penalized.
 [rewards.uncommanded_yaw_rate]
-weight = -0.03
+weight = 0.0  # 暂停硬惩罚，避免策略为减少偏航而拒绝迷宫转向。
 [rewards.uncommanded_yaw_rate.params]
 command_name = "base_velocity"
 yaw_cmd_threshold = 0.08
@@ -231,7 +231,7 @@ max_lateral_command = 0.08
 # Enforce the two diagonal trot pairs rather than forcing all four feet into
 # the same phase.  This produces a straighter, symmetric and less jumpy gait.
 [rewards.diagonal_gait_symmetry]
-weight = -0.04
+weight = 0.0  # 接触相位对称不能替代稳定前进目标，先停止反向塑形。
 [rewards.diagonal_gait_symmetry.params]
 command_name = "base_velocity"
 min_command = 0.15
