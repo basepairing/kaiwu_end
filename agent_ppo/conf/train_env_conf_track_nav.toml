@@ -57,12 +57,12 @@ pos = [0.0, 0.0, 0.35]  # 出生机身高度；过低容易开局蹲，过高容
 resampling_time = [2.5, 4.0]
 
 [commands.limit]
-lin_vel_x = [0.0, 0.80]
+lin_vel_x = [0.0, 0.60]
 lin_vel_y = [-0.0, 0.0]
 ang_vel_z = [-1.2, 1.2]
 
 [commands.ranges]
-lin_vel_x = [0.55, 0.80]  # 覆盖部署上限0.55，同时保留 K16 的0.8步态支持域。
+lin_vel_x = [0.0, 0.60]  # 覆盖停止、起步、真机慢走到0.6上限；不再只训练高速步态。
 lin_vel_y = [0.0, 0.0]
 ang_vel_yaw = [0.0, 0.0]  # 不让随机 yaw command 与避障方向互相打架。
 
@@ -71,8 +71,8 @@ enabled = false
 
 [rl_navigation]
 phase_command_enabled = false
-pre_maze_lin_vel_x = [0.55, 0.80]
-maze_lin_vel_x = [0.55, 0.80]
+pre_maze_lin_vel_x = [0.0, 0.60]
+maze_lin_vel_x = [0.0, 0.60]
 phase_ang_vel_yaw = [0.0, 0.0]
 phase_command_resample_steps = 96
 
@@ -94,7 +94,7 @@ std = 0.22
 command_name = "base_velocity"
 
 [rewards.command_speed_advantage]
-weight = 1.80
+weight = 0.0  # 不再奖励跑得比命令更快；低速命令必须真正产生低速步态。
 [rewards.command_speed_advantage.params]
 command_name = "base_velocity"
 deadband = 0.00
@@ -106,7 +106,7 @@ lag_penalty_scale = 1.25
 min_command = 0.10
 
 [rewards.track_ang_vel_z]
-weight = 0.20  # 恢复转向学习信号；过低会让迷宫内掉头和出墙角能力退化。
+weight = 0.0  # yaw命令恒为0，启用该项会错误惩罚goal+scan自主转弯。
 [rewards.track_ang_vel_z.params]
 std = 0.35
 command_name = "base_velocity"
@@ -187,7 +187,7 @@ joint_vel_scale = 0.1
 weight = -0.18
 [rewards.commanded_still_penalty.params]
 command_name = "base_velocity"
-cmd_threshold = 0.08
+cmd_threshold = 0.15  # 与stand_still_motion一致；近零命令按稳定站立训练，不催促迈步。
 still_speed_threshold = 0.12
 
 [rewards.feet_air_time]
@@ -228,10 +228,10 @@ deadband = 0.08
 min_forward_command = 0.15
 max_lateral_command = 0.08
 
-# Enforce the two diagonal trot pairs rather than forcing all four feet into
-# the same phase.  This produces a straighter, symmetric and less jumpy gait.
+# Dormant until the implementation checks both within-pair synchrony and
+# opposite phase between diagonal pairs without penalizing navigation turns.
 [rewards.diagonal_gait_symmetry]
-weight = 0.0  # 接触相位对称不能替代稳定前进目标，先停止反向塑形。
+weight = 0.0  # 当前实现不能排除四脚同相跳步，且会误罚迷宫转弯；停用待独立重做。
 [rewards.diagonal_gait_symmetry.params]
 command_name = "base_velocity"
 min_command = 0.15
@@ -295,7 +295,7 @@ posture_weight = 0.55
 # 墙体奖励只按当前 height scan 几何启用，不再用距终点 10/20m 猜测是否进入迷宫。
 # -----------------------------------------------------------------------------
 [rewards.forward_heading_velocity]
-weight = 0.42  # 保留 K16 的前进步态引导，局部避障交给 obstacle_detour。
+weight = 0.0  # 固定目标速度会覆盖低速命令；方向由goal projection负责。
 [rewards.forward_heading_velocity.params]
 target_speed = 0.58
 max_reward = 1.0
@@ -317,16 +317,18 @@ blocker_front_cols = 6
 [rewards.goal_velocity_projection]
 weight = 2.20
 [rewards.goal_velocity_projection.params]
-max_speed = 0.80
+max_speed = 0.60
+command_name = "base_velocity"
+min_command = 0.10
 relieve_when_blocked = true
 blocker_obstacle_threshold = -0.62
 blocker_temperature = 0.16
 blocker_front_cols = 6
 
 [rewards.forward_overspeed_penalty]
-weight = 0.0  # K16 支持0.8m/s，不再把它的正常速度当成超速。
+weight = -0.35  # 只惩罚越过真机支持域，不压制0.15-0.60内的速度学习。
 [rewards.forward_overspeed_penalty.params]
-speed_limit = 0.85
+speed_limit = 0.60
 scale = 0.10
 
 [rewards.goal_backtrack_penalty]

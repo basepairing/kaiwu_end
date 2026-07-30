@@ -326,7 +326,7 @@ class Config:
 
     # Default stage; can be overridden by TOML env_conf.task_name during eval.
     # 默认阶段；eval 时可由 TOML env_conf.task_name 覆盖。
-    CURRENT = TrackLBCLocoConfig
+    CURRENT = TrackNavConfig
 
     @staticmethod
     def load_conf(logger):

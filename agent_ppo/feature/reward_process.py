@@ -956,16 +956,32 @@ class RewardProcess(RewardProcessBase):
     def _reward_goal_velocity_projection(
         self,
         max_speed: float = 0.75,
+        command_name: str = "base_velocity",
+        min_command: float = 0.10,
         relieve_when_blocked: bool = False,
         blocker_obstacle_threshold: float = -0.62,
         blocker_temperature: float = 0.16,
         blocker_front_cols: int = 6,
     ):
-        """Reward body velocity projected onto the target direction."""
+        """Reward goal-directed velocity, capped by the commanded forward speed.
+
+        A fixed projection cap rewards the same high speed even when a slow gait
+        was commanded.  Cap the useful projection at the current command and
+        normalize by that command so all active speed buckets receive equal
+        credit for correct tracking and exceeding the command never earns more.
+        """
         robot = self._get_robot_asset()
         _, dist, goal_dir = self._goal_vector_body()
         body_xy = robot.data.root_lin_vel_b[:, :2]
         projection = torch.sum(body_xy * goal_dir, dim=1)
+        command_vx = torch.clamp(
+            self._tracking_command(command_name)[:, 0], min=0.0, max=max_speed
+        )
+        active = command_vx >= min_command
+        capped_projection = torch.maximum(
+            torch.minimum(projection, command_vx), -command_vx
+        )
+        command_scale = torch.clamp(command_vx, min=min_command)
         relief = self._goal_block_relief(
             relieve_when_blocked,
             blocker_obstacle_threshold,
@@ -973,7 +989,8 @@ class RewardProcess(RewardProcessBase):
             blocker_front_cols,
         )
         return (
-            torch.clamp(projection / max(max_speed, 1e-6), min=-1.0, max=1.0)
+            torch.clamp(capped_projection / command_scale, min=-1.0, max=1.0)
+            * active.float()
             * (dist > 0.6).float()
             * relief
         )
@@ -1041,7 +1058,7 @@ class RewardProcess(RewardProcessBase):
         )
         return stair_gate * (forward + up_weight * vertical_match)
     def _reward_forward_overspeed_penalty(self, speed_limit: float = 0.55, scale: float = 0.10):
-        """Penalize forward speed above the fixed transition-stage limit."""
+        """Penalize forward speed above the configured teacher speed domain."""
         robot = self._get_robot_asset()
         vx = robot.data.root_lin_vel_b[:, 0]
         overspeed = torch.clamp(vx - speed_limit, min=0.0)
