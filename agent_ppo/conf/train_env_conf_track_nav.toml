@@ -570,6 +570,38 @@ goal_dist_threshold = 0.8 # 离目标 0.8m 内不强扣，避免终点附近误�
 maze_goal_dist_gate = 20.0 # 只在迷宫/终点附近启用。
 maze_gate_obstacle_threshold = -0.70 # 迷宫门控障碍阈值。
 
+[rewards.persistent_wall_push]
+weight = -5.0
+[rewards.persistent_wall_push.params]
+obstacle_threshold = -0.68
+front_cols = 7
+body_y_start = 3
+body_y_end = 13
+wall_score_threshold = 0.24
+temperature = 0.18
+min_command = 0.10
+slow_speed = 0.16
+min_progress = 0.002
+grace_steps = 12
+ramp_steps = 55
+
+[rewards.blocked_turn_recovery]
+weight = 0.35
+[rewards.blocked_turn_recovery.params]
+obstacle_threshold = -0.68
+front_cols = 7
+body_y_start = 3
+body_y_end = 13
+wall_score_threshold = 0.24
+temperature = 0.18
+min_command = 0.10
+slow_speed = 0.16
+min_progress = 0.002
+grace_steps = 12
+target_yaw_rate = 0.55
+yaw_sigma = 0.35
+min_turn_command = 0.12
+
 [rewards.wall_proximity] # 靠墙过近惩罚。
 weight = -0.08 # 降低对仿真墙体外观的依赖。
 [rewards.wall_proximity.params] # 靠墙惩罚参数。
@@ -614,9 +646,9 @@ goal_heading_std = 1.0 # 探索方向和目标方向的容忍度。
 weight = -3.0 # 即使仍在移动，只要长期没有刷新目标距离也判定为绕圈。
 [rewards.maze_no_progress.params]
 improvement_epsilon = 0.18
-grace_steps = 80
-ramp_steps = 120
-reset_steps = 300
+grace_steps = 180
+ramp_steps = 180
+reset_steps = 600
 goal_radius = 1.0
 
 [rewards.stuck_penalty] # 卡住惩罚。

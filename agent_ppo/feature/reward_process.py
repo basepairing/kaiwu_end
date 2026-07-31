@@ -1770,6 +1770,98 @@ class RewardProcess(RewardProcessBase):
         )
         return wall_intensity * stall_gate * maze_gate
 
+    def _persistent_front_block_state(
+        self,
+        obstacle_threshold: float = -0.68,
+        front_cols: int = 7,
+        body_y_start: int = 3,
+        body_y_end: int = 13,
+        wall_score_threshold: float = 0.24,
+        temperature: float = 0.18,
+        min_command: float = 0.10,
+        slow_speed: float = 0.16,
+        min_progress: float = 0.002,
+    ):
+        """Detect persistent wall pushing without treating stairs as walls."""
+        step = int(getattr(self.env, "common_step_counter", -1))
+        cached = getattr(self.env, "_persistent_front_block_cache", None)
+        if cached is not None and getattr(self.env, "_persistent_front_block_step", None) == step:
+            return cached
+
+        grid = self._height_grid()
+        _, distance = self._goal_delta_body()
+        zeros = torch.zeros_like(distance)
+        if grid is None:
+            result = (zeros, zeros, zeros)
+            self.env._persistent_front_block_cache = result
+            self.env._persistent_front_block_step = step
+            return result
+
+        robot = self._get_robot_asset()
+        cols = max(1, min(int(front_cols), grid.shape[2]))
+        sector = grid[:, body_y_start:body_y_end, :cols]
+        wall_score = self._wall_score_from_sector(sector, obstacle_threshold, temperature)
+        wall_intensity = torch.clamp(
+            (wall_score - float(wall_score_threshold)) / max(1.0 - float(wall_score_threshold), 1.0e-6),
+            0.0,
+            1.0,
+        )
+        command = self._tracking_command("base_velocity")
+        body_speed = torch.linalg.norm(robot.data.root_lin_vel_b[:, :2], dim=1)
+        previous = getattr(self.env, "_persistent_block_prev_distance", None)
+        if previous is None or previous.shape != distance.shape:
+            previous = distance.clone()
+        progress = previous - distance
+        done = self._done_mask()
+        self.env._persistent_block_prev_distance = distance.clone()
+
+        non_stair = 1.0 - torch.clamp(self._stair_context_gate(), 0.0, 1.0)
+        active = (
+            (command[:, 0] > float(min_command))
+            & (body_speed < float(slow_speed))
+            & (progress < float(min_progress))
+            & (wall_intensity > 0.0)
+            & ~done
+        )
+        active_strength = active.float() * wall_intensity * non_stair
+        counter = getattr(self.env, "_persistent_front_block_steps", None)
+        if counter is None or counter.shape != distance.shape:
+            counter = torch.zeros_like(distance, dtype=torch.long)
+        counter = torch.where(active_strength > 0.15, counter + 1, torch.zeros_like(counter))
+        counter = torch.where(done, torch.zeros_like(counter), counter)
+        self.env._persistent_front_block_steps = counter.clone()
+
+        result = (active_strength, counter.float(), torch.abs(command[:, 2]))
+        self.env._persistent_front_block_cache = result
+        self.env._persistent_front_block_step = step
+        return result
+
+    def _reward_persistent_wall_push(self, grace_steps: int = 12, ramp_steps: int = 55, **kwargs):
+        """Strongly penalize continuing to push a wall after a reaction window."""
+        intensity, blocked_steps, _ = self._persistent_front_block_state(**kwargs)
+        persistence = torch.clamp(
+            torch.relu(blocked_steps - float(grace_steps)) / max(float(ramp_steps), 1.0),
+            0.0,
+            1.0,
+        )
+        return intensity * persistence
+
+    def _reward_blocked_turn_recovery(
+        self,
+        grace_steps: int = 12,
+        target_yaw_rate: float = 0.55,
+        yaw_sigma: float = 0.35,
+        min_turn_command: float = 0.12,
+        **kwargs,
+    ):
+        """Reward a controlled escape turn only when navigation requests it."""
+        intensity, blocked_steps, turn_command = self._persistent_front_block_state(**kwargs)
+        actual_yaw = torch.abs(self._get_robot_asset().data.root_ang_vel_b[:, 2])
+        target = torch.clamp(turn_command, min=float(min_turn_command), max=float(target_yaw_rate))
+        tracking = torch.exp(-torch.square(actual_yaw - target) / max(float(yaw_sigma) ** 2, 1.0e-6))
+        gate = (blocked_steps > float(grace_steps)).float() * (turn_command > float(min_turn_command)).float()
+        return intensity * gate * tracking
+
     def _reward_open_space(
         self,
         obstacle_threshold: float = -0.35,
@@ -1933,17 +2025,16 @@ class RewardProcess(RewardProcessBase):
         self.env._maze_best_goal_distance = best.clone()
         self.env._maze_no_progress_steps = steps.clone()
 
-        grid = self._height_grid()
-        if grid is None:
-            return torch.zeros_like(distance)
-        maze_gate = self._maze_context_gate(grid)
-        maze_gate = maze_gate * (1.0 - self._stair_context_gate())
+        # Loops can occur before the final maze as well.  Stair traversal is
+        # excluded because safe climbing need not reduce planar distance every
+        # few frames.
+        route_gate = 1.0 - torch.clamp(self._stair_context_gate(), 0.0, 1.0)
         penalty = torch.clamp(
             torch.relu(steps.float() - float(grace_steps)) / max(float(ramp_steps), 1.0),
             0.0,
             1.0,
         )
-        return penalty * maze_gate * (distance > float(goal_radius)).float()
+        return penalty * route_gate * (distance > float(goal_radius)).float()
 
     def _reward_wall_buffer(
         self,
