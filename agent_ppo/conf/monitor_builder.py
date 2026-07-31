@@ -34,6 +34,100 @@ def build_monitor():
 
     config_dict = (
         monitor.title("四足机器人导航")
+        # LBC 真值面板必须置顶：以下数据只来自固定的学生独立闭环环境，
+        # 教师接管的轨迹不会混入，因此可用于选模型。
+        .add_group(group_name="LBC学生闭环", group_name_en="lbc_student_closed_loop")
+        .add_panel(name="独立回合表现", name_en="lbc_pure_episode", type="line")
+            .add_metric(metrics_name="lbc_pure_student_episode_reward", expr="avg(lbc_pure_student_episode_reward{})")
+            .add_metric(metrics_name="lbc_pure_student_episode_length", expr="avg(lbc_pure_student_episode_length{})")
+            .end_panel()
+        .add_panel(name="终止与超时率", name_en="lbc_pure_termination", type="line")
+            .add_metric(metrics_name="lbc_pure_student_termination_rate", expr="avg(lbc_pure_student_termination_rate{})")
+            .add_metric(metrics_name="lbc_pure_student_timeout_rate", expr="avg(lbc_pure_student_timeout_rate{})")
+            .end_panel()
+        .add_panel(name="独立步进回报", name_en="lbc_pure_step_reward", type="line")
+            .add_metric(metrics_name="lbc_pure_student_step_reward", expr="avg(lbc_pure_student_step_reward{})")
+            .end_panel()
+        .add_panel(name="有效回合样本", name_en="lbc_pure_samples", type="line")
+            .add_metric(metrics_name="lbc_pure_student_episode_count", expr="max(lbc_pure_student_episode_count{})")
+            .add_metric(metrics_name="lbc_pure_student_eval_envs", expr="max(lbc_pure_student_eval_envs{})")
+            .end_panel()
+        .end_group()
+
+        .add_group(group_name="LBC行为差异", group_name_en="lbc_behavior_gap")
+        .add_panel(name="动作分歧", name_en="lbc_action_disagreement", type="line")
+            .add_metric(metrics_name="lbc_action_disagreement_mean", expr="avg(lbc_action_disagreement_mean{})")
+            .add_metric(metrics_name="lbc_action_disagreement_p95", expr="avg(lbc_action_disagreement_p95{})")
+            .end_panel()
+        .add_panel(name="学生驱动比例", name_en="lbc_student_drive", type="line")
+            .add_metric(metrics_name="lbc_student_drive", expr="avg(lbc_student_drive{})")
+            .end_panel()
+        .add_panel(name="学生教师动作", name_en="lbc_action_magnitude", type="line")
+            .add_metric(metrics_name="lbc_student_action_abs", expr="avg(lbc_student_action_abs{})")
+            .add_metric(metrics_name="lbc_teacher_action_abs", expr="avg(lbc_teacher_action_abs{})")
+            .end_panel()
+        .add_panel(name="学生动作峰值", name_en="lbc_student_action_max", type="line")
+            .add_metric(metrics_name="lbc_student_action_max", expr="max(lbc_student_action_max{})")
+            .end_panel()
+        .add_panel(name="动作安全损失", name_en="lbc_action_safety", type="line")
+            .add_metric(metrics_name="lbc_action_bound_loss", expr="avg(lbc_action_bound_loss{})")
+            .add_metric(metrics_name="lbc_action_slew_loss", expr="avg(lbc_action_slew_loss{})")
+            .end_panel()
+        .end_group()
+
+        # 下列拟合指标只用于诊断，不能当作学生真实成绩。
+        .add_group(group_name="LBC拟合诊断", group_name_en="lbc_fit_diagnostics")
+        .add_panel(name="动作蒸馏误差", name_en="lbc_action_mse", type="line")
+            .add_metric(metrics_name="lbc_action_mse", expr="avg(lbc_action_mse{})")
+            .end_panel()
+        .add_panel(name="特征夹角距离", name_en="lbc_latent_geometry", type="line")
+            .add_metric(metrics_name="lbc_angle_deg", expr="avg(lbc_angle_deg{})")
+            .add_metric(metrics_name="lbc_l2_distance", expr="avg(lbc_l2_distance{})")
+            .end_panel()
+        .add_panel(name="特征损失", name_en="lbc_feature_losses", type="line")
+            .add_metric(metrics_name="lbc_cosine_loss", expr="avg(lbc_cosine_loss{})")
+            .add_metric(metrics_name="lbc_temporal_loss", expr="avg(lbc_temporal_loss{})")
+            .end_panel()
+        .add_panel(name="总损失与梯度", name_en="lbc_loss_gradient", type="line")
+            .add_metric(metrics_name="lbc_total_loss", expr="avg(lbc_total_loss{})")
+            .add_metric(metrics_name="lbc_grad_norm", expr="avg(lbc_grad_norm{})")
+            .end_panel()
+        .add_panel(name="学生教师波动", name_en="lbc_latent_std", type="line")
+            .add_metric(metrics_name="lbc_student_std", expr="avg(lbc_student_std{})")
+            .add_metric(metrics_name="lbc_teacher_std", expr="avg(lbc_teacher_std{})")
+            .end_panel()
+        .end_group()
+
+        .add_group(group_name="LBC输入健康", group_name_en="lbc_input_health")
+        .add_panel(name="深度无效陈旧", name_en="lbc_depth_invalid_stale", type="line")
+            .add_metric(metrics_name="lbc_depth_invalid", expr="avg(lbc_depth_invalid{})")
+            .add_metric(metrics_name="lbc_depth_stale", expr="avg(lbc_depth_stale{})")
+            .end_panel()
+        .add_panel(name="深度清零遮挡", name_en="lbc_depth_zero_block", type="line")
+            .add_metric(metrics_name="lbc_depth_zero", expr="avg(lbc_depth_zero{})")
+            .add_metric(metrics_name="lbc_depth_block", expr="avg(lbc_depth_block{})")
+            .end_panel()
+        .add_panel(name="UWB跳变陈旧", name_en="lbc_uwb_jump_stale", type="line")
+            .add_metric(metrics_name="lbc_uwb_jump", expr="avg(lbc_uwb_jump{})")
+            .add_metric(metrics_name="lbc_uwb_stale", expr="avg(lbc_uwb_stale{})")
+            .end_panel()
+        .add_panel(name="UWB丢失保持", name_en="lbc_uwb_dropout_hold", type="line")
+            .add_metric(metrics_name="lbc_uwb_dropout", expr="avg(lbc_uwb_dropout{})")
+            .add_metric(metrics_name="lbc_uwb_hold", expr="avg(lbc_uwb_hold{})")
+            .end_panel()
+        .add_panel(name="UWB训练命令", name_en="lbc_uwb_command", type="line")
+            .add_metric(metrics_name="lbc_uwb_cmd_vx", expr="avg(lbc_uwb_cmd_vx{})")
+            .add_metric(metrics_name="lbc_uwb_cmd_abs_wz", expr="avg(lbc_uwb_cmd_abs_wz{})")
+            .end_panel()
+        .add_panel(name="LSTM状态范数", name_en="lbc_lstm_state_norm", type="line")
+            .add_metric(metrics_name="lbc_lstm_hidden_norm", expr="avg(lbc_lstm_hidden_norm{})")
+            .add_metric(metrics_name="lbc_lstm_cell_norm", expr="avg(lbc_lstm_cell_norm{})")
+            .end_panel()
+        .add_panel(name="地形速度状态", name_en="lbc_terrain_speed", type="line")
+            .add_metric(metrics_name="lbc_terrain_rough_ratio", expr="avg(lbc_terrain_rough_ratio{})")
+            .add_metric(metrics_name="lbc_terrain_vx_limit", expr="avg(lbc_terrain_vx_limit{})")
+            .end_panel()
+        .end_group()
         # ==============================================================
         # Group 0: Training progress — reward-weight-agnostic convergence signals
         # Group 0: 训练进展 — 与 reward 权重无关的收敛信号
@@ -440,108 +534,6 @@ def build_monitor():
             .add_metric(metrics_name="reward_flat_speed_lag", expr="avg(reward_flat_speed_lag{})")
             .add_metric(metrics_name="reward_adaptive_action_rate", expr="avg(reward_adaptive_action_rate{})")
             .add_metric(metrics_name="reward_adaptive_lin_vel_z", expr="avg(reward_adaptive_lin_vel_z{})")
-            .end_panel()
-        .end_group()
-
-        # TrackNav-LBC camera distillation diagnostics.
-        .add_group(group_name="LBC蒸馏", group_name_en="lbc_distillation")
-        .add_panel(name="特征夹角", name_en="lbc_angle_deg", type="line")
-            .add_metric(metrics_name="lbc_angle_deg",
-                        expr="avg(lbc_angle_deg{})")
-            .end_panel()
-        .add_panel(name="余弦相似度", name_en="lbc_cos_sim", type="line")
-            .add_metric(metrics_name="lbc_cos_sim",
-                        expr="avg(lbc_cos_sim{})")
-            .end_panel()
-        .add_panel(name="蒸馏损失", name_en="lbc_distill_loss", type="line")
-            .add_metric(metrics_name="lbc_distill_loss",
-                        expr="avg(lbc_distill_loss{})")
-            .end_panel()
-        .add_panel(name="加权蒸馏总损失", name_en="lbc_total_loss", type="line")
-            .add_metric(metrics_name="lbc_total_loss",
-                        expr="avg(lbc_total_loss{})")
-            .end_panel()
-        .add_panel(name="动作蒸馏误差", name_en="lbc_action_mse", type="line")
-            .add_metric(metrics_name="lbc_action_mse",
-                        expr="avg(lbc_action_mse{})")
-            .end_panel()
-        .add_panel(name="特征方向损失", name_en="lbc_cosine_loss", type="line")
-            .add_metric(metrics_name="lbc_cosine_loss",
-                        expr="avg(lbc_cosine_loss{})")
-            .end_panel()
-        .add_panel(name="特征距离", name_en="lbc_l2_distance", type="line")
-            .add_metric(metrics_name="lbc_l2_distance",
-                        expr="avg(lbc_l2_distance{})")
-            .end_panel()
-        .add_panel(name="时序一致性损失", name_en="lbc_temporal_loss", type="line")
-            .add_metric(metrics_name="lbc_temporal_loss",
-                        expr="avg(lbc_temporal_loss{})")
-            .end_panel()
-        .add_panel(name="学生教师特征波动", name_en="lbc_latent_std", type="line")
-            .add_metric(metrics_name="lbc_student_std",
-                        expr="avg(lbc_student_std{})")
-            .add_metric(metrics_name="lbc_teacher_std",
-                        expr="avg(lbc_teacher_std{})")
-            .end_panel()
-        .add_panel(name="蒸馏梯度", name_en="lbc_grad_norm", type="line")
-            .add_metric(metrics_name="lbc_grad_norm",
-                        expr="avg(lbc_grad_norm{})")
-            .end_panel()
-        .add_panel(name="学生驱动状态", name_en="lbc_student_drive", type="line")
-            .add_metric(metrics_name="lbc_student_drive",
-                        expr="avg(lbc_student_drive{})")
-            .end_panel()
-        .add_panel(name="深度时序扰动", name_en="lbc_depth_temporal_aug", type="line")
-            .add_metric(metrics_name="lbc_depth_invalid",
-                        expr="avg(lbc_depth_invalid{})")
-            .add_metric(metrics_name="lbc_depth_stale",
-                        expr="avg(lbc_depth_stale{})")
-            .add_metric(metrics_name="lbc_depth_zero",
-                        expr="avg(lbc_depth_zero{})")
-            .add_metric(metrics_name="lbc_depth_block",
-                        expr="avg(lbc_depth_block{})")
-            .end_panel()
-        .add_panel(name="UWB时序扰动", name_en="lbc_uwb_temporal_aug", type="line")
-            .add_metric(metrics_name="lbc_uwb_jump",
-                        expr="avg(lbc_uwb_jump{})")
-            .add_metric(metrics_name="lbc_uwb_stale",
-                        expr="avg(lbc_uwb_stale{})")
-            .add_metric(metrics_name="lbc_uwb_dropout",
-                        expr="avg(lbc_uwb_dropout{})")
-            .add_metric(metrics_name="lbc_uwb_hold",
-                        expr="avg(lbc_uwb_hold{})")
-            .end_panel()
-        .add_panel(name="UWB训练命令", name_en="lbc_uwb_command", type="line")
-            .add_metric(metrics_name="lbc_uwb_cmd_vx",
-                        expr="avg(lbc_uwb_cmd_vx{})")
-            .add_metric(metrics_name="lbc_uwb_cmd_abs_wz",
-                        expr="avg(lbc_uwb_cmd_abs_wz{})")
-            .end_panel()
-        .add_panel(name="LSTM状态范数", name_en="lbc_lstm_state_norm", type="line")
-            .add_metric(metrics_name="lbc_lstm_hidden_norm",
-                        expr="avg(lbc_lstm_hidden_norm{})")
-            .add_metric(metrics_name="lbc_lstm_cell_norm",
-                        expr="avg(lbc_lstm_cell_norm{})")
-            .end_panel()
-        .add_panel(name="学生教师动作幅度", name_en="lbc_action_magnitude", type="line")
-            .add_metric(metrics_name="lbc_student_action_abs",
-                        expr="avg(lbc_student_action_abs{})")
-            .add_metric(metrics_name="lbc_teacher_action_abs",
-                        expr="avg(lbc_teacher_action_abs{})")
-            .add_metric(metrics_name="lbc_student_action_max",
-                        expr="max(lbc_student_action_max{})")
-            .end_panel()
-        .add_panel(name="动作安全约束", name_en="lbc_action_safety", type="line")
-            .add_metric(metrics_name="lbc_action_bound_loss",
-                        expr="avg(lbc_action_bound_loss{})")
-            .add_metric(metrics_name="lbc_action_slew_loss",
-                        expr="avg(lbc_action_slew_loss{})")
-            .end_panel()
-        .add_panel(name="地形自适应速度", name_en="lbc_terrain_speed", type="line")
-            .add_metric(metrics_name="lbc_terrain_rough_ratio",
-                        expr="avg(lbc_terrain_rough_ratio{})")
-            .add_metric(metrics_name="lbc_terrain_vx_limit",
-                        expr="avg(lbc_terrain_vx_limit{})")
             .end_panel()
         .end_group()
         .build()

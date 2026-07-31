@@ -333,6 +333,24 @@ class Config:
             logger.error(error_msg)
             raise Exception(error_msg)
 
+        # The platform evaluation TOML contains a generic camera calibration.
+        # Always replace it with the calibration used by this robot and by LBC
+        # training, otherwise the student's image geometry changes at eval time.
+        task_name = usr_conf.get("env_conf", {}).get("task_name", "")
+        if "Camera" in task_name:
+            depth_camera = usr_conf.setdefault("camera", {}).setdefault(
+                "depth_camera", {}
+            )
+            depth_camera["offset_pos"] = [0.377246, 0.025511, 0.022645]
+            depth_camera["offset_rot"] = [
+                0.944077, 0.026107, 0.321230, -0.069630
+            ]
+            logger.info(
+                "[camera] Override depth camera calibration: "
+                "pos=[0.377246, 0.025511, 0.022645], "
+                "rot(wxyz)=[0.944077, 0.026107, 0.321230, -0.069630]"
+            )
+
         # train_test 显存不足，将 num_envs 降为 1
         # reduce num_envs to 1 for train_test due to GPU memory
         if os.environ.get("KAIWU_TRAIN_TEST"):

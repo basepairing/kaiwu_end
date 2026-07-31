@@ -121,6 +121,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         dagger_min_block_steps,
         int(lbc_conf.get("dagger_max_block_steps", 250)),
     )
+    pure_student_eval_envs = max(
+        1, min(agent.num_envs, int(lbc_conf.get("pure_student_eval_envs", 8)))
+    )
     if sequence_training and dagger_training:
         raise RuntimeError(
             "[LBC] sequence_training and dagger_training are mutually exclusive"
@@ -279,7 +282,25 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "student_action_abs": deque(maxlen=log_interval),
         "student_action_max": deque(maxlen=log_interval),
         "teacher_action_abs": deque(maxlen=log_interval),
+        "action_disagreement_mean": deque(maxlen=log_interval),
+        "action_disagreement_p95": deque(maxlen=log_interval),
+        "pure_student_step_reward": deque(maxlen=log_interval),
     }
+    # Fixed student-only environments make the closed-loop measurement
+    # comparable across iterations. Teacher interventions never contaminate it.
+    pure_student_mask = torch.zeros(
+        agent.num_envs, dtype=torch.bool, device=agent.device
+    )
+    pure_student_mask[:pure_student_eval_envs] = True
+    pure_episode_returns = torch.zeros(agent.num_envs, device=agent.device)
+    pure_episode_lengths = torch.zeros(
+        agent.num_envs, dtype=torch.long, device=agent.device
+    )
+    pure_completed_rewards = deque(maxlen=100)
+    pure_completed_lengths = deque(maxlen=100)
+    pure_completed_terminations = deque(maxlen=100)
+    pure_completed_timeouts = deque(maxlen=100)
+    pure_episode_count = 0
     for key, value in initial_aug_metrics.items():
         if key in metric_windows:
             metric_windows[key].append(value)
@@ -334,7 +355,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                     .detach()
                     .to(device="cpu", dtype=torch.float16)
                 )
-            obs, step_metrics, dones = _lbc_step(
+            obs, step_metrics, dones, rollout = _lbc_step(
                 env,
                 agent,
                 algorithm,
@@ -344,7 +365,27 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 student_drive_ratio=student_drive_ratio,
                 drive_scheduler=drive_scheduler,
                 sensor_augmenter=sensor_augmenter,
+                force_student_mask=pure_student_mask,
             )
+            pure_episode_returns[pure_student_mask] += rollout["rewards"][pure_student_mask]
+            pure_episode_lengths[pure_student_mask] += 1
+            finished = pure_student_mask & dones
+            if finished.any():
+                pure_completed_rewards.extend(
+                    pure_episode_returns[finished].detach().cpu().tolist()
+                )
+                pure_completed_lengths.extend(
+                    pure_episode_lengths[finished].detach().cpu().tolist()
+                )
+                pure_completed_timeouts.extend(
+                    rollout["timeouts"][finished].float().detach().cpu().tolist()
+                )
+                pure_completed_terminations.extend(
+                    (~rollout["timeouts"][finished]).float().detach().cpu().tolist()
+                )
+                pure_episode_count += int(finished.sum().item())
+                pure_episode_returns[finished] = 0.0
+                pure_episode_lengths[finished] = 0
             if sequence_training:
                 sequence_done_frames.append(
                     dones.index_select(0, replay_env_ids).detach().to("cpu")
@@ -443,6 +484,13 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 metric_windows["student_action_max"], default=0.0
             )
             mean_teacher_action = _avg(metric_windows["teacher_action_abs"])
+            mean_disagreement = _avg(metric_windows["action_disagreement_mean"])
+            p95_disagreement = _avg(metric_windows["action_disagreement_p95"])
+            pure_step_reward = _avg(metric_windows["pure_student_step_reward"])
+            pure_episode_reward = _avg(pure_completed_rewards)
+            pure_episode_length = _avg(pure_completed_lengths)
+            pure_termination_rate = _avg(pure_completed_terminations)
+            pure_timeout_rate = _avg(pure_completed_timeouts)
             # angle_deg: 学生/教师 latent 的夹角（度）。两侧均 L2-normed，
             # 故 mse ≡ 2(1-cos)，真正可读指标是角度，越小越贴合。
             angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, mean_cos))))
@@ -508,6 +556,15 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_student_action_abs": mean_student_action,
                                 "lbc_student_action_max": max_student_action,
                                 "lbc_teacher_action_abs": mean_teacher_action,
+                                "lbc_action_disagreement_mean": mean_disagreement,
+                                "lbc_action_disagreement_p95": p95_disagreement,
+                                "lbc_pure_student_step_reward": pure_step_reward,
+                                "lbc_pure_student_episode_reward": pure_episode_reward,
+                                "lbc_pure_student_episode_length": pure_episode_length,
+                                "lbc_pure_student_termination_rate": pure_termination_rate,
+                                "lbc_pure_student_timeout_rate": pure_timeout_rate,
+                                "lbc_pure_student_episode_count": pure_episode_count,
+                                "lbc_pure_student_eval_envs": pure_student_eval_envs,
                             }
                         }
                     )
@@ -555,6 +612,7 @@ def _lbc_step(
     student_drive_ratio=1.0,
     drive_scheduler=None,
     sensor_augmenter=None,
+    force_student_mask=None,
 ):
     """LBC 单步。按 student_drive 分发教师/学生驱动 env，update 返回 metrics。"""
     device = agent.device
@@ -570,11 +628,18 @@ def _lbc_step(
             else torch.rand(student_actions.shape[0], 1, device=device)
             < student_drive_ratio
         )
+        if force_student_mask is not None:
+            use_student = use_student | force_student_mask.view(-1, 1)
         actions = torch.where(use_student, student_actions, teacher_actions)
         step_metrics["student_drive_ratio"] = use_student.float().mean().item()
         step_metrics["student_action_abs"] = student_actions.abs().mean().item()
         step_metrics["student_action_max"] = student_actions.abs().max().item()
         step_metrics["teacher_action_abs"] = teacher_actions.abs().mean().item()
+        disagreement = (student_actions - teacher_actions).abs().mean(dim=1)
+        step_metrics["action_disagreement_mean"] = disagreement.mean().item()
+        step_metrics["action_disagreement_p95"] = torch.quantile(
+            disagreement, 0.95
+        ).item()
         agent.learn(list_sample_data=None)
     elif student_drive:
         # One student forward supplies both the action and metrics, so the LSTM
@@ -604,6 +669,15 @@ def _lbc_step(
         torch.as_tensor(terminated).to(device),
         torch.as_tensor(truncated).to(device),
     ).view(-1)
+    rewards = torch.as_tensor(rewards, device=device, dtype=torch.float32).view(-1)
+    truncated_tensor = torch.as_tensor(truncated, device=device).bool().view(-1)
+    timeouts = truncated_tensor
+    if isinstance(infos, dict) and "time_outs" in infos:
+        timeouts = torch.as_tensor(infos["time_outs"], device=device).bool().view(-1)
+    if force_student_mask is not None:
+        step_metrics["pure_student_step_reward"] = rewards[
+            force_student_mask
+        ].mean().item()
     if dones.any():
         algorithm.reset_student_hidden_states(dones)
 
@@ -617,4 +691,7 @@ def _lbc_step(
     hidden_metrics = algorithm.student_hidden_state_metrics()
     step_metrics.update(hidden_metrics)
 
-    return next_obs, step_metrics, dones
+    return next_obs, step_metrics, dones, {
+        "rewards": rewards,
+        "timeouts": timeouts,
+    }

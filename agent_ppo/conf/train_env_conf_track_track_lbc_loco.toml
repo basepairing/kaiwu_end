@@ -93,6 +93,9 @@ dagger_end_ratio = 1.0
 dagger_ramp_iterations = 900
 dagger_min_block_steps = 25
 dagger_max_block_steps = 150
+# A fixed cohort is always driven by the student. Its completed episodes are
+# the honest closed-loop signal; fitting losses must not be used as a score.
+pure_student_eval_envs = 8
 
 [lbc_real_sensor_augmentation]
 enabled = true
