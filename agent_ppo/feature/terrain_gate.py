@@ -7,8 +7,8 @@ import os
 
 import torch
 
+from agent_ppo.feature.adaptive_terrain_command import adaptive_stair_speed, smooth_adaptive_speed
 from agent_ppo.conf.conf import Config
-from agent_ppo.feature.phase_semantics import adaptive_stair_speed, smooth_adaptive_speed
 
 try:
     import toml

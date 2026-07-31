@@ -78,57 +78,20 @@ def build_monitor():
         .add_panel(name="策略损失", name_en="policy_loss", type="line")
             .add_metric(metrics_name="policy_loss", expr="avg(policy_loss{})")
             .end_panel()
+        .add_panel(name="策略锚定损失", name_en="action_anchor_loss", type="line")
+            .add_metric(metrics_name="action_anchor_loss", expr="avg(action_anchor_loss{})")
+            .end_panel()
+        .add_panel(name="参考策略KL", name_en="reference_policy_kl", type="line")
+            .add_metric(metrics_name="reference_policy_kl", expr="avg(reference_policy_kl{})")
+            .end_panel()
+        .add_panel(name="单轮更新KL", name_en="ppo_update_kl", type="line")
+            .add_metric(metrics_name="ppo_update_kl", expr="avg(ppo_update_kl{})")
+            .end_panel()
+        .add_panel(name="动态回拉强度", name_en="reference_anchor_alpha", type="line")
+            .add_metric(metrics_name="reference_anchor_alpha", expr="avg(reference_anchor_alpha{})")
+            .end_panel()
         .add_panel(name="熵损失", name_en="entropy_loss", type="line")
             .add_metric(metrics_name="entropy_loss", expr="avg(entropy_loss{})")
-            .end_panel()
-        .end_group()
-
-        # ==============================================================
-        # Group 1B: Track-LBC distillation diagnostics
-        # Group 1B: Track-LBC 蒸馏诊断
-        #
-        # These metrics are emitted by lbc_workflow.py.  The key curve for
-        # interpreting environment score is student_drive_ratio:
-        #   0.0 = teacher drives env, 1.0 = student drives env.
-        # ==============================================================
-        .add_group(group_name="LBC蒸馏", group_name_en="lbc_distillation")
-        .add_panel(name="学生接管比例", name_en="student_drive_ratio", type="line")
-            .add_metric(metrics_name="student_drive_ratio",
-                        expr="avg(student_drive_ratio{})")
-            .end_panel()
-        .add_panel(name="Latent夹角", name_en="lbc_angle_deg", type="line")
-            .add_metric(metrics_name="angle_deg",
-                        expr="avg(angle_deg{})")
-            .end_panel()
-        .add_panel(name="Latent余弦相似度", name_en="lbc_cos_sim", type="line")
-            .add_metric(metrics_name="cos_sim",
-                        expr="avg(cos_sim{})")
-            .end_panel()
-        .add_panel(name="Latent MSE", name_en="lbc_mse_loss", type="line")
-            .add_metric(metrics_name="mse_loss",
-                        expr="avg(mse_loss{})")
-            .end_panel()
-        .add_panel(name="动作一致性损失", name_en="lbc_action_consistency_loss", type="line")
-            .add_metric(metrics_name="action_consistency_loss",
-                        expr="avg(action_consistency_loss{})")
-            .end_panel()
-        .add_panel(name="Latent L2距离", name_en="lbc_l2_distance", type="line")
-            .add_metric(metrics_name="l2_distance",
-                        expr="avg(l2_distance{})")
-            .end_panel()
-        .add_panel(name="梯度范数", name_en="lbc_grad_norm", type="line")
-            .add_metric(metrics_name="grad_norm",
-                        expr="avg(grad_norm{})")
-            .end_panel()
-        .add_panel(name="Latent批内方差", name_en="lbc_latent_std", type="line")
-            .add_metric(metrics_name="student_std",
-                        expr="avg(student_std{})")
-            .add_metric(metrics_name="teacher_std",
-                        expr="avg(teacher_std{})")
-            .end_panel()
-        .add_panel(name="累计更新步数", name_en="lbc_total_steps", type="line")
-            .add_metric(metrics_name="total_steps",
-                        expr="avg(total_steps{})")
             .end_panel()
         .end_group()
 
@@ -153,22 +116,6 @@ def build_monitor():
             .add_metric(metrics_name="vel_curriculum_stage",
                         expr="avg(vel_curriculum_stage{})")
             .end_panel()
-        .add_panel(name="课程站立速度", name_en="vel_curriculum_standing_speed", type="line")
-            .add_metric(metrics_name="vel_curriculum_standing_speed",
-                        expr="avg(vel_curriculum_standing_speed{})")
-            .end_panel()
-        .add_panel(name="课程安全闸", name_en="vel_curriculum_safety_gate", type="line")
-            .add_metric(metrics_name="contact_penalty",
-                        expr="avg(vel_curriculum_contact_penalty{})")
-            .add_metric(metrics_name="stuck_penalty",
-                        expr="avg(vel_curriculum_stuck_penalty{})")
-            .add_metric(metrics_name="safety_available",
-                        expr="avg(vel_curriculum_safety_available{})")
-            .add_metric(metrics_name="safety_ok",
-                        expr="avg(vel_curriculum_safety_ok{})")
-            .add_metric(metrics_name="safety_age",
-                        expr="avg(vel_curriculum_safety_age{})")
-            .end_panel()
         .end_group()
 
         # ==============================================================
@@ -191,10 +138,6 @@ def build_monitor():
         .add_panel(name="侧向漂移惩罚", name_en="reward_base_lateral_vel", type="line")
             .add_metric(metrics_name="reward_base_lateral_vel",
                         expr="avg(reward_base_lateral_vel{})")
-            .end_panel()
-        .add_panel(name="非指令偏航惩罚", name_en="reward_uncommanded_yaw_rate", type="line")
-            .add_metric(metrics_name="reward_uncommanded_yaw_rate",
-                        expr="avg(reward_uncommanded_yaw_rate{})")
             .end_panel()
         .add_panel(name="pitch roll 角速度惩罚", name_en="reward_ang_vel_xy", type="line")
             .add_metric(metrics_name="reward_ang_vel_xy",
@@ -219,9 +162,9 @@ def build_monitor():
             .add_metric(metrics_name="reward_air_time_variance_penalty",
                         expr="avg(reward_air_time_variance_penalty{})")
             .end_panel()
-        .add_panel(name="对角步态对称惩罚", name_en="reward_diagonal_gait_symmetry", type="line")
-            .add_metric(metrics_name="reward_diagonal_gait_symmetry",
-                        expr="avg(reward_diagonal_gait_symmetry{})")
+        .add_panel(name="平地对角步态惩罚", name_en="reward_flat_trot_pattern", type="line")
+            .add_metric(metrics_name="reward_flat_trot_pattern",
+                        expr="avg(reward_flat_trot_pattern{})")
             .end_panel()
         .add_panel(name="原地旋转惩罚", name_en="reward_pivot_turning", type="line")
             .add_metric(metrics_name="reward_pivot_turning",
@@ -314,14 +257,6 @@ def build_monitor():
         .add_panel(name="目标推进", name_en="reward_goal_velocity_projection", type="line")
             .add_metric(metrics_name="reward_goal_velocity_projection",
                         expr="avg(reward_goal_velocity_projection{})")
-            .end_panel()
-        .add_panel(name="命令相对超速", name_en="reward_command_relative_overspeed", type="line")
-            .add_metric(metrics_name="reward_command_relative_overspeed",
-                        expr="avg(reward_command_relative_overspeed{})")
-            .end_panel()
-        .add_panel(name="绝对速度域超速", name_en="reward_forward_overspeed_penalty", type="line")
-            .add_metric(metrics_name="reward_forward_overspeed_penalty",
-                        expr="avg(reward_forward_overspeed_penalty{})")
             .end_panel()
         .add_panel(name="逆向惩罚", name_en="reward_goal_backtrack_penalty", type="line")
             .add_metric(metrics_name="reward_goal_backtrack_penalty",
@@ -453,43 +388,160 @@ def build_monitor():
             .end_panel()
         .end_group()
 
-        # Fixed command buckets expose slow-gait regressions without changing
-        # the official evaluation configuration.  The 0.10-0.15 guard bucket
-        # should remain empty: commands are either exact zero or >= 0.15.
-        .add_group(group_name="低速步态诊断", group_name_en="low_speed_gait")
-        .add_panel(name="速度桶样本占比", name_en="velocity_bucket_coverage", type="line")
-            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_sample_ratio{})")
-            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_sample_ratio{})")
-            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_sample_ratio{})")
-            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_sample_ratio{})")
+        .add_group(group_name="真机鲁棒训练", group_name_en="sim2real_training")
+        .add_panel(name="安全目标进展", name_en="reward_safe_path_progress", type="line")
+            .add_metric(metrics_name="reward_safe_path_progress", expr="avg(reward_safe_path_progress{})")
             .end_panel()
-        .add_panel(name="速度桶前向MAE", name_en="velocity_bucket_mae", type="line")
-            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_mae{})")
-            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_mae{})")
-            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_mae{})")
-            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_mae{})")
+        .add_panel(name="楼梯交界稳定", name_en="reward_stair_transition_stability", type="line")
+            .add_metric(metrics_name="reward_stair_transition_stability", expr="avg(reward_stair_transition_stability{})")
             .end_panel()
-        .add_panel(name="速度桶相对超速", name_en="velocity_bucket_overspeed", type="line")
-            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_relative_overspeed{})")
-            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_relative_overspeed{})")
-            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_relative_overspeed{})")
-            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_relative_overspeed{})")
+        .add_panel(name="坡楼识别比例", name_en="rl_phase_terrain_ratio", type="line")
+            .add_metric(metrics_name="rl_phase_slope_ratio", expr="avg(rl_phase_slope_ratio{})")
+            .add_metric(metrics_name="rl_phase_stairs_ratio", expr="avg(rl_phase_stairs_ratio{})")
             .end_panel()
-        .add_panel(name="速度桶实际前向速度", name_en="velocity_bucket_actual_vx", type="line")
-            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_actual_vx{})")
-            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_actual_vx{})")
-            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_actual_vx{})")
-            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_actual_vx{})")
+        .add_panel(name="触地冲击惩罚", name_en="reward_touchdown_impact", type="line")
+            .add_metric(metrics_name="reward_touchdown_impact", expr="avg(reward_touchdown_impact{})")
             .end_panel()
-        .add_panel(name="速度桶机身俯仰横滚角速度", name_en="velocity_bucket_ang_vel_xy", type="line")
-            .add_metric(metrics_name="cmd_000_010", expr="avg(vel_bin_000_010_ang_vel_xy{})")
-            .add_metric(metrics_name="guard_010_015", expr="avg(vel_bin_010_015_ang_vel_xy{})")
-            .add_metric(metrics_name="cmd_015_030", expr="avg(vel_bin_015_030_ang_vel_xy{})")
-            .add_metric(metrics_name="cmd_030_060", expr="avg(vel_bin_030_060_ang_vel_xy{})")
+        .add_panel(name="力矩余量惩罚", name_en="reward_torque_margin", type="line")
+            .add_metric(metrics_name="reward_torque_margin", expr="avg(reward_torque_margin{})")
             .end_panel()
-        .add_panel(name="精确零速站立", name_en="exact_stop_gait", type="line")
-            .add_metric(metrics_name="sample_ratio", expr="avg(vel_exact_stop_sample_ratio{})")
-            .add_metric(metrics_name="actual_xy_speed", expr="avg(vel_exact_stop_actual_xy_speed{})")
+        .add_panel(name="倾斜恢复奖励", name_en="reward_tilt_recovery", type="line")
+            .add_metric(metrics_name="reward_tilt_recovery", expr="avg(reward_tilt_recovery{})")
+            .end_panel()
+        .add_panel(name="姿态惯性风险", name_en="attitude_inertia_hazard", type="line")
+            .add_metric(metrics_name="reward_attitude_inertia_hazard", expr="avg(reward_attitude_inertia_hazard{})")
+            .end_panel()
+        .add_panel(name="持续卡住惩罚", name_en="reward_stuck_duration", type="line")
+            .add_metric(metrics_name="reward_stuck_duration", expr="avg(reward_stuck_duration{})")
+            .end_panel()
+        .add_panel(name="随机化强度", name_en="sim2real_strength", type="line")
+            .add_metric(metrics_name="sim2real_strength", expr="avg(sim2real_strength{})")
+            .end_panel()
+        .add_panel(name="UWB时序异常", name_en="sim2real_uwb_temporal", type="line")
+            .add_metric(metrics_name="sim2real_uwb_stale_ratio", expr="avg(sim2real_uwb_stale_ratio{})")
+            .add_metric(metrics_name="sim2real_uwb_dropout_ratio", expr="avg(sim2real_uwb_dropout_ratio{})")
+            .end_panel()
+        .add_panel(name="执行器时序误差", name_en="sim2real_actuator", type="line")
+            .add_metric(metrics_name="sim2real_action_delay_ratio", expr="avg(sim2real_action_delay_ratio{})")
+            .add_metric(metrics_name="sim2real_action_delay_mean_frames", expr="avg(sim2real_action_delay_mean_frames{})")
+            .add_metric(metrics_name="sim2real_action_response_lag", expr="avg(sim2real_action_response_lag{})")
+            .add_metric(metrics_name="sim2real_action_gain_error", expr="avg(sim2real_action_gain_error{})")
+            .add_metric(metrics_name="sim2real_actuator_strength", expr="avg(sim2real_actuator_strength{})")
+            .end_panel()
+        .add_panel(name="台阶摆脚学习", name_en="stair_swing_learning", type="line")
+            .add_metric(metrics_name="reward_feet_clearance", expr="avg(reward_feet_clearance{})")
+            .add_metric(metrics_name="reward_feet_swing_forward", expr="avg(reward_feet_swing_forward{})")
+            .end_panel()
+        .add_panel(name="跨阶兑现", name_en="stair_commitment", type="line")
+            .add_metric(metrics_name="reward_stair_support_transfer", expr="avg(reward_stair_support_transfer{})")
+            .add_metric(metrics_name="reward_stair_blocked_duration", expr="avg(reward_stair_blocked_duration{})")
+            .end_panel()
+        .add_panel(name="地形自适应动作", name_en="terrain_adaptive_motion", type="line")
+            .add_metric(metrics_name="reward_flat_speed_lag", expr="avg(reward_flat_speed_lag{})")
+            .add_metric(metrics_name="reward_adaptive_action_rate", expr="avg(reward_adaptive_action_rate{})")
+            .add_metric(metrics_name="reward_adaptive_lin_vel_z", expr="avg(reward_adaptive_lin_vel_z{})")
+            .end_panel()
+        .end_group()
+
+        # TrackNav-LBC camera distillation diagnostics.
+        .add_group(group_name="LBC蒸馏", group_name_en="lbc_distillation")
+        .add_panel(name="特征夹角", name_en="lbc_angle_deg", type="line")
+            .add_metric(metrics_name="lbc_angle_deg",
+                        expr="avg(lbc_angle_deg{})")
+            .end_panel()
+        .add_panel(name="余弦相似度", name_en="lbc_cos_sim", type="line")
+            .add_metric(metrics_name="lbc_cos_sim",
+                        expr="avg(lbc_cos_sim{})")
+            .end_panel()
+        .add_panel(name="蒸馏损失", name_en="lbc_distill_loss", type="line")
+            .add_metric(metrics_name="lbc_distill_loss",
+                        expr="avg(lbc_distill_loss{})")
+            .end_panel()
+        .add_panel(name="加权蒸馏总损失", name_en="lbc_total_loss", type="line")
+            .add_metric(metrics_name="lbc_total_loss",
+                        expr="avg(lbc_total_loss{})")
+            .end_panel()
+        .add_panel(name="动作蒸馏误差", name_en="lbc_action_mse", type="line")
+            .add_metric(metrics_name="lbc_action_mse",
+                        expr="avg(lbc_action_mse{})")
+            .end_panel()
+        .add_panel(name="特征方向损失", name_en="lbc_cosine_loss", type="line")
+            .add_metric(metrics_name="lbc_cosine_loss",
+                        expr="avg(lbc_cosine_loss{})")
+            .end_panel()
+        .add_panel(name="特征距离", name_en="lbc_l2_distance", type="line")
+            .add_metric(metrics_name="lbc_l2_distance",
+                        expr="avg(lbc_l2_distance{})")
+            .end_panel()
+        .add_panel(name="时序一致性损失", name_en="lbc_temporal_loss", type="line")
+            .add_metric(metrics_name="lbc_temporal_loss",
+                        expr="avg(lbc_temporal_loss{})")
+            .end_panel()
+        .add_panel(name="学生教师特征波动", name_en="lbc_latent_std", type="line")
+            .add_metric(metrics_name="lbc_student_std",
+                        expr="avg(lbc_student_std{})")
+            .add_metric(metrics_name="lbc_teacher_std",
+                        expr="avg(lbc_teacher_std{})")
+            .end_panel()
+        .add_panel(name="蒸馏梯度", name_en="lbc_grad_norm", type="line")
+            .add_metric(metrics_name="lbc_grad_norm",
+                        expr="avg(lbc_grad_norm{})")
+            .end_panel()
+        .add_panel(name="学生驱动状态", name_en="lbc_student_drive", type="line")
+            .add_metric(metrics_name="lbc_student_drive",
+                        expr="avg(lbc_student_drive{})")
+            .end_panel()
+        .add_panel(name="深度时序扰动", name_en="lbc_depth_temporal_aug", type="line")
+            .add_metric(metrics_name="lbc_depth_invalid",
+                        expr="avg(lbc_depth_invalid{})")
+            .add_metric(metrics_name="lbc_depth_stale",
+                        expr="avg(lbc_depth_stale{})")
+            .add_metric(metrics_name="lbc_depth_zero",
+                        expr="avg(lbc_depth_zero{})")
+            .add_metric(metrics_name="lbc_depth_block",
+                        expr="avg(lbc_depth_block{})")
+            .end_panel()
+        .add_panel(name="UWB时序扰动", name_en="lbc_uwb_temporal_aug", type="line")
+            .add_metric(metrics_name="lbc_uwb_jump",
+                        expr="avg(lbc_uwb_jump{})")
+            .add_metric(metrics_name="lbc_uwb_stale",
+                        expr="avg(lbc_uwb_stale{})")
+            .add_metric(metrics_name="lbc_uwb_dropout",
+                        expr="avg(lbc_uwb_dropout{})")
+            .add_metric(metrics_name="lbc_uwb_hold",
+                        expr="avg(lbc_uwb_hold{})")
+            .end_panel()
+        .add_panel(name="UWB训练命令", name_en="lbc_uwb_command", type="line")
+            .add_metric(metrics_name="lbc_uwb_cmd_vx",
+                        expr="avg(lbc_uwb_cmd_vx{})")
+            .add_metric(metrics_name="lbc_uwb_cmd_abs_wz",
+                        expr="avg(lbc_uwb_cmd_abs_wz{})")
+            .end_panel()
+        .add_panel(name="LSTM状态范数", name_en="lbc_lstm_state_norm", type="line")
+            .add_metric(metrics_name="lbc_lstm_hidden_norm",
+                        expr="avg(lbc_lstm_hidden_norm{})")
+            .add_metric(metrics_name="lbc_lstm_cell_norm",
+                        expr="avg(lbc_lstm_cell_norm{})")
+            .end_panel()
+        .add_panel(name="学生教师动作幅度", name_en="lbc_action_magnitude", type="line")
+            .add_metric(metrics_name="lbc_student_action_abs",
+                        expr="avg(lbc_student_action_abs{})")
+            .add_metric(metrics_name="lbc_teacher_action_abs",
+                        expr="avg(lbc_teacher_action_abs{})")
+            .add_metric(metrics_name="lbc_student_action_max",
+                        expr="max(lbc_student_action_max{})")
+            .end_panel()
+        .add_panel(name="动作安全约束", name_en="lbc_action_safety", type="line")
+            .add_metric(metrics_name="lbc_action_bound_loss",
+                        expr="avg(lbc_action_bound_loss{})")
+            .add_metric(metrics_name="lbc_action_slew_loss",
+                        expr="avg(lbc_action_slew_loss{})")
+            .end_panel()
+        .add_panel(name="地形自适应速度", name_en="lbc_terrain_speed", type="line")
+            .add_metric(metrics_name="lbc_terrain_rough_ratio",
+                        expr="avg(lbc_terrain_rough_ratio{})")
+            .add_metric(metrics_name="lbc_terrain_vx_limit",
+                        expr="avg(lbc_terrain_vx_limit{})")
             .end_panel()
         .end_group()
         .build()

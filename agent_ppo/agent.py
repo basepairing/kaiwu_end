@@ -8,6 +8,7 @@ Author: Tencent AI Arena Authors
 """
 
 
+import copy
 import os
 
 import numpy as np
@@ -24,7 +25,71 @@ from agent_ppo.feature.definition import ActData
 from agent_ppo.conf.conf import Config, _load_toml
 from agent_ppo.model.actor_critic_encoder import ActorCriticEncoder
 from agent_ppo.algorithm.algorithm_ppo import AlgorithmPPO
+from agent_ppo.feature.adaptive_terrain_command import adaptive_stair_speed
+from agent_ppo.feature.phase_semantics import nan_terrain_gate_from_height_scan
 from tools.train_env_conf_validate import check_usr_conf
+
+
+def _obs_height_grid(obs, scan_start: int = 45, scan_size: int = 256):
+    if obs is None or not hasattr(obs, "shape") or obs.shape[-1] < scan_start + scan_size:
+        return None
+    side = int(scan_size ** 0.5)
+    if side * side != scan_size:
+        return None
+    return obs[:, scan_start : scan_start + scan_size].view(obs.shape[0], side, side)
+
+
+def _classify_pre_maze_terrain(obs, rl_nav_conf):
+    grid = _obs_height_grid(
+        obs,
+        scan_start=int(rl_nav_conf.get("scan_start", 45)),
+        scan_size=int(rl_nav_conf.get("scan_size", 256)),
+    )
+    if grid is None:
+        return None
+
+    row_start = max(int(rl_nav_conf.get("terrain_row_start", 3)), 0)
+    row_end = min(int(rl_nav_conf.get("terrain_row_end", 13)), grid.shape[1])
+    front_cols = min(int(rl_nav_conf.get("terrain_front_cols", 8)), grid.shape[2])
+    if row_end <= row_start or front_cols <= 1:
+        return None
+
+    sector = grid[:, row_start:row_end, :front_cols]
+    if sector.shape[1] == 0 or sector.shape[2] <= 1:
+        return None
+
+    lateral_std = sector.std(dim=1, unbiased=False).mean(dim=1)
+    dx = sector[:, :, 1:] - sector[:, :, :-1]
+    abs_dx = dx.abs()
+    if abs_dx.numel() == 0:
+        return None
+
+    q = float(rl_nav_conf.get("terrain_step_quantile", 0.85))
+    q = min(max(q, 0.0), 1.0)
+    step_strength = torch.quantile(abs_dx.flatten(1), q, dim=1)
+    sign_consistency = dx.mean(dim=(1, 2)).abs() / (abs_dx.mean(dim=(1, 2)) + 1e-6)
+    if dx.shape[2] > 1:
+        second_diff = (dx[:, :, 1:] - dx[:, :, :-1]).abs().mean(dim=(1, 2))
+    else:
+        second_diff = torch.zeros(obs.shape[0], device=obs.device, dtype=obs.dtype)
+
+    is_uniform = lateral_std < float(rl_nav_conf.get("terrain_lateral_std_threshold", 0.18))
+    not_wall = sector.amin(dim=(1, 2)) > float(rl_nav_conf.get("terrain_wall_height_threshold", -1.05))
+    terrain_like = is_uniform & not_wall & (
+        step_strength > float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
+    )
+    stair_like = terrain_like & (
+        (step_strength > float(rl_nav_conf.get("terrain_stair_delta_threshold", 0.10)))
+        | (second_diff > float(rl_nav_conf.get("terrain_stair_second_diff_threshold", 0.055)))
+    )
+    slope_like = terrain_like & ~stair_like & (
+        sign_consistency > float(rl_nav_conf.get("terrain_slope_sign_consistency_threshold", 0.55))
+    )
+
+    terrain_id = torch.zeros(obs.shape[0], dtype=torch.long, device=obs.device)
+    terrain_id = torch.where(slope_like, torch.ones_like(terrain_id), terrain_id)
+    terrain_id = torch.where(stair_like, torch.full_like(terrain_id, 2), terrain_id)
+    return terrain_id
 
 
 class Agent(BaseAgent):
@@ -80,12 +145,16 @@ class Agent(BaseAgent):
         self.eval_command_override = None
         self.eval_phase_command_enabled = False
         self.eval_pre_maze_command = None
+        self.eval_slope_command = None
+        self.eval_stairs_command = None
         self.eval_maze_command = None
         self.eval_phase_maze_goal_dist_gate = 14.0
-        if is_eval and stage.task_type == "track":
+        self.eval_rl_nav_conf = {}
+        if is_eval and stage.task_type == "track" and not self.is_lbc:
             train_stage_conf = self._load_train_stage_conf(stage)
             rl_nav_conf = train_stage_conf.get("rl_navigation", {}).copy()
             rl_nav_conf.update(usr_conf.get("rl_navigation", {}))
+            self.eval_rl_nav_conf = rl_nav_conf.copy()
             self.eval_phase_command_enabled = bool(
                 rl_nav_conf.get("phase_command_enabled", False)
             )
@@ -93,10 +162,24 @@ class Agent(BaseAgent):
                 rl_nav_conf.get("phase_maze_goal_dist_gate", 14.0)
             )
             pre_range = rl_nav_conf.get("pre_maze_lin_vel_x", [0.75, 1.0])
+            slope_range = rl_nav_conf.get("slope_lin_vel_x", pre_range)
+            stairs_range = rl_nav_conf.get("stairs_lin_vel_x", pre_range)
             maze_range = rl_nav_conf.get("maze_lin_vel_x", [0.45, 0.65])
             if len(pre_range) == 2:
                 self.eval_pre_maze_command = torch.tensor(
                     [0.5 * (float(pre_range[0]) + float(pre_range[1])), 0.0, 0.0],
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+            if len(slope_range) == 2:
+                self.eval_slope_command = torch.tensor(
+                    [0.5 * (float(slope_range[0]) + float(slope_range[1])), 0.0, 0.0],
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+            if len(stairs_range) == 2:
+                self.eval_stairs_command = torch.tensor(
+                    [0.5 * (float(stairs_range[0]) + float(stairs_range[1])), 0.0, 0.0],
                     device=self.device,
                     dtype=torch.float32,
                 )
@@ -166,6 +249,35 @@ class Agent(BaseAgent):
             pre_command = self.eval_pre_maze_command.to(
                 device=obs.device, dtype=obs.dtype
             ).expand(obs.shape[0], -1)
+            if bool(self.eval_rl_nav_conf.get("terrain_phase_speed_enabled", False)):
+                terrain_id = _classify_pre_maze_terrain(nav_obs, self.eval_rl_nav_conf)
+                if terrain_id is not None:
+                    if self.eval_slope_command is not None:
+                        slope_command = self.eval_slope_command.to(
+                            device=obs.device, dtype=obs.dtype
+                        ).expand(obs.shape[0], -1)
+                        pre_command = torch.where(
+                            (terrain_id == 1).unsqueeze(1), slope_command, pre_command
+                        )
+                    if self.eval_stairs_command is not None:
+                        stairs_command = self.eval_stairs_command.to(
+                            device=obs.device, dtype=obs.dtype
+                        ).expand(obs.shape[0], -1)
+                        gate = nan_terrain_gate_from_height_scan(
+                            nav_obs, self.eval_rl_nav_conf
+                        )
+                        if (
+                            gate is not None
+                            and bool(self.eval_rl_nav_conf.get("stair_adaptive_speed_enabled", True))
+                        ):
+                            stairs_command = stairs_command.clone()
+                            _, adaptive_vx = adaptive_stair_speed(
+                                gate, self.eval_rl_nav_conf, stairs_command[:, 0]
+                            )
+                            stairs_command[:, 0] = adaptive_vx
+                        pre_command = torch.where(
+                            (terrain_id == 2).unsqueeze(1), stairs_command, pre_command
+                        )
             maze_command = self.eval_maze_command.to(
                 device=obs.device, dtype=obs.dtype
             ).expand(obs.shape[0], -1)
@@ -173,60 +285,6 @@ class Agent(BaseAgent):
                 maze_phase.unsqueeze(1), maze_command, pre_command
             )
             return nav_obs
-        if self.eval_command_override is None:
-            return obs
-        nav_obs = obs.clone()
-        nav_obs[:, 6:9] = self.eval_command_override.to(
-            device=obs.device, dtype=obs.dtype
-        )
-        return nav_obs
-
-    def _lbc_goal_distance_column(self, obs):
-        """Return the normalized goal-distance column for LBC train/deploy layouts."""
-        if obs is None or getattr(self.stage, "num_goal_obs", 0) < 3:
-            return None
-        depth_dim = (
-            int(getattr(self.stage, "depth_height", 180))
-            * int(getattr(self.stage, "depth_width", 320))
-            * int(getattr(self.stage, "depth_channels", 1))
-        )
-        proprio_dim = int(getattr(self.stage, "proprio_dim", 45))
-        scan_dim = int(getattr(self.stage, "scan_dim", 256))
-        goal_dim = int(getattr(self.stage, "num_goal_obs", 0))
-        train_dim = proprio_dim + scan_dim + goal_dim + depth_dim
-        deploy_dim = proprio_dim + goal_dim + depth_dim
-
-        if obs.shape[-1] == train_dim:
-            goal_start = proprio_dim + scan_dim
-        elif obs.shape[-1] == deploy_dim:
-            goal_start = proprio_dim
-        else:
-            return None
-        return goal_start + 2
-
-    def _apply_eval_command_to_lbc_obs(self, obs):
-        if obs is None or obs.shape[-1] < 9:
-            return obs
-        if (
-            self.eval_phase_command_enabled
-            and self.eval_pre_maze_command is not None
-            and self.eval_maze_command is not None
-        ):
-            goal_dist_col = self._lbc_goal_distance_column(obs)
-            if goal_dist_col is not None:
-                nav_obs = obs.clone()
-                goal_dist = torch.clamp(nav_obs[:, goal_dist_col], 0.0, 1.0) * 20.0
-                maze_phase = goal_dist < self.eval_phase_maze_goal_dist_gate
-                pre_command = self.eval_pre_maze_command.to(
-                    device=obs.device, dtype=obs.dtype
-                ).expand(obs.shape[0], -1)
-                maze_command = self.eval_maze_command.to(
-                    device=obs.device, dtype=obs.dtype
-                ).expand(obs.shape[0], -1)
-                nav_obs[:, 6:9] = torch.where(
-                    maze_phase.unsqueeze(1), maze_command, pre_command
-                )
-                return nav_obs
         if self.eval_command_override is None:
             return obs
         nav_obs = obs.clone()
@@ -299,6 +357,7 @@ class Agent(BaseAgent):
             clip_param=getattr(stage, "clip_param", 0.2),
             entropy_coef=getattr(stage, "entropy_coef", 0.01),
             desired_kl=getattr(stage, "desired_kl", 0.01),
+            schedule=getattr(stage, "schedule", "adaptive"),
             num_mini_batches=stage.num_mini_batches,
             num_learning_epochs=stage.num_learning_epochs,
         )
@@ -320,9 +379,6 @@ class Agent(BaseAgent):
         import torch.nn as _nn
         from agent_ppo.model.vision_encoder import DmEncoder, VisionEncoder
         from agent_ppo.algorithm.algorithm_lbc import AlgorithmLBC
-
-        lbc_conf = usr_conf.get(stage.name, {}) if isinstance(usr_conf, dict) else {}
-        num_goal_obs = int(getattr(stage, "num_goal_obs", 0))
 
         # 1. 学生：VisionEncoder (CNN + LSTM)
         #    LSTM 输入 = cat(cnn_feat, proprio)
@@ -350,7 +406,11 @@ class Agent(BaseAgent):
         activation_map = {"elu": _nn.ELU, "relu": _nn.ReLU, "tanh": _nn.Tanh}
         Act = activation_map.get(stage.teacher_actor_activation, _nn.ELU)
 
-        actor_input_dim = stage.proprio_dim + stage.latent_dim + num_goal_obs
+        actor_input_dim = (
+            stage.proprio_dim
+            + stage.latent_dim
+            + getattr(stage, "num_goal_obs", 0)
+        )
         hidden = list(stage.teacher_actor_hidden_dims)
         layers = []
         prev = actor_input_dim
@@ -373,20 +433,11 @@ class Agent(BaseAgent):
             device=self.device,
             learning_rate=stage.lr,
             latent_dim=stage.latent_dim,
-            max_grad_norm=float(lbc_conf.get("max_grad_norm", stage.max_grad_norm)),
+            max_grad_norm=stage.max_grad_norm,
             proprio_dim=stage.proprio_dim,
             scan_dim=stage.scan_dim,
-            num_goal_obs=num_goal_obs,
+            goal_dim=getattr(stage, "num_goal_obs", 0),
             depth_shape=(stage.depth_height, stage.depth_width, stage.depth_channels),
-            action_consistency_weight=float(lbc_conf.get("action_consistency_weight", 0.0)),
-            latent_cosine_weight=float(lbc_conf.get("latent_cosine_weight", 0.0)),
-            temporal_consistency_weight=float(lbc_conf.get("temporal_consistency_weight", 0.0)),
-            action_bound_weight=float(lbc_conf.get("action_bound_weight", 0.0)),
-            action_slew_weight=float(lbc_conf.get("action_slew_weight", 0.0)),
-            action_soft_limit=float(lbc_conf.get("action_soft_limit", 2.5)),
-            hard_sample_weight=float(lbc_conf.get("hard_sample_weight", 0.0)),
-            latent_temperature=float(lbc_conf.get("latent_temperature", 1.5)),
-            action_temperature=float(lbc_conf.get("action_temperature", 1.25)),
         )
 
         # 为与 PPO 路径下某些属性兼容，point self.model 到学生
@@ -408,12 +459,25 @@ class Agent(BaseAgent):
     def _exploit_lbc_loco(self, obs):
         """LBC Loco eval: 学生 VisionEncoder 闭环推理。
 
-        obs: flat tensor [B, proprio+scan+depth] = [B, 57901]
+        obs: standard [proprio+scan+depth], or Track [proprio+scan+goal+depth]
         Returns: [ActData(action=joint_actions[B, 12])]
         """
-        if self.is_eval and self.stage.task_type == "track":
-            obs = self._apply_eval_command_to_lbc_obs(obs)
-        return [ActData(action=self.algorithm.act_student(obs))]
+        obs_dict = self.algorithm._split_obs(obs)
+
+        # 1. 学生: depth + proprio → LSTM → student_latent
+        student_latent = self.vision_encoder(
+            depth_image=obs_dict["depth_image"],
+            proprio=obs_dict["proprio"],
+            masks=None,
+        )  # [B, latent_dim]
+
+        # 2. 教师 Actor: proprio + student_latent → joint_actions
+        actor_input = self.algorithm._build_actor_input(
+            obs_dict["proprio"], student_latent, obs_dict.get("goal")
+        )
+        joint_actions = self.teacher_actor(actor_input)  # [B, num_actions]
+
+        return [ActData(action=joint_actions)]
 
     def learn(self, list_sample_data=None):
         """
@@ -515,11 +579,10 @@ class Agent(BaseAgent):
                 f"save model {model_file_path} successfully, size={file_size} bytes"
             )
 
-        # Side model: only standard LBC has a goal-free locomotion teacher.
-        # Track-LBC teacher_actor consumes [proprio | latent | goal], so saving it
-        # as model.ckpt-locomotion-* would create a misleading incompatible ckpt.
-        if not getattr(self.stage, "teacher_ckpt_name", None):
-            self._save_side_locomotion(path, id)
+        # Side model: 训练 lbc_loco 时同时落一份 locomotion 形态的 ckpt。
+        # 将冻结的 teacher_encoder + teacher_actor 重组为 encoder.*/actor.* 命名，
+        # 使产物目录内保留一份可独立部署 / 供下阶段拆分教师的 locomotion ckpt。
+        self._save_side_locomotion(path, id)
 
     @staticmethod
     def _resolve_checkpoint_dir(path, create=False):
@@ -544,7 +607,11 @@ class Agent(BaseAgent):
         if not (hasattr(self, "teacher_encoder") and hasattr(self, "teacher_actor")):
             return
 
-        loco_path = f"{path}/model.ckpt-locomotion-{str(id)}.pkl"
+        if getattr(self.stage, "task_type", "standard") == "track":
+            teacher_name = "model.ckpt-track-nav"
+        else:
+            teacher_name = "model.ckpt-locomotion"
+        loco_path = f"{path}/{teacher_name}-{str(id)}.pkl"
         loco_state = {}
         for k, v in self.teacher_encoder.state_dict().items():
             encoder_key = k.removeprefix("mlp.")
@@ -553,7 +620,7 @@ class Agent(BaseAgent):
             loco_state[f"actor.{k}"] = v
         torch.save(loco_state, loco_path)
         self.logger.info(
-            f"save side: loco teacher (encoder.*/actor.*) {loco_path} successfully"
+            f"save side teacher (encoder.*/actor.*) {loco_path} successfully"
         )
 
     def load_model(self, path=None, id="1"):
@@ -576,34 +643,45 @@ class Agent(BaseAgent):
         """Load single-model checkpoint."""
         ckpt_name = getattr(self.stage, "ckpt_name", "") or ""
         checkpoint_id = str(id)
-        candidate_prefixes = []
+        candidate_names = []
         if ckpt_name:
-            candidate_prefixes.append(ckpt_name)
-        candidate_prefixes.extend(
-            [
-                "model.ckpt-nav",
-                "model.ckpt-track-nav",
-                "model.ckpt",
-                "model.ckpt-locomotion",
-            ]
-        )
+            candidate_names.append(f"{ckpt_name}-{checkpoint_id}.pkl")
 
+        if getattr(self.stage, "task_type", "standard") == "track":
+            candidate_names.extend(
+                [
+                    f"model.ckpt-track-nav-{checkpoint_id}.pkl",
+                    f"model.ckpt-{checkpoint_id}.pkl",
+                ]
+            )
+        else:
+            candidate_names.extend(
+                [
+                    f"model.ckpt-{checkpoint_id}.pkl",
+                    f"model.ckpt-locomotion-{checkpoint_id}.pkl",
+                ]
+            )
+
+        # Preserve order while removing duplicate aliases.
         candidate_paths = []
-        seen = set()
-        for prefix in candidate_prefixes:
-            candidate = os.path.join(path, f"{prefix}-{checkpoint_id}.pkl")
-            norm = os.path.abspath(candidate)
-            if norm not in seen:
+        for name in candidate_names:
+            candidate = os.path.join(path, name)
+            if candidate not in candidate_paths:
                 candidate_paths.append(candidate)
-                seen.add(norm)
 
         model_file_path = next(
-            (candidate for candidate in candidate_paths if os.path.exists(candidate)),
+            (candidate for candidate in candidate_paths if os.path.isfile(candidate)),
             None,
         )
         if model_file_path is None:
+            available = []
+            if os.path.isdir(path):
+                available = sorted(
+                    name for name in os.listdir(path) if name.endswith(".pkl")
+                )
             raise FileNotFoundError(
-                f"No flat checkpoint found for id={checkpoint_id}; tried {candidate_paths}"
+                "No flat checkpoint found. "
+                f"Tried: {candidate_paths}. Available pkl files: {available}"
             )
         if self.cur_model_name == model_file_path:
             self.logger.info(f"current model is {model_file_path}, so skip load model")
@@ -611,15 +689,45 @@ class Agent(BaseAgent):
 
         pretrained = torch.load(model_file_path, map_location=self.device)
         current_state = self.model.state_dict()
+        if not isinstance(pretrained, dict) or not any(
+            key in pretrained for key in current_state
+        ):
+            raise ValueError(
+                f"Checkpoint is not a flat {self.stage.name} policy: "
+                f"{model_file_path}. Do not preload an LBC student checkpoint "
+                "for PPO safety fine-tuning."
+            )
 
-        if self._ckpt_exact_match(pretrained, current_state):
+        exact_match = self._ckpt_exact_match(pretrained, current_state)
+        if getattr(self.stage, "task_type", "standard") == "track" and not exact_match:
+            raise ValueError(
+                "TrackNav checkpoint shape mismatch. This stage requires the exact "
+                "304-observation/80-actor-input model; refusing a partial 77D locomotion "
+                f"load from {model_file_path}."
+            )
+
+        if exact_match:
             self.model.load_state_dict(pretrained)
             self.logger.info(f"load model {model_file_path} successfully (exact match)")
         else:
             self._load_model_partial(self.model, pretrained, model_file_path)
 
         self._enforce_action_std_bounds()
+        self._install_action_anchor_policy()
         self.cur_model_name = model_file_path
+
+    def _install_action_anchor_policy(self):
+        coef = float(getattr(self.stage, "action_anchor_coef", 0.0))
+        if coef <= 0.0 or not hasattr(self, "algorithm"):
+            return
+
+        reference_model = copy.deepcopy(self.model).to(self.device)
+        self.algorithm.set_reference_policy(reference_model, action_anchor_coef=coef)
+        if self.logger is not None:
+            self.logger.info(
+                f"[PPO] fixed pretrained-policy anchor enabled, coef={coef}, "
+                f"ema={getattr(self.stage, 'action_anchor_ema', 0.0)}"
+            )
 
     def _enforce_action_std_bounds(self):
         min_std_cfg = getattr(self.stage, "min_normalized_std", None)
@@ -687,51 +795,57 @@ class Agent(BaseAgent):
             P2 (首训): model.ckpt-locomotion-{id}.pkl → 按前缀拆分教师
             miss: FileNotFoundError
         """
-        ckpt_name = getattr(self.stage, "ckpt_name", "") or "model.ckpt-lbc-loco"
-        teacher_ckpt_name = getattr(self.stage, "teacher_ckpt_name", None)
         checkpoint_id = str(id)
-        available_files = sorted(os.listdir(path)) if os.path.isdir(path) else []
+        ckpt_name = getattr(self.stage, "ckpt_name", "model.ckpt-lbc-loco")
+        extensions = ("pkl", "pth", "pt")
 
         def _paths_for_prefix(prefix):
-            return [os.path.join(path, f"{prefix}-{checkpoint_id}.pkl")]
+            return [
+                os.path.join(path, f"{prefix}-{checkpoint_id}.{ext}")
+                for ext in extensions
+            ]
 
         def _dedupe(paths):
-            out, seen = [], set()
-            for item in paths:
-                norm = os.path.abspath(item)
-                if norm not in seen:
-                    seen.add(norm)
-                    out.append(item)
-            return out
+            return list(dict.fromkeys(paths))
 
-        discovered_paths = [
-            os.path.join(path, name)
-            for name in available_files
-            if name.lower().endswith((f"-{checkpoint_id}.pkl", f"_{checkpoint_id}.pkl"))
-        ]
+        # Platform products retain the prefix used when they were saved.
+        # Current TrackNav uses model.ckpt-nav, older runs used
+        # model.ckpt-track-nav/model.ckpt, so also discover any product that
+        # ends in the selected model ID.
+        discovered_paths = []
+        available_files = []
+        if os.path.isdir(path):
+            available_files = sorted(os.listdir(path))
+            id_suffixes = tuple(
+                f"{separator}{checkpoint_id}.{ext}"
+                for separator in ("-", "_")
+                for ext in extensions
+            )
+            discovered_paths = [
+                os.path.join(path, name)
+                for name in available_files
+                if name.lower().endswith(id_suffixes)
+            ]
+
         main_paths = _dedupe(
             _paths_for_prefix(ckpt_name)
             + _paths_for_prefix("model.ckpt")
             + discovered_paths
         )
         teacher_paths = _dedupe(
-            ([_paths_for_prefix(teacher_ckpt_name)[0]] if teacher_ckpt_name else [])
-            + _paths_for_prefix("model.ckpt-nav")
+            _paths_for_prefix("model.ckpt-nav")
             + _paths_for_prefix("model.ckpt-track-nav")
-            + _paths_for_prefix("model.ckpt-locomotion")
             + _paths_for_prefix("model.ckpt")
+            + _paths_for_prefix("model.ckpt-locomotion")
             + discovered_paths
         )
 
         def _is_lbc_checkpoint(candidate):
             if not os.path.exists(candidate):
                 return False
-            try:
-                checkpoint = torch.load(
-                    candidate, weights_only=False, map_location=self.device
-                )
-            except Exception:
-                return False
+            checkpoint = torch.load(
+                candidate, weights_only=False, map_location=self.device
+            )
             return (
                 isinstance(checkpoint, dict)
                 and checkpoint.get("format") == self.algorithm_name
@@ -750,56 +864,20 @@ class Agent(BaseAgent):
         # Eval 路径：模拟真机视角
         is_eval = getattr(self, "is_eval", False)
         if is_eval:
-            main_path = _first_lbc_checkpoint(main_paths)
-            if main_path is None:
+            vision_path = _first_lbc_checkpoint(main_paths)
+            if vision_path is None:
                 raise FileNotFoundError(
-                    f"[LBC-Loco eval] Required vision ckpt not found; tried {main_paths}. "
-                    f"Available files: {available_files}. "
+                    f"[LBC-Loco eval] Required vision ckpt not found; tried "
+                    f"{main_paths}. Available files: {available_files}. "
                     f"Eval mode simulates real-robot deployment and cannot fall back to "
                     f"teacher-only ckpt."
                 )
-            self._load_lbc_loco_for_eval(main_path)
-            self.cur_model_name = main_path
-            return
-
-        train_stage_conf = self._load_train_stage_conf(self.stage)
-        stage_lbc_conf = train_stage_conf.get(self.stage.name, {})
-        start_from_teacher = bool(stage_lbc_conf.get("start_from_teacher", False))
-        teacher_path = next(
-            (
-                candidate
-                for candidate in teacher_paths
-                if os.path.exists(candidate) and not _is_lbc_checkpoint(candidate)
-            ),
-            None,
-        )
-
-        main_path = _first_lbc_checkpoint(main_paths)
-
-        # Fresh distillation always leaves the student and optimizer at their
-        # new initialization. Prefer a standalone Teacher; otherwise recover
-        # the frozen Teacher embedded in an older LBC checkpoint.
-        if start_from_teacher:
-            if teacher_path is not None:
-                self.algorithm.load_teacher_from_locomotion_ckpt(teacher_path)
-                self.cur_model_name = teacher_path
-                source_kind = "standalone Teacher"
-            elif main_path is not None:
-                self.algorithm.load_teacher_from_lbc_ckpt(main_path)
-                self.cur_model_name = main_path
-                source_kind = "Teacher embedded in LBC checkpoint"
-            else:
-                raise FileNotFoundError(
-                    f"[LBC-Loco] start_from_teacher=true but no Teacher source "
-                    f"was found in {path}/. Available files: {available_files}."
-                )
-            self.logger.info(
-                f"[LBC-Loco] start_from_teacher=true: loaded {source_kind} "
-                f"from {self.cur_model_name}; student randomly initialized."
-            )
+            self._load_lbc_loco_for_eval(vision_path)
+            self.cur_model_name = vision_path
             return
 
         # 训练期路径 P1: 续训 main ckpt
+        main_path = _first_lbc_checkpoint(main_paths)
         if main_path is not None:
             self.algorithm.load(
                 main_path,
@@ -814,6 +892,14 @@ class Agent(BaseAgent):
             return
 
         # 训练期路径 P2: locomotion ckpt
+        teacher_path = next(
+            (
+                candidate
+                for candidate in teacher_paths
+                if os.path.exists(candidate) and not _is_lbc_checkpoint(candidate)
+            ),
+            None,
+        )
         if teacher_path is not None:
             self.algorithm.load_teacher_from_locomotion_ckpt(teacher_path)
             self.cur_model_name = teacher_path
@@ -826,7 +912,8 @@ class Agent(BaseAgent):
         raise FileNotFoundError(
             f"[LBC-Loco] No ckpt found in {path}/: "
             f"tried {main_paths} (resume) and "
-            f"{teacher_paths} (first-train teacher). Available files: {available_files}."
+            f"{teacher_paths} (first-train teacher). "
+            f"Available files: {available_files}."
         )
 
     def _load_lbc_loco_for_eval(self, vision_path):
@@ -853,7 +940,6 @@ class Agent(BaseAgent):
         if "vision_encoder_state_dict" not in ckpt:
             raise KeyError(f"vision_encoder_state_dict missing in {vision_path}")
         self.vision_encoder.load_state_dict(ckpt["vision_encoder_state_dict"])
-        self.algorithm.student_checkpoint_loaded = True
         self.vision_encoder.eval()
         self.vision_encoder.reset_hidden_state(batch_size=self.num_envs, device=self.device)
 

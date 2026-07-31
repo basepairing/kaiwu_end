@@ -1,9 +1,8 @@
 # TrackNav visual distillation: camera replaces height_scan while UWB goal stays explicit.
-# This file is intentionally separate from train_env_conf_track_nav.toml.
 
 [env]
 num_envs = 64
-episode_length_s = 120.0
+episode_length_s = 180.0
 
 [env_conf]
 task_name = "Unitree-Go2-Velocity-Camera"
@@ -19,9 +18,9 @@ max_init_terrain_level = 0
 
 [terrain.level_mix]
 enabled = true
-levels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-weights = [0.14, 0.13, 0.11, 0.10, 0.10, 0.09, 0.09, 0.08, 0.08, 0.08]  # 精确匹配 8605 Teacher 的训练分布；L8/L9 合计 16%。
-pool_size = 100
+levels = [0, 1, 3, 4, 5, 6, 7, 8, 9]
+weights = [0.050, 0.060, 0.080, 0.095, 0.115, 0.140, 0.160, 0.150, 0.150]
+pool_size = 200
 
 [terrain.track]
 track_length = 5
@@ -31,9 +30,9 @@ sub_terrains = ["pyramid_slope", "pyramid_slope_inv", "pyramid_stairs", "pyramid
 enable_domain_rand = true
 randomize_friction = true
 friction_range = [0.45, 1.4]
-push_robots = true
-push_interval_s = 9
-max_push_vel_xy = 0.6
+push_robots = false
+push_interval_s = 15
+max_push_vel_xy = 0.5
 
 [noise]
 add_noise = true
@@ -42,115 +41,104 @@ add_noise = true
 pos = [0.0, 0.0, 0.35]
 
 [commands]
-resampling_time = [2.5, 4.0]  # 与重新训练后的 Track Teacher 命令重采样时间一致。
+resampling_time = [2.5, 4.0]
 
 [commands.limit]
-lin_vel_x = [0.0, 0.80]
-lin_vel_y = [-0.0, 0.0]
-ang_vel_z = [-1.2, 1.2]
+lin_vel_x = [0.0, 0.8]
+lin_vel_y = [-0.3, 0.3]
+ang_vel_z = [-1.5, 1.5]
 
 [commands.ranges]
-lin_vel_x = [0.55, 0.80]
+lin_vel_x = [0.8, 0.8]
 lin_vel_y = [0.0, 0.0]
-ang_vel_yaw = [0.0, 0.0]  # 新 Track Teacher 的命令域中 vy/wz 始终为 0，转向由策略根据目标与视觉自主完成。
+ang_vel_yaw = [0.0, 0.0]
 
 [navigation]
 enabled = false
 
-[rl_navigation]
-phase_command_enabled = false
-pre_maze_lin_vel_x = [0.55, 0.80]
-maze_lin_vel_x = [0.55, 0.80]
-phase_ang_vel_yaw = [0.0, 0.0]
-phase_command_resample_steps = 96
-eval_command_override = true
-eval_command = [0.80, 0.0, 0.0]
-
 [track_lbc_loco]
 learning_rate = 1.0e-4
 lr_min = 1.0e-5
+max_iterations = 10000
 max_grad_norm = 1.0
+action_consistency_weight = 2.5
+latent_cosine_weight = 0.25
+temporal_consistency_weight = 0.03
+action_bound_weight = 0.20
+action_slew_weight = 0.10
+action_soft_limit = 2.5
+# Up-weight high-amplitude teacher actions, which mostly occur on stairs and
+# during recovery, without changing the observation or checkpoint format.
+hard_sample_weight = 2.0
+# LBC iterations are much faster than PPO episodes. These values preserve the
+# teammate run's roughly 2-3 minute dashboard/checkpoint cadence without
+# exceeding the platform's two-saves-per-minute limit.
 log_interval = 20
 save_interval = 50
 save_time_interval_seconds = 180
 num_steps_per_env = 64
-# Teacher-only warm-up, then persistent-block DAgger. This remains supervised
-# distillation: reward/PPO/advantage are never used in this stage.
+# Fresh-teacher distillation: first fit on teacher trajectories, then hand
+# progressively longer closed-loop blocks to the student through DAgger.
 student_drive = false
 dagger_training = true
-start_from_teacher = true
-# 参考 M/官方包的序列蒸馏：每轮额外重放连续帧，对 LSTM 做截断 BPTT。
-# 不增加网络参数，也不改变部署观测、动作或 ONNX 接口。
-sequence_training = true
+sequence_training = false
 sequence_replay_envs = 4
 tbptt_steps = 8
 sequence_epochs = 1
-dagger_warmup_iterations = 0
-dagger_start_ratio = 0.05
-dagger_end_ratio = 0.60
-dagger_ramp_iterations = 299  # 内部从 0 计数；界面显示第 300 轮时达到 60% 学生闭环。
+require_student_checkpoint = false
+dagger_schedule_from_resume = false
+dagger_warmup_iterations = 100
+dagger_start_ratio = 0.0
+dagger_end_ratio = 1.0
+dagger_ramp_iterations = 900
 dagger_min_block_steps = 25
-dagger_max_block_steps = 120
-command_dropout_prob = 0.08
-last_action_dropout_prob = 0.05
-action_consistency_weight = 1.50  # 参考真机较好的 M/20：显著强化动作监督，避免 latent 接近但步态发软。
-latent_cosine_weight = 0.02  # 方向约束保留一点即可，避免学生只追 cos 而动作变软。
-temporal_consistency_weight = 0.020  # 保留 LSTM 时序稳定，同时低于 M/20，避免压平楼梯临界动作。
-action_bound_weight = 0.10
-action_slew_weight = 0.05
-hard_sample_weight = 1.50  # 动态强调老师/学生分歧大的转向、台阶和恢复状态。
-latent_temperature = 1.0  # 降低温度：latent loss 更硬，减少学生 latent 过于平均/保守。
-action_temperature = 0.8  # 动作温度更硬：让学生关键关节动作更贴老师。
+dagger_max_block_steps = 150
 
-[camera.depth_camera]
-# Source: https://tencentarena.com/docs/p-competition-legged_robot_competition_26/27.0.21/guidebook/dev-guide/environment/
-offset_pos = [0.380194, 0.021823, 0.056631]  # z 在现有标定上提高 50%，减少腿/机身近场遮挡。
-offset_rot = [0.983481, 0.016478, 0.166088, -0.070055]  # world/WXYZ；按需求把原 38.4° 俯角减半到 19.2°，保留 roll/yaw。
-convention = "world"
-
-# Student distillation sees the depth/UWB failures expected on the robot.
-# The frozen teacher target remains privileged; only student-visible inputs are degraded.
 [lbc_real_sensor_augmentation]
 enabled = true
-clean_iterations = 0  # 不设置 100 轮干净等待期。
-ramp_iterations = 299  # 首轮保留干净基线；界面显示第 300 轮时达到完整增强强度。
 
 [lbc_real_sensor_augmentation.depth]
-pixel_dropout_prob = 0.02
-gaussian_noise_scale = 0.008
-block_occlusion_prob = 0.06
-block_height = [12, 54]
-block_width = [24, 120]
-stale_burst_start_prob = 0.005
-stale_burst_steps = [2, 10]
-zero_burst_start_prob = 0.0005
+# First establish the clean camera-to-latent mapping. Sensor-failure
+# augmentation is enabled in a later resume run after closed-loop convergence.
+pixel_dropout_prob = 0.0
+gaussian_noise_scale = 0.0
+block_occlusion_prob = 0.0
+block_height = [12, 48]
+block_width = [20, 96]
+stale_burst_start_prob = 0.0
+stale_burst_steps = [2, 8]
+zero_burst_start_prob = 0.0
 zero_burst_steps = [2, 6]
 
 [lbc_real_sensor_augmentation.uwb]
-bearing_noise_std_rad = 0.03
-distance_noise_std_m = 0.08
-stale_burst_start_prob = 0.004
-stale_burst_steps = [2, 12]
-jump_burst_start_prob = 0.002
-jump_burst_steps = [3, 15]
-jump_bearing_max_rad = 0.60
-jump_distance_max_m = 0.70
-dropout_burst_start_prob = 0.0008
-dropout_burst_steps = [2, 8]
-update_interval_steps = [8, 14]
+update_interval_steps = [8, 12]
+bearing_noise_std_rad = 0.025
+distance_noise_std_m = 0.05
+stale_burst_start_prob = 0.001
+stale_burst_steps = [20, 40]
+jump_burst_start_prob = 0.0003
+jump_burst_steps = [2, 5]
+jump_bearing_max_rad = 0.8
+jump_distance_max_m = 0.8
+dropout_burst_start_prob = 0.0002
+dropout_burst_steps = [5, 15]
 
-# Gradually replace the ideal phase command with the same geometry controller
-# used by the robot. Teacher and student share this command; only height_scan
-# remains privileged/clean for the frozen Teacher.
 [lbc_real_sensor_augmentation.uwb_command]
+# Match the real robot's outer UWB controller instead of distilling at a fixed
+# 0.8 m/s command that deployment never uses.
 enabled = true
-control_dt = 0.020
-max_vx = 0.80  # 与重新训练 Teacher 的前进上限一致；评测与 deploy 同步到 0.8。
+max_vx = 0.55
 max_vy = 0.00
 max_wz = 0.40
 yaw_kp = 0.80
-stop_distance = 0.35
+rough_min_vx = 0.24
+rough_edge_start = 0.045
+rough_edge_end = 0.12
+stop_distance = 0.20
 stop_exit_distance = 0.50
-slow_distance = 1.05
+slow_distance = 1.00
 turn_in_place_angle_rad = 1.0472
-cmd_slew_rate = [0.30, 0.30, 1.00]
+
+[camera.depth_camera]
+offset_pos = [0.377246, 0.025511, 0.022645]
+offset_rot = [0.944077, 0.026107, 0.321230, -0.069630]
