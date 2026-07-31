@@ -1105,6 +1105,7 @@ class RewardProcess(RewardProcessBase):
         self,
         grid: torch.Tensor,
         goal_dist_gate: float = 14.0,
+        require_goal_phase: bool = True,
         obstacle_threshold: float = -0.80,
         temperature: float = 0.18,
         front_cols: int = 10,
@@ -1157,6 +1158,9 @@ class RewardProcess(RewardProcessBase):
         front_gate = thick_front_wall.float() * (1.0 - stair_or_slope_like.float())
         visual_gate = torch.clamp(side_corridor.float() + front_gate, max=1.0)
 
+        if not require_goal_phase:
+            return visual_gate
+
         if hasattr(self.env, "goal_positions") and self.env.goal_positions is not None:
             _, goal_dist = self._goal_delta_body()
             phase_gate = (goal_dist < goal_dist_gate).float()
@@ -1177,6 +1181,7 @@ class RewardProcess(RewardProcessBase):
         return self._maze_context_gate(
             grid,
             goal_dist_gate=goal_dist_gate,
+            require_goal_phase=False,
             obstacle_threshold=obstacle_threshold,
             temperature=temperature,
             front_cols=front_cols,
@@ -1679,6 +1684,7 @@ class RewardProcess(RewardProcessBase):
         gate = self._maze_context_gate(
             grid,
             goal_dist_gate=maze_goal_dist_gate,
+            require_goal_phase=False,
             obstacle_threshold=maze_gate_obstacle_threshold,
             temperature=temperature,
         )
@@ -1721,6 +1727,7 @@ class RewardProcess(RewardProcessBase):
         gate = self._maze_context_gate(
             grid,
             goal_dist_gate=maze_goal_dist_gate,
+            require_goal_phase=False,
             obstacle_threshold=maze_gate_obstacle_threshold,
             temperature=temperature,
         )
@@ -1765,6 +1772,7 @@ class RewardProcess(RewardProcessBase):
         maze_gate = self._maze_context_gate(
             grid,
             goal_dist_gate=maze_goal_dist_gate,
+            require_goal_phase=False,
             obstacle_threshold=maze_gate_obstacle_threshold,
             temperature=temperature,
         )

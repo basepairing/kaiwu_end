@@ -47,10 +47,10 @@ add_noise = true # 给观测加噪声，提升策略鲁棒性。
 # 训练侧时序随机化：只改变数值，不改变维度；原始观测仍为304维，Actor输入仍为80维。
 [sim2real]
 enabled = true
-clean_updates = 900 # 高台阶专项学习窗口：先形成可行跨阶动作，再引入真机扰动；避免边学楼梯边追逐移动域。
-ramp_updates = 260 # 先缓升到实验证明足以学会楼梯摆脚的低强度区间。
+clean_updates = 60 # 短暂热身后即开始鲁棒性课程，避免整段训练强度为零。
+ramp_updates = 600 # 在一小时训练窗口内平缓引入扰动。
 plateau_strength = 0.08 # 图表显示该区间楼梯动作已收敛，且level-0成绩尚未开始持续恶化。
-plateau_updates = 900 # 长平台期让策略在固定域上收敛，避免随机化目标一直移动。
+plateau_updates = 1200 # 中低强度平台期稳定收敛，避免过早进入强扰动区。
 tail_ramp_updates = 2400 # 后段仅极慢增加鲁棒性，平台手动停止前通常不会进入破坏性强度。
 max_strength = 0.20 # 最终传感器扰动封顶；不再复现0.39强度下失败数持续上涨。
 actuator_strength_scale = 0.20 # 执行器随机化弱于观测随机化，优先保护上下台阶的落脚节拍。
@@ -603,7 +603,7 @@ yaw_sigma = 0.35
 min_turn_command = 0.12
 
 [rewards.wall_proximity] # 靠墙过近惩罚。
-weight = -0.08 # 降低对仿真墙体外观的依赖。
+weight = -0.12 # 提前约束贴墙和擦墙，同时保留楼梯形态门控。
 [rewards.wall_proximity.params] # 靠墙惩罚参数。
 obstacle_threshold = -0.55 # 更宽松的墙体阈值，用于提前感知靠墙。
 front_cols = 10 # 看前方 10 列，范围比 wall_collision 更远。
