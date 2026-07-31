@@ -62,54 +62,18 @@ lin_vel_y = [-0.0, 0.0]
 ang_vel_z = [-1.2, 1.2]
 
 [commands.ranges]
-lin_vel_x = [0.50, 0.60]  # Warm-start先保住旧模型的稳定步态，再由速度课程逐步引入慢速。
+lin_vel_x = [0.50, 0.60]  # 固定在评估0.55附近，先恢复并保持稳定中速步态。
 lin_vel_y = [0.0, 0.0]
 ang_vel_yaw = [0.0, 0.0]  # 不让随机 yaw command 与避障方向互相打架。
 
 [velocity_curriculum]
-# 只扩展训练命令的前向速度下界；评估配置和 commands.limit 保持不变。
-runtime_command_updates = true
-promote_threshold = 0.70
-demote_threshold = 0.45
-promote_count = 5
-demote_count = 3
-min_stage_updates = [60, 80, 100, 100]
-demote_grace_updates = 8
+# Aisrv 与 Isaac Environment worker 跨进程，训练工作流不能直接修改 command_manager。
+# 本轮显式使用静态命令；不能改成 legacy env.reset 伪课程，也不能上报虚假的课程等级。
+enabled = false
+runtime_command_updates = false
+
+# 仅供 rollout 速度分桶诊断区分移动与站立，不会触发命令范围更新。
 moving_command_threshold = 0.15
-
-# 精确零速样本单独训练站立，避免连续采样落入 0.05-0.15 的奖励冲突区。
-# 官方评估时策略观测由下方 eval_command_override 固定为 0.55，因此该保护带
-# 不会造成评估命令盲区；vel_bin_010_015 coverage 应保持为 0。
-standing_fraction = 0.10
-max_standing_speed = 0.10
-
-# 追踪达标但接触或卡障恶化时禁止晋级，并允许自动降级。
-require_safety_metrics = true
-safety_metric_max_age_updates = 20
-max_undesired_contact_penalty = 0.03
-max_stuck_penalty = 0.02
-enforce_constant_upper = true
-enforce_zero_lateral_yaw = true
-
-[[velocity_curriculum.stages]]
-lin_vel_x = [0.50, 0.60]
-lin_vel_y = [0.0, 0.0]
-ang_vel_yaw = [0.0, 0.0]
-
-[[velocity_curriculum.stages]]
-lin_vel_x = [0.35, 0.60]
-lin_vel_y = [0.0, 0.0]
-ang_vel_yaw = [0.0, 0.0]
-
-[[velocity_curriculum.stages]]
-lin_vel_x = [0.20, 0.60]
-lin_vel_y = [0.0, 0.0]
-ang_vel_yaw = [0.0, 0.0]
-
-[[velocity_curriculum.stages]]
-lin_vel_x = [0.15, 0.60]
-lin_vel_y = [0.0, 0.0]
-ang_vel_yaw = [0.0, 0.0]
 
 [navigation]
 enabled = false
@@ -219,7 +183,7 @@ cmd_threshold = 0.10
 ang_cmd_threshold = 0.20
 
 [rewards.stand_still_motion]
-weight = -0.25
+weight = -0.75  # 零速样本必须压住机身/关节运动，不能继续按固定0.5m/s巡航。
 [rewards.stand_still_motion.params]
 command_name = "base_velocity"
 lin_cmd_threshold = 0.15
@@ -311,6 +275,8 @@ min_command = 0.10  # 速度命令低于此值时不鼓励大摆腿。
 [rewards.stair_climb_drive]
 weight = 0.30  # 仅在 scan 呈现横向连续台阶时启用，鼓励稳定向前/向上跨阶。
 [rewards.stair_climb_drive.params]
+command_name = "base_velocity"
+min_command = 0.15  # 精确零速环境不允许爬楼驱动覆盖站立目标。
 step_delta_threshold = 0.055  # 前方相邻高度差超过此值才像台阶/坡，不是平地。
 delta_quantile = 0.80  # 用高度差分位数抗噪；越高越关注突出的台阶边。
 uniformity_threshold = 0.18  # 台阶通常横向较均匀；太高会把墙也算进去。
@@ -353,6 +319,8 @@ deadband = 0.03
 [rewards.goal_heading_alignment]
 weight = 0.7
 [rewards.goal_heading_alignment.params]
+command_name = "base_velocity"
+min_command = 0.15
 std = 0.75
 relieve_when_blocked = true  # 前墙挡住最终目标时，允许先横向绕行，不强迫继续正对目标。
 blocker_obstacle_threshold = -0.62
@@ -382,8 +350,8 @@ weight = -0.20  # Conservative bounded correction for charging above a slow comm
 command_name = "base_velocity"
 max_command = 0.60
 deadband = 0.06
-scale = 0.15
-max_penalty = 4.0
+scale = 0.20  # 零速实际0.52m/s时仍处于连续惩罚区，不在过低上限提前饱和。
+max_penalty = 9.0
 
 [rewards.goal_backtrack_penalty]
 weight = -2.0
@@ -397,6 +365,8 @@ blocker_front_cols = 6
 [rewards.approach_goal]
 weight = 13.0
 [rewards.approach_goal.params]
+command_name = "base_velocity"
+min_command = 0.15
 relieve_when_blocked = true
 blocker_obstacle_threshold = -0.62
 blocker_temperature = 0.16
@@ -406,19 +376,28 @@ blocker_front_cols = 6
 weight = 0.55
 [rewards.goal_distance.params]
 scale = 8.0
+command_name = "base_velocity"
+min_command = 0.15
 
 [rewards.reach_goal]
 weight = 38.0
 [rewards.reach_goal.params]
 threshold = 0.6
+command_name = "base_velocity"
+min_command = 0.15
 
 [rewards.task_complete]
 weight = 190.0
 [rewards.task_complete.params]
 threshold = 0.6
+command_name = "base_velocity"
+min_command = 0.15
 
 [rewards.navigation_time]
 weight = -0.007
+[rewards.navigation_time.params]
+command_name = "base_velocity"
+min_command = 0.15
 
 [rewards.maze_context_gate]
 weight = 0.0
@@ -479,6 +458,8 @@ body_y_end = 15
 [rewards.obstacle_detour]
 weight = 1.1  # 提前起转，但仍低于主目标推进奖励。
 [rewards.obstacle_detour.params]
+command_name = "base_velocity"
+min_command = 0.15
 obstacle_threshold = -0.50
 temperature = 0.14
 front_cols = 10
@@ -502,6 +483,8 @@ maze_gate_obstacle_threshold = -0.55
 [rewards.directed_exploration]
 weight = 0.03  # 略高于 K16，但避免通过绕路刷探索分。
 [rewards.directed_exploration.params]
+command_name = "base_velocity"
+min_command = 0.15
 radius = 0.55
 memory_size = 96
 goal_heading_std = 1.0

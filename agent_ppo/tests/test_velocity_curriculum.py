@@ -1,6 +1,7 @@
 """Unit tests for the fail-closed Track velocity curriculum."""
 
 import ast
+import copy
 import importlib.util
 from pathlib import Path
 import re
@@ -53,6 +54,12 @@ def _load_velocity_curriculum_for_test():
 
 _CURRICULUM_MODULE = _load_velocity_curriculum_for_test()
 VelocityCurriculum = _CURRICULUM_MODULE.VelocityCurriculum
+build_velocity_curriculum_monitor_data = (
+    _CURRICULUM_MODULE.build_velocity_curriculum_monitor_data
+)
+initialize_velocity_curriculum_for_workflow = (
+    _CURRICULUM_MODULE.initialize_velocity_curriculum_for_workflow
+)
 sample_rollout_velocity_stats = _CURRICULUM_MODULE.sample_rollout_velocity_stats
 
 
@@ -124,6 +131,25 @@ class _FakeEnv:
     def __init__(self, num_envs=10):
         self.command_manager = _FakeCommandManager(num_envs)
         self.scene = {}
+
+
+class _AisrvProxy:
+    """Platform-like proxy that rejects any attempt to inspect worker internals."""
+
+    def __init__(self):
+        self.reset_calls = 0
+        self.probed_attributes = []
+
+    def reset(self, _usr_conf):
+        self.reset_calls += 1
+        raise AssertionError("disabled curriculum must not reset the env")
+
+    def step(self, _actions):
+        raise AssertionError("curriculum initialization must not step the env")
+
+    def __getattr__(self, name):
+        self.probed_attributes.append(name)
+        raise AssertionError(f"workflow inspected remote env attribute: {name}")
 
 
 def _curriculum_config(**overrides):
@@ -209,12 +235,39 @@ class VelocityCurriculumTest(unittest.TestCase):
         self.assertTrue(torch.equal(critic_obs[:, 9:12], manager.command))
         self.assertTrue(torch.equal(manager.command[0], torch.zeros(3)))
 
-    def test_track_toml_passes_curriculum_validation(self):
+    def test_disabled_track_curriculum_never_inspects_aisrv_proxy(self):
         config_path = ROOT / "agent_ppo" / "conf" / "train_env_conf_track_nav.toml"
         with config_path.open("rb") as config_file:
             config = tomllib.load(config_file)
-        curriculum = VelocityCurriculum(self.logger, config)
-        self.assertEqual(curriculum.STAGES[-1]["lin_vel_x"], [0.15, 0.60])
+        original_config = copy.deepcopy(config)
+        proxy = _AisrvProxy()
+        legacy_factory_called = False
+
+        def legacy_factory(_logger, _config):
+            nonlocal legacy_factory_called
+            legacy_factory_called = True
+            raise AssertionError("disabled Track config entered legacy reset mode")
+
+        curriculum, runtime_updates, obs, critic_obs = (
+            initialize_velocity_curriculum_for_workflow(
+                self.logger,
+                config,
+                proxy,
+                self.obs,
+                self.critic_obs,
+                legacy_factory=legacy_factory,
+            )
+        )
+
+        self.assertIsNone(curriculum)
+        self.assertFalse(runtime_updates)
+        self.assertIs(obs, self.obs)
+        self.assertIs(critic_obs, self.critic_obs)
+        self.assertFalse(legacy_factory_called)
+        self.assertEqual(proxy.reset_calls, 0)
+        self.assertEqual(proxy.probed_attributes, [])
+        self.assertEqual(config, original_config)
+        self.assertEqual(build_velocity_curriculum_monitor_data(curriculum), {})
 
     def test_all_existing_velocity_curriculum_tomls_remain_compatible(self):
         config_dir = ROOT / "agent_ppo" / "conf"
@@ -222,12 +275,27 @@ class VelocityCurriculumTest(unittest.TestCase):
         for config_path in config_dir.glob("*.toml"):
             with config_path.open("rb") as config_file:
                 config = tomllib.load(config_file)
-            if "velocity_curriculum" not in config:
+            curriculum_conf = config.get("velocity_curriculum")
+            if not curriculum_conf or not curriculum_conf.get("enabled", True):
                 continue
             VelocityCurriculum(self.logger, config)
             checked.append(config_path.name)
-        self.assertIn("train_env_conf_track_nav.toml", checked)
+        self.assertNotIn("train_env_conf_track_nav.toml", checked)
         self.assertIn("train_env_conf_standard_locomotion.toml", checked)
+
+    def test_workflow_initializer_rejects_cross_process_runtime_updates(self):
+        config = _curriculum_config()
+        proxy = _AisrvProxy()
+        with self.assertRaisesRegex(RuntimeError, "Aisrv cannot access"):
+            initialize_velocity_curriculum_for_workflow(
+                self.logger,
+                config,
+                proxy,
+                self.obs,
+                self.critic_obs,
+            )
+        self.assertEqual(proxy.probed_attributes, [])
+        self.assertEqual(proxy.reset_calls, 0)
 
     def test_unreachable_runtime_manager_fails_closed(self):
         curriculum = VelocityCurriculum(self.logger, _curriculum_config())
@@ -366,7 +434,7 @@ class VelocityCurriculumTest(unittest.TestCase):
             stats["rollout_track_lin_vel_xy_ratio"],
         )
 
-    def test_workflow_uses_feature_curriculum_without_shadowing_it(self):
+    def test_workflow_uses_guarded_curriculum_initializer(self):
         source_path = ROOT / "agent_ppo" / "workflow" / "train_workflow.py"
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
         class_names = {
@@ -380,10 +448,18 @@ class VelocityCurriculumTest(unittest.TestCase):
             for alias in node.names
         }
         self.assertNotIn("VelocityCurriculum", class_names)
-        self.assertIn("VelocityCurriculum", imported_names)
+        self.assertIn("initialize_velocity_curriculum_for_workflow", imported_names)
+        self.assertIn("build_velocity_curriculum_monitor_data", imported_names)
         source = source_path.read_text(encoding="utf-8")
-        self.assertIn('get("runtime_command_updates", False)', source)
-        self.assertIn("_LegacyInlineVelocityCurriculum(logger, usr_conf)", source)
+        self.assertIn(
+            "legacy_factory=_LegacyInlineVelocityCurriculum",
+            source,
+        )
+        self.assertNotIn("vel_curriculum.initialize_runtime", source)
+        self.assertIn(
+            'not curriculum_active and key.startswith("vel_curriculum_")',
+            source,
+        )
 
     def test_low_speed_rollout_metrics_are_wired_to_monitor_panels(self):
         monitor_source = (

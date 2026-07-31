@@ -768,3 +768,63 @@ class VelocityCurriculum:
                 f"{self.demote_count}."
             )
         return obs, critic_obs, False
+
+
+def initialize_velocity_curriculum_for_workflow(
+    logger,
+    usr_conf: dict,
+    env,
+    obs,
+    critic_obs,
+    *,
+    legacy_factory=None,
+):
+    """Select the configured curriculum without touching a disabled env proxy.
+
+    The platform workflow runs in Aisrv while the Isaac environment and its
+    command manager live in a separate Environment worker.  A static training
+    configuration must therefore return before inspecting ``env``; otherwise a
+    disabled curriculum can still trigger an impossible cross-process unwrap.
+    """
+
+    curriculum_conf = usr_conf.get("velocity_curriculum")
+    if not curriculum_conf:
+        return None, False, obs, critic_obs
+
+    if not bool(curriculum_conf.get("enabled", True)):
+        ranges = usr_conf.get("commands", {}).get("ranges", {})
+        if logger is not None:
+            logger.info(
+                "[VelocityCurriculum] Disabled; keeping worker-initialized "
+                f"static command ranges={ranges}."
+            )
+        return None, False, obs, critic_obs
+
+    runtime_updates = bool(
+        curriculum_conf.get("runtime_command_updates", False)
+    )
+    if runtime_updates:
+        raise RuntimeError(
+            "runtime_command_updates is unsupported by the distributed training "
+            "workflow: Aisrv cannot access the Environment worker command_manager. "
+            "Use enabled=false with static [commands.ranges], or implement a "
+            "documented worker-side curriculum."
+        )
+
+    if legacy_factory is None:
+        raise ValueError(
+            "An enabled non-runtime velocity curriculum requires a legacy factory."
+        )
+    return legacy_factory(logger, usr_conf), False, obs, critic_obs
+
+
+def build_velocity_curriculum_monitor_data(curriculum) -> dict:
+    """Return curriculum metrics only when a real curriculum is active."""
+
+    if curriculum is None:
+        return {}
+    return {
+        "vel_curriculum_stage": curriculum.stage,
+        "vel_curriculum_tracking_ratio": curriculum.last_tracking_ratio,
+        "vel_curriculum_tracking_reward": curriculum.last_tracking_reward,
+    }

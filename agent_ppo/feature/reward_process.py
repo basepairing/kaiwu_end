@@ -20,6 +20,22 @@ class RewardProcess(RewardProcessBase):
     def _tracking_command(self, command_name: str = "base_velocity"):
         return self.env.command_manager.get_command(command_name)
 
+    def _moving_command_gate(
+        self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
+    ) -> torch.Tensor:
+        """Return one only for commands that intentionally request motion.
+
+        Isaac Lab reserves a fraction of environments for exact-zero standing
+        commands.  Navigation progress must not pay those environments to keep
+        moving, otherwise the policy can maximize return by ignoring the stop
+        command and cruising at one fixed speed.
+        """
+        command = self._tracking_command(command_name)
+        command_magnitude = torch.linalg.vector_norm(command[:, :3], dim=1)
+        return (command_magnitude >= max(float(min_command), 0.0)).float()
+
     @staticmethod
     def _quat_to_roll_pitch(quat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Extract roll and pitch from WXYZ quaternions, matching BaseScorer."""
@@ -932,6 +948,8 @@ class RewardProcess(RewardProcessBase):
     def _reward_goal_heading_alignment(
         self,
         std: float = 0.75,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
         relieve_when_blocked: bool = False,
         blocker_obstacle_threshold: float = -0.62,
         blocker_temperature: float = 0.16,
@@ -949,6 +967,7 @@ class RewardProcess(RewardProcessBase):
         )
         return (
             torch.exp(-torch.square(angle_error / max(std, 1e-6)))
+            * self._moving_command_gate(command_name, min_command)
             * (dist > 0.6).float()
             * relief
         )
@@ -997,6 +1016,8 @@ class RewardProcess(RewardProcessBase):
 
     def _reward_stair_climb_drive(
         self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
         step_delta_threshold: float = 0.055,
         delta_quantile: float = 0.80,
         uniformity_threshold: float = 0.18,
@@ -1056,7 +1077,11 @@ class RewardProcess(RewardProcessBase):
         vertical_match = torch.clamp(
             directed_vertical_speed / max(target_up_speed, 1.0e-6), 0.0, 1.0
         )
-        return stair_gate * (forward + up_weight * vertical_match)
+        return (
+            stair_gate
+            * (forward + up_weight * vertical_match)
+            * self._moving_command_gate(command_name, min_command)
+        )
     def _reward_forward_overspeed_penalty(self, speed_limit: float = 0.55, scale: float = 0.10):
         """Penalize forward speed above the configured teacher speed domain."""
         robot = self._get_robot_asset()
@@ -1120,14 +1145,27 @@ class RewardProcess(RewardProcessBase):
             * relief
         )
 
-    def _reward_goal_distance(self, scale: float = 8.0):
+    def _reward_goal_distance(
+        self,
+        scale: float = 8.0,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
+    ):
         """Dense bounded reward that increases as the robot gets closer."""
         if not self._has_valid_goal():
             return torch.zeros(self.env.num_envs, device=self.env.device)
         _, dist = self._goal_delta_body()
-        return torch.exp(-dist / max(scale, 1e-6))
+        return (
+            torch.exp(-dist / max(scale, 1e-6))
+            * self._moving_command_gate(command_name, min_command)
+        )
 
-    def _reward_task_complete(self, threshold: float = 0.6):
+    def _reward_task_complete(
+        self,
+        threshold: float = 0.6,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
+    ):
         """Large sparse completion reward aligned with the official goal radius."""
         if not hasattr(self.env, "goal_positions") or self.env.goal_positions is None:
             return torch.zeros(self.env.num_envs, device=self.env.device)
@@ -1136,7 +1174,27 @@ class RewardProcess(RewardProcessBase):
         robot_pos = robot.data.root_pos_w[:, :2]
         goal_pos = self.env.goal_positions[:, :2]
         dist = torch.norm(goal_pos - robot_pos, dim=1)
+        # Completion is an event, not a locomotion shaping term.  The command
+        # commonly drops to zero while braking at the goal; gating this reward
+        # by command speed deletes the only unambiguous success signal and
+        # teaches the policy to optimise tracking instead of finishing.
         return (dist < threshold).float()
+
+    @staticmethod
+    def _wall_geometry_safety_gate(
+        geometry_gate: torch.Tensor,
+        wall_intensity: torch.Tensor,
+        minimum_gate: float,
+    ) -> torch.Tensor:
+        """Keep close-wall safety active when stair/maze classification is unsure.
+
+        The geometry classifier is intentionally conservative so stairs are
+        not treated as walls.  It must only attenuate early avoidance shaping;
+        it must never erase evidence of an imminent contact or a wall stall.
+        """
+        floor = max(0.0, min(float(minimum_gate), 1.0))
+        classified = floor + (1.0 - floor) * geometry_gate
+        return torch.maximum(classified, wall_intensity)
 
     def _reward_wall_proximity(
         self,
@@ -1147,6 +1205,7 @@ class RewardProcess(RewardProcessBase):
         wall_score_threshold: float = 0.18,
         temperature: float = 0.18,
         maze_gate_obstacle_threshold: float = -0.80,
+        minimum_geometry_gate: float = 0.15,
     ):
         """Small penalty for being close to wall-like geometry."""
         grid = self._height_grid()
@@ -1159,7 +1218,16 @@ class RewardProcess(RewardProcessBase):
             obstacle_threshold=maze_gate_obstacle_threshold,
             temperature=temperature,
         )
-        return torch.clamp(wall_score - wall_score_threshold, min=0.0) * gate
+        intensity = torch.clamp(
+            (wall_score - wall_score_threshold)
+            / max(1.0 - wall_score_threshold, 1.0e-6),
+            min=0.0,
+            max=1.0,
+        )
+        safety_gate = self._wall_geometry_safety_gate(
+            gate, intensity, minimum_geometry_gate
+        )
+        return intensity * safety_gate
 
     def _reward_wall_collision(
         self,
@@ -1174,6 +1242,8 @@ class RewardProcess(RewardProcessBase):
         impact_speed: float = 0.55,
         impact_penalty: float = 1.60,
         maze_gate_obstacle_threshold: float = -0.80,
+        minimum_geometry_gate: float = 0.25,
+        collision_penalty: float | None = None,
     ):
         """Speed-scaled wall penalty: touching slowly is cheap, ramming is expensive."""
         robot = self._get_robot_asset()
@@ -1193,13 +1263,20 @@ class RewardProcess(RewardProcessBase):
             min=0.0,
             max=1.0,
         )
-        penalty = touch_penalty + (impact_penalty - touch_penalty) * torch.square(speed_ratio)
+        if collision_penalty is None:
+            penalty = touch_penalty + (impact_penalty - touch_penalty) * torch.square(speed_ratio)
+        else:
+            # Backward-compatible constant event cost used by older configs.
+            penalty = torch.full_like(wall_intensity, float(collision_penalty))
         gate = self._maze_context_gate(
             grid,
             obstacle_threshold=maze_gate_obstacle_threshold,
             temperature=temperature,
         )
-        return wall_intensity * penalty * gate
+        safety_gate = self._wall_geometry_safety_gate(
+            gate, wall_intensity, minimum_geometry_gate
+        )
+        return wall_intensity * penalty * safety_gate
 
     def _reward_wall_stall_penalty(
         self,
@@ -1212,6 +1289,7 @@ class RewardProcess(RewardProcessBase):
         still_speed: float = 0.12,
         goal_dist_threshold: float = 0.8,
         maze_gate_obstacle_threshold: float = -0.80,
+        minimum_geometry_gate: float = 0.20,
     ):
         """Penalty for waiting near a clear front wall or pillar.
 
@@ -1241,7 +1319,10 @@ class RewardProcess(RewardProcessBase):
             obstacle_threshold=maze_gate_obstacle_threshold,
             temperature=temperature,
         )
-        return wall_intensity * stall_gate * maze_gate
+        safety_gate = self._wall_geometry_safety_gate(
+            maze_gate, wall_intensity, minimum_geometry_gate
+        )
+        return wall_intensity * stall_gate * safety_gate
 
     def _reward_open_space(
         self,
@@ -1259,6 +1340,8 @@ class RewardProcess(RewardProcessBase):
 
     def _reward_obstacle_detour(
         self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
         obstacle_threshold: float = -0.62,
         temperature: float = 0.16,
         front_cols: int = 6,
@@ -1328,7 +1411,11 @@ class RewardProcess(RewardProcessBase):
             0.0,
             1.0,
         )
-        return blocked * (turn_score - forward_penalty_scale * forward_ratio)
+        return (
+            blocked
+            * (turn_score - forward_penalty_scale * forward_ratio)
+            * self._moving_command_gate(command_name, min_command)
+        )
 
     def _reward_corridor_centering(
         self,
@@ -1381,6 +1468,8 @@ class RewardProcess(RewardProcessBase):
 
     def _reward_directed_exploration(
         self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
         radius: float = 0.55,
         memory_size: int = 96,
         goal_heading_std: float = 1.0,
@@ -1420,16 +1509,18 @@ class RewardProcess(RewardProcessBase):
                 toward_goal_gate,
                 blocked * min(float(blocked_detour_bonus), 1.0),
             )
-        reward = novel.float() * toward_goal_gate * (goal_dist > 1.0).float()
+        moving = self._moving_command_gate(command_name, min_command).bool()
+        active_novel = novel & moving
+        reward = active_novel.float() * toward_goal_gate * (goal_dist > 1.0).float()
 
         ptr = self.env._rl_nav_visit_ptr
         env_ids = torch.arange(num_envs, device=device)
-        if novel.any():
-            add_ids = env_ids[novel]
-            add_ptr = ptr[novel]
-            visit_pos[add_ids, add_ptr] = pos[novel]
+        if active_novel.any():
+            add_ids = env_ids[active_novel]
+            add_ptr = ptr[active_novel]
+            visit_pos[add_ids, add_ptr] = pos[active_novel]
             valid[add_ids, add_ptr] = True
-            ptr[novel] = (add_ptr + 1) % memory_size
+            ptr[active_novel] = (add_ptr + 1) % memory_size
 
         try:
             done = self.env.termination_manager.terminated | self.env.termination_manager.time_outs
@@ -1486,6 +1577,8 @@ class RewardProcess(RewardProcessBase):
 
     def _reward_approach_goal(
         self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
         relieve_when_blocked: bool = False,
         blocker_obstacle_threshold: float = -0.62,
         blocker_temperature: float = 0.16,
@@ -1525,7 +1618,11 @@ class RewardProcess(RewardProcessBase):
             blocker_temperature,
             blocker_front_cols,
         )
-        return -delta * relief
+        return (
+            -delta
+            * relief
+            * self._moving_command_gate(command_name, min_command)
+        )
 
     def _reward_stuck_penalty(self, min_command: float = 0.15, still_speed: float = 0.08):
         robot = self._get_robot_asset()
@@ -1535,10 +1632,19 @@ class RewardProcess(RewardProcessBase):
         body_speed = torch.linalg.norm(robot.data.root_lin_vel_b[:, :2], dim=1)
         return ((cmd_speed > min_command) & (body_speed < still_speed) & (dist > 0.8)).float()
 
-    def _reward_navigation_time(self):
-        return torch.ones(self.env.num_envs, device=self.env.device)
+    def _reward_navigation_time(
+        self,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
+    ):
+        return self._moving_command_gate(command_name, min_command)
 
-    def _reward_reach_goal(self, threshold: float = 0.6):
+    def _reward_reach_goal(
+        self,
+        threshold: float = 0.6,
+        command_name: str = "base_velocity",
+        min_command: float = 0.15,
+    ):
         """Reward for reaching the maze exit (returns 1.0 when distance < 0.6 m).
         到达迷宫出口奖励（distance < 0.6 m 时返回 1.0）。
 
@@ -1557,4 +1663,6 @@ class RewardProcess(RewardProcessBase):
         robot_pos = robot.data.root_pos_w[:, :2]
         goal_pos = self.env.goal_positions[:, :2]
         dist = torch.norm(goal_pos - robot_pos, dim=1)
+        # Do not mask terminal success while the navigation command is braking
+        # to zero; see _reward_task_complete for the same event semantics.
         return (dist < threshold).float()

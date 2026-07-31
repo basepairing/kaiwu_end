@@ -107,6 +107,35 @@ class MazeCameraRewardUpgradeTest(unittest.TestCase):
         self.assertGreater(float(penalty[0]), 0.5)
         self.assertAlmostEqual(float(penalty[0]), float(penalty[1]), places=6)
 
+    def test_close_wall_penalty_survives_uncertain_geometry_classification(self):
+        reward = RewardProcess.__new__(RewardProcess)
+        reward.env = SimpleNamespace(num_envs=2, device=torch.device("cpu"))
+        reward._get_robot_asset = lambda: SimpleNamespace(
+            data=SimpleNamespace(
+                root_lin_vel_b=torch.tensor([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]])
+            )
+        )
+        reward._height_grid = lambda: torch.full((2, 16, 16), -1.0)
+        # Simulate a stair/wall classifier miss.  Strong close-range evidence
+        # must still produce a safety cost instead of a flat-zero monitor.
+        reward._maze_context_gate = lambda *args, **kwargs: torch.zeros(2)
+        reward._goal_delta_body = lambda: (
+            torch.zeros(2, 2),
+            torch.full((2,), 2.0),
+        )
+
+        collision = reward._reward_wall_collision(
+            obstacle_threshold=-0.7,
+            wall_score_threshold=0.45,
+            collision_penalty=1.0,
+        )
+        stall = reward._reward_wall_stall_penalty(
+            obstacle_threshold=-0.7,
+            wall_score_threshold=0.38,
+        )
+        self.assertTrue(torch.all(collision > 0.0))
+        self.assertGreater(float(stall[0]), 0.0)
+
     def test_timeout_penalizes_only_unfinished_timeouts_as_episode_event(self):
         reward = RewardProcess.__new__(RewardProcess)
         manager = SimpleNamespace(

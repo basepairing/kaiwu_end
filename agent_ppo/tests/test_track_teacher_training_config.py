@@ -63,25 +63,34 @@ class TrackTeacherTrainingConfigTest(unittest.TestCase):
         with config_path.open("rb") as config_file:
             cls.config = tomllib.load(config_file)
 
-    def test_track_teacher_uses_k16_compatible_checkpoint(self):
+    def test_track_teacher_uses_platform_checkpoint_contract(self):
         self.assertEqual(TrackNavConfig.task_type, "track")
         self.assertEqual(TrackNavConfig.algorithm, "ppo")
         self.assertEqual(TrackNavConfig.ckpt_name, "model.ckpt-nav")
 
-        checkpoint = torch.load(
-            ROOT / "ckpt" / "model.ckpt-15809.pkl",
-            map_location="cpu",
-            weights_only=True,
+        # Checkpoints are platform-managed and are not expected in the local
+        # package.  Validate the same input contracts from the stage config.
+        actor_input = (
+            TrackNavConfig.num_proprio_obs
+            + TrackNavConfig.latent_dim
+            + TrackNavConfig.num_goal_obs
         )
-        self.assertEqual(tuple(checkpoint["actor.0.weight"].shape), (512, 80))
-        self.assertEqual(tuple(checkpoint["critic.0.weight"].shape), (512, 95))
-        self.assertEqual(tuple(checkpoint["encoder.0.weight"].shape), (512, 256))
+        critic_input = (
+            TrackNavConfig.num_critic_observations
+            - TrackNavConfig.num_scan
+            + TrackNavConfig.latent_dim
+            + TrackNavConfig.num_goal_obs
+        )
+        self.assertEqual(actor_input, 80)
+        self.assertEqual(critic_input, 95)
+        self.assertEqual(TrackNavConfig.num_scan, 256)
 
         configure = tomllib.loads(
             (ROOT / "conf" / "configure_app.toml").read_text(encoding="utf-8")
         )
         self.assertTrue(configure["app"]["preload_model"])
-        self.assertEqual(configure["app"]["preload_model_id"], 15809)
+        self.assertIsInstance(configure["app"]["preload_model_id"], int)
+        self.assertGreater(configure["app"]["preload_model_id"], 0)
 
     def test_commands_bridge_k16_and_deploy_speed_domains(self):
         commands = self.config["commands"]
@@ -96,38 +105,17 @@ class TrackTeacherTrainingConfigTest(unittest.TestCase):
 
         self.assertEqual(phase_commands["eval_command"], [0.55, 0.0, 0.0])
 
-    def test_velocity_curriculum_expands_slow_gaits_without_changing_limits(self):
+    def test_velocity_training_uses_static_warm_start_without_fake_stages(self):
         curriculum = self.config["velocity_curriculum"]
-        stages = curriculum["stages"]
-        self.assertEqual(stages[0], self.config["commands"]["ranges"])
-        self.assertEqual(
-            [stage["lin_vel_x"][0] for stage in stages],
-            [0.50, 0.35, 0.20, 0.15],
-        )
-        self.assertTrue(
-            all(stage["lin_vel_x"][1] == 0.60 for stage in stages)
-        )
-        self.assertTrue(
-            all(stage["lin_vel_y"] == [0.0, 0.0] for stage in stages)
-        )
-        self.assertTrue(
-            all(stage["ang_vel_yaw"] == [0.0, 0.0] for stage in stages)
-        )
-        self.assertEqual(curriculum["standing_fraction"], 0.10)
+        self.assertFalse(curriculum["enabled"])
+        self.assertFalse(curriculum["runtime_command_updates"])
         self.assertEqual(curriculum["moving_command_threshold"], 0.15)
-        self.assertEqual(curriculum["min_stage_updates"], [60, 80, 100, 100])
-        self.assertTrue(curriculum["runtime_command_updates"])
-        self.assertEqual(curriculum["safety_metric_max_age_updates"], 20)
-        self.assertTrue(curriculum["require_safety_metrics"])
-        walking_floor = stages[-1]["lin_vel_x"][0]
+        self.assertNotIn("stages", curriculum)
         self.assertEqual(
-            walking_floor,
-            self.config["rewards"]["stand_still_motion"]["params"]["lin_cmd_threshold"],
+            self.config["commands"]["ranges"]["lin_vel_x"],
+            [0.50, 0.60],
         )
-        self.assertEqual(
-            walking_floor,
-            self.config["rewards"]["stuck_penalty"]["params"]["min_command"],
-        )
+        self.assertFalse(self.config["terrain"]["curriculum"])
 
     def test_locomotion_rewards_do_not_incentivize_overspeed_or_zero_yaw(self):
         rewards = self.config["rewards"]
@@ -149,6 +137,22 @@ class TrackTeacherTrainingConfigTest(unittest.TestCase):
             rewards["stand_still_motion"]["params"]["lin_cmd_threshold"],
             rewards["commanded_still_penalty"]["params"]["cmd_threshold"],
         )
+        self.assertEqual(rewards["stand_still_motion"]["weight"], -0.75)
+
+        for name in (
+            "stair_climb_drive",
+            "goal_heading_alignment",
+            "approach_goal",
+            "goal_distance",
+            "reach_goal",
+            "task_complete",
+            "navigation_time",
+            "obstacle_detour",
+            "directed_exploration",
+        ):
+            params = rewards[name]["params"]
+            self.assertEqual(params["command_name"], "base_velocity")
+            self.assertEqual(params["min_command"], 0.15)
 
     def test_wall_penalty_has_stationary_baseline_and_speed_growth(self):
         rewards = self.config["rewards"]
@@ -228,7 +232,12 @@ class TrackTeacherTrainingConfigTest(unittest.TestCase):
             pos_w=torch.zeros(1, 3), ray_hits_w=torch.zeros(1, 256, 3)
         ))
         process.env = SimpleNamespace(
-            num_envs=1, device=torch.device("cpu"), scene=_FakeScene(robot, scanner)
+            num_envs=1,
+            device=torch.device("cpu"),
+            scene=_FakeScene(robot, scanner),
+            command_manager=SimpleNamespace(
+                get_command=lambda _name: torch.tensor([[0.55, 0.0, 0.0]])
+            ),
         )
         for terrain_sign, correct_z in ((-1.0, 0.10), (1.0, -0.10)):
             grid = torch.zeros(1, 16, 16)
@@ -240,6 +249,8 @@ class TrackTeacherTrainingConfigTest(unittest.TestCase):
             robot.data.root_lin_vel_b[:, 2] = -correct_z
             wrong = process._reward_stair_climb_drive().item()
             self.assertGreater(correct, wrong)
+        process.env.command_manager.get_command = lambda _name: torch.zeros(1, 3)
+        self.assertEqual(process._reward_stair_climb_drive().item(), 0.0)
 
     def test_navigation_and_score_calibration_use_the_same_reference(self):
         rewards = self.config["rewards"]
@@ -265,7 +276,8 @@ class TrackTeacherTrainingConfigTest(unittest.TestCase):
         relative = rewards["command_relative_overspeed"]
         self.assertEqual(relative["weight"], -0.20)
         self.assertEqual(relative["params"]["deadband"], 0.06)
-        self.assertEqual(relative["params"]["max_penalty"], 4.0)
+        self.assertEqual(relative["params"]["scale"], 0.20)
+        self.assertEqual(relative["params"]["max_penalty"], 9.0)
         self.assertEqual(rewards["stuck_penalty"]["params"]["min_command"], 0.15)
         self.assertEqual(rewards["stuck_penalty"]["params"]["still_speed"], 0.13)
 
@@ -346,6 +358,19 @@ class TrackTeacherTrainingConfigTest(unittest.TestCase):
         self.assertLess((penalty[1] * weight).item(), 0.0)
         self.assertTrue(torch.isfinite(penalty).all())
 
+        commands = torch.zeros(3, 3)
+        robot.data.root_lin_vel_b = torch.tensor(
+            [[0.40, 0.0, 0.0], [0.52, 0.0, 0.0], [0.60, 0.0, 0.0]]
+        )
+        configured = self.config["rewards"]["command_relative_overspeed"]["params"]
+        zero_command_penalty = process._reward_command_relative_overspeed(
+            **configured
+        )
+        self.assertTrue(
+            bool(torch.all(zero_command_penalty[1:] > zero_command_penalty[:-1]))
+        )
+        self.assertLess(zero_command_penalty[1].item(), configured["max_penalty"])
+
     def test_k16_obstacle_baseline_is_not_mixed_with_external_disturbances(self):
         self.assertNotIn("sub_terrains_random", self.config["terrain"]["track"])
         domain_rand = self.config["domain_rand"]
@@ -419,12 +444,17 @@ class TrackTeacherTrainingConfigTest(unittest.TestCase):
             device=torch.device("cpu"),
             goal_positions=torch.tensor([[36.0, 0.0, 0.0]]),
             scene=_FakeScene(robot, scanner),
+            command_manager=SimpleNamespace(
+                get_command=lambda _name: torch.tensor([[0.55, 0.0, 0.0]])
+            ),
         )
         self.assertGreater(process._reward_obstacle_detour().item(), 0.0)
         # The same wall must trigger regardless of distance to the final goal.
         process.env.goal_positions[:, 0] = 100.0
         robot.data.root_pos_w[:, 0] = 10.0
         self.assertGreater(process._reward_obstacle_detour().item(), 0.0)
+        process.env.command_manager.get_command = lambda _name: torch.zeros(1, 3)
+        self.assertEqual(process._reward_obstacle_detour().item(), 0.0)
 
         wall_grid = torch.zeros(1, 16, 16)
         wall_grid[:, 4:12, 4:6] = -1.0
@@ -472,6 +502,66 @@ class TrackTeacherTrainingConfigTest(unittest.TestCase):
                 configured - accepted,
                 f"{name} has unsupported params: {sorted(configured - accepted)}",
             )
+
+    def test_navigation_progress_is_gated_off_for_exact_stop_commands(self):
+        RewardProcess = _load_reward_process_for_test()
+        process = RewardProcess()
+        commands = torch.tensor(
+            [[0.0, 0.0, 0.0], [0.55, 0.0, 0.0]]
+        )
+        robot = SimpleNamespace(
+            data=SimpleNamespace(
+                root_pos_w=torch.zeros(2, 3),
+                root_quat_w=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 2),
+                root_lin_vel_b=torch.zeros(2, 3),
+            )
+        )
+        process.env = SimpleNamespace(
+            num_envs=2,
+            device=torch.device("cpu"),
+            goal_positions=torch.zeros(2, 3),
+            scene=_FakeScene(robot, scanner=None),
+            command_manager=SimpleNamespace(get_command=lambda _name: commands),
+            termination_manager=SimpleNamespace(
+                terminated=torch.zeros(2, dtype=torch.bool),
+                time_outs=torch.zeros(2, dtype=torch.bool),
+            ),
+        )
+
+        gate = process._moving_command_gate(min_command=0.15)
+        self.assertTrue(torch.equal(gate, torch.tensor([0.0, 1.0])))
+        self.assertTrue(torch.equal(process._reward_navigation_time(), gate))
+
+        process._goal_vector_body = lambda: (
+            torch.zeros(2, 2),
+            torch.full((2,), 2.0),
+            torch.tensor([[1.0, 0.0], [1.0, 0.0]]),
+        )
+        process._goal_block_relief = lambda *args, **kwargs: torch.ones(2)
+        heading = process._reward_goal_heading_alignment()
+        self.assertEqual(heading[0].item(), 0.0)
+        self.assertGreater(heading[1].item(), 0.0)
+
+        process._has_valid_goal = lambda: True
+        process._goal_delta_body = lambda: (torch.zeros(2, 2), torch.ones(2))
+        distance = process._reward_goal_distance()
+        self.assertEqual(distance[0].item(), 0.0)
+        self.assertGreater(distance[1].item(), 0.0)
+
+        completed = process._reward_task_complete()
+        reached = process._reward_reach_goal()
+        self.assertTrue(torch.equal(completed, torch.ones(2)))
+        self.assertTrue(torch.equal(reached, torch.ones(2)))
+
+        process.env._nav_previous_goal_dist = torch.full((2,), 2.0)
+        process.env._nav_previous_goal_valid = torch.ones(2, dtype=torch.bool)
+        process._goal_delta_body = lambda: (
+            torch.zeros(2, 2),
+            torch.full((2,), 1.9),
+        )
+        approach = process._reward_approach_goal()
+        self.assertEqual(approach[0].item(), 0.0)
+        self.assertGreater(approach[1].item(), 0.0)
 
     def test_missing_goal_does_not_generate_maximum_dense_reward(self):
         RewardProcess = _load_reward_process_for_test()

@@ -15,7 +15,8 @@ from typing import Dict, Optional, Tuple
 from agent_ppo.conf.conf import Config
 from agent_ppo.feature.definition import RolloutStorage
 from agent_ppo.feature.velocity_curriculum import (
-    VelocityCurriculum,
+    build_velocity_curriculum_monitor_data,
+    initialize_velocity_curriculum_for_workflow,
     sample_rollout_velocity_stats,
 )
 from tools.train_env_conf_validate import check_usr_conf
@@ -878,27 +879,20 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     last_report_monitor_time = 0
     episode = 0
 
-    # Velocity curriculum: expands command ranges independently of terrain curriculum.
-    # terrain difficulty spans the full [0, 1.0] band via difficulty_range in TOML,
-    # with 10 curriculum rows and initial placement capped at level 0;
-    # velocity stages expand independently via VelocityCurriculum.
-    # 閫熷害璇剧▼锛氱嫭绔嬩簬鍦板舰璇剧▼鎵╁ぇ閫熷害鎸囦护鑼冨洿銆?    # 鍦板舰闅惧害鐢?TOML difficulty_range=[0,1.0] + 10 涓绋嬫。浣嶇嫭绔嬮檺鍒讹紝
-    # 鍒濆鏀剧疆绛夌骇涓婇檺涓?0锛涢€熷害鑼冨洿鐢?VelocityCurriculum 閫愰樁鎵╁ぇ銆?
-    vel_curriculum = None
-    vel_runtime_updates = False
-    if "velocity_curriculum" in usr_conf:
-        vel_runtime_updates = bool(
-            usr_conf["velocity_curriculum"].get("runtime_command_updates", False)
+    # Velocity diagnostics stay independent of terrain sampling.  This Track
+    # stage deliberately keeps the command range static for gait recovery.
+    # ``env`` is an Aisrv-side proxy.  The guarded initializer returns before
+    # inspecting it when this stage selects worker-initialized static commands.
+    vel_curriculum, vel_runtime_updates, last_obs, last_critic_obs = (
+        initialize_velocity_curriculum_for_workflow(
+            logger,
+            usr_conf,
+            env,
+            last_obs,
+            last_critic_obs,
+            legacy_factory=_LegacyInlineVelocityCurriculum,
         )
-        if vel_runtime_updates:
-            vel_curriculum = VelocityCurriculum(logger, usr_conf)
-            last_obs, last_critic_obs = vel_curriculum.initialize_runtime(
-                env, last_obs, last_critic_obs
-            )
-        else:
-            # Standard configs also use Isaac Lab's built-in terrain
-            # curriculum; preserve their established command update path.
-            vel_curriculum = _LegacyInlineVelocityCurriculum(logger, usr_conf)
+    )
 
     nav_controller = None
     sim2real = None
@@ -1014,11 +1008,19 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         # Phase 3: Monitoring Metrics Processing
         now = time.time()
         if now - last_report_monitor_time >= 60:
-            report_monitor_data(ep_infos, reward_keys, agent, monitor, episode, storage_stats,
-                                vel_stage=vel_curriculum.stage if vel_curriculum is not None else 0,
-                                vel_tracking_ratio=vel_curriculum.last_tracking_ratio if vel_curriculum is not None else 0.0,
-                                vel_tracking_reward=vel_curriculum.last_tracking_reward if vel_curriculum is not None else 0.0,
-                                lenbuffer=lenbuffer, rewbuffer=rewbuffer)
+            report_monitor_data(
+                ep_infos,
+                reward_keys,
+                agent,
+                monitor,
+                episode,
+                storage_stats,
+                curriculum_monitor_data=build_velocity_curriculum_monitor_data(
+                    vel_curriculum
+                ),
+                lenbuffer=lenbuffer,
+                rewbuffer=rewbuffer,
+            )
             last_report_monitor_time = now
 
         ep_infos.clear()
@@ -1068,18 +1070,24 @@ def _collect_episode_metrics(ep_infos, reward_keys, device):
     return _aggregate_metrics(generic_metrics)
 
 
-def report_monitor_data(ep_infos, reward_keys, agent, monitor, episode, storage_stats=None,
-                        vel_stage: int = 0, vel_tracking_ratio: float = 0.0,
-                        vel_tracking_reward: float = 0.0, lenbuffer=None, rewbuffer=None):
+def report_monitor_data(
+    ep_infos,
+    reward_keys,
+    agent,
+    monitor,
+    episode,
+    storage_stats=None,
+    curriculum_monitor_data=None,
+    lenbuffer=None,
+    rewbuffer=None,
+):
     """
     Report monitoring data to monitor system.
     涓婃姤鐩戞帶鏁版嵁鍒扮洃鎺х郴缁熴€?    """
-    monitor_data = {
-        "episode_cnt": episode,
-        "vel_curriculum_stage": vel_stage,
-        "vel_curriculum_tracking_ratio": vel_tracking_ratio,
-        "vel_curriculum_tracking_reward": vel_tracking_reward,
-    }
+    curriculum_active = bool(curriculum_monitor_data)
+    monitor_data = {"episode_cnt": episode}
+    if curriculum_active:
+        monitor_data.update(curriculum_monitor_data)
 
     # Merge all storage stats: reward_mean/reward_std AND physics obs_ keys.
     if storage_stats:
@@ -1099,6 +1107,8 @@ def report_monitor_data(ep_infos, reward_keys, agent, monitor, episode, storage_
         # If blindly updated, those valid workflow/storage values become flat 0
         # on the dashboard.
         for key, value in metrics.items():
+            if not curriculum_active and key.startswith("vel_curriculum_"):
+                continue
             if key not in monitor_data:
                 monitor_data[key] = value
         monitor_data["episode_reward"] = sum(monitor_data.get(key, 0) for key in reward_keys)
