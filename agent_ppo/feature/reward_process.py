@@ -1795,6 +1795,8 @@ class RewardProcess(RewardProcessBase):
         min_command: float = 0.10,
         slow_speed: float = 0.16,
         min_progress: float = 0.002,
+        context_threshold: float = 0.05,
+        maze_gate_obstacle_threshold: float = -0.30,
     ):
         """Detect persistent wall pushing without treating stairs as walls."""
         step = int(getattr(self.env, "common_step_counter", -1))
@@ -1829,7 +1831,16 @@ class RewardProcess(RewardProcessBase):
         done = self._done_mask()
         self.env._persistent_block_prev_distance = distance.clone()
 
-        non_stair = 1.0 - torch.clamp(self._stair_context_gate(), 0.0, 1.0)
+        # Use the same wall-shape classifier as the proximity brake.  The old
+        # ``1 - stair_gate`` path could classify a wall as a stair and suppress
+        # the counter forever, which made all persistent-block rewards zero.
+        wall_context = self._maze_context_gate(
+            grid,
+            require_goal_phase=False,
+            obstacle_threshold=float(maze_gate_obstacle_threshold),
+            temperature=float(temperature),
+            front_cols=max(int(front_cols), 10),
+        )
         active = (
             (command[:, 0] > float(min_command))
             & (body_speed < float(slow_speed))
@@ -1837,11 +1848,15 @@ class RewardProcess(RewardProcessBase):
             & (wall_intensity > 0.0)
             & ~done
         )
-        active_strength = active.float() * wall_intensity * non_stair
+        active_strength = active.float() * wall_intensity * wall_context
         counter = getattr(self.env, "_persistent_front_block_steps", None)
         if counter is None or counter.shape != distance.shape:
             counter = torch.zeros_like(distance, dtype=torch.long)
-        counter = torch.where(active_strength > 0.15, counter + 1, torch.zeros_like(counter))
+        counter = torch.where(
+            active_strength > float(context_threshold),
+            counter + 1,
+            torch.zeros_like(counter),
+        )
         counter = torch.where(done, torch.zeros_like(counter), counter)
         self.env._persistent_front_block_steps = counter.clone()
 
@@ -1950,7 +1965,15 @@ class RewardProcess(RewardProcessBase):
             temperature=temperature,
         )
         forward_speed = torch.clamp(robot.data.root_lin_vel_b[:, 0], min=0.0)
-        overspeed = torch.square(torch.relu(forward_speed - float(safe_speed)))
+        # Normalize so a realistic 0.3--0.5 m/s approach produces an O(1)
+        # learning signal instead of the previous ~1e-5 chart values.
+        overspeed = torch.clamp(
+            torch.relu(forward_speed - float(safe_speed))
+            / max(float(safe_speed), 0.05),
+            0.0,
+            1.0,
+        )
+        overspeed = torch.square(overspeed)
         return wall_intensity * overspeed * gate
 
     def _reward_open_space(
