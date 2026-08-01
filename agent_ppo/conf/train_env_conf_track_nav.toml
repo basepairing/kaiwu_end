@@ -586,9 +586,10 @@ context_threshold = 0.05
 maze_gate_obstacle_threshold = -0.30
 grace_steps = 8
 ramp_steps = 40
+penalty_floor = 0.25
 
 [rewards.blocked_turn_recovery]
-weight = 0.35
+weight = 0.80
 [rewards.blocked_turn_recovery.params]
 obstacle_threshold = -0.30
 front_cols = 7
@@ -605,9 +606,10 @@ grace_steps = 8
 target_yaw_rate = 0.55
 yaw_sigma = 0.35
 min_turn_command = 0.12
+reward_floor = 0.25
 
 [rewards.deadend_escape]
-weight = 0.80
+weight = 1.50
 [rewards.deadend_escape.params]
 obstacle_threshold = -0.30
 front_cols = 7
@@ -624,6 +626,7 @@ grace_steps = 8
 target_yaw_rate = 0.55
 yaw_sigma = 0.35
 max_forward_speed = 0.12
+reward_floor = 0.30
 
 [rewards.wall_proximity_brake]
 weight = -2.0

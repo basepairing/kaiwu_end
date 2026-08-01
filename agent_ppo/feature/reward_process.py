@@ -1865,7 +1865,13 @@ class RewardProcess(RewardProcessBase):
         self.env._persistent_front_block_step = step
         return result
 
-    def _reward_persistent_wall_push(self, grace_steps: int = 12, ramp_steps: int = 55, **kwargs):
+    def _reward_persistent_wall_push(
+        self,
+        grace_steps: int = 12,
+        ramp_steps: int = 55,
+        penalty_floor: float = 0.20,
+        **kwargs,
+    ):
         """Strongly penalize continuing to push a wall after a reaction window."""
         intensity, blocked_steps, _ = self._persistent_front_block_state(**kwargs)
         persistence = torch.clamp(
@@ -1873,7 +1879,13 @@ class RewardProcess(RewardProcessBase):
             0.0,
             1.0,
         )
-        return intensity * persistence
+        # Do not multiply the whole penalty by the (often very small) batch
+        # averaged wall score.  Once the temporal detector has confirmed a
+        # persistent block, impose a useful minimum learning signal and retain
+        # intensity only as the severity modulation.
+        confirmed = (blocked_steps > float(grace_steps)).float()
+        severity = float(penalty_floor) + (1.0 - float(penalty_floor)) * intensity
+        return confirmed * persistence * severity
 
     def _reward_blocked_turn_recovery(
         self,
@@ -1881,6 +1893,7 @@ class RewardProcess(RewardProcessBase):
         target_yaw_rate: float = 0.55,
         yaw_sigma: float = 0.35,
         min_turn_command: float = 0.12,
+        reward_floor: float = 0.20,
         **kwargs,
     ):
         """Reward a controlled escape turn only when navigation requests it."""
@@ -1889,7 +1902,8 @@ class RewardProcess(RewardProcessBase):
         target = torch.clamp(turn_command, min=float(min_turn_command), max=float(target_yaw_rate))
         tracking = torch.exp(-torch.square(actual_yaw - target) / max(float(yaw_sigma) ** 2, 1.0e-6))
         gate = (blocked_steps > float(grace_steps)).float() * (turn_command > float(min_turn_command)).float()
-        return intensity * gate * tracking
+        strength = float(reward_floor) + (1.0 - float(reward_floor)) * intensity
+        return gate * strength * tracking
 
     def _reward_deadend_escape(
         self,
@@ -1897,6 +1911,7 @@ class RewardProcess(RewardProcessBase):
         target_yaw_rate: float = 0.55,
         yaw_sigma: float = 0.35,
         max_forward_speed: float = 0.12,
+        reward_floor: float = 0.25,
         **kwargs,
     ):
         """Reward an in-place escape turn after persistent frontal blockage.
@@ -1923,7 +1938,8 @@ class RewardProcess(RewardProcessBase):
             0.0,
             1.0,
         )
-        return intensity * persistence * yaw_tracking * forward_gate
+        strength = float(reward_floor) + (1.0 - float(reward_floor)) * intensity
+        return persistence * strength * yaw_tracking * forward_gate
 
     def _reward_wall_proximity_brake(
         self,
