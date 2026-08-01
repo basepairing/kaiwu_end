@@ -607,6 +607,7 @@ target_yaw_rate = 0.55
 yaw_sigma = 0.35
 min_turn_command = 0.12
 reward_floor = 0.25
+recovery_bonus = 0.35
 
 [rewards.deadend_escape]
 weight = 1.50
@@ -627,6 +628,7 @@ target_yaw_rate = 0.55
 yaw_sigma = 0.35
 max_forward_speed = 0.12
 reward_floor = 0.30
+recovery_bonus = 0.60
 
 [rewards.wall_proximity_brake]
 weight = -2.0

@@ -1808,7 +1808,7 @@ class RewardProcess(RewardProcessBase):
         _, distance = self._goal_delta_body()
         zeros = torch.zeros_like(distance)
         if grid is None:
-            result = (zeros, zeros, zeros)
+            result = (zeros, zeros, zeros, zeros)
             self.env._persistent_front_block_cache = result
             self.env._persistent_front_block_step = step
             return result
@@ -1828,6 +1828,9 @@ class RewardProcess(RewardProcessBase):
         if previous is None or previous.shape != distance.shape:
             previous = distance.clone()
         progress = previous - distance
+        previous_counter = getattr(self.env, "_persistent_front_block_steps", None)
+        if previous_counter is None or previous_counter.shape != distance.shape:
+            previous_counter = torch.zeros_like(distance, dtype=torch.long)
         done = self._done_mask()
         self.env._persistent_block_prev_distance = distance.clone()
 
@@ -1860,7 +1863,18 @@ class RewardProcess(RewardProcessBase):
         counter = torch.where(done, torch.zeros_like(counter), counter)
         self.env._persistent_front_block_steps = counter.clone()
 
-        result = (active_strength, counter.float(), torch.abs(command[:, 2]))
+        # Emit a one-step transition signal when the policy actually escapes a
+        # confirmed block.  This is deliberately based on distance progress,
+        # not merely on yaw, so spinning in front of a wall cannot earn the
+        # same credit as moving out of the dead-end.
+        escape_pulse = (
+            (previous_counter > 8)
+            & (counter <= 1)
+            & (progress > max(float(min_progress), 0.004))
+            & ~done
+        ).float()
+
+        result = (active_strength, counter.float(), torch.abs(command[:, 2]), escape_pulse)
         self.env._persistent_front_block_cache = result
         self.env._persistent_front_block_step = step
         return result
@@ -1873,7 +1887,7 @@ class RewardProcess(RewardProcessBase):
         **kwargs,
     ):
         """Strongly penalize continuing to push a wall after a reaction window."""
-        intensity, blocked_steps, _ = self._persistent_front_block_state(**kwargs)
+        intensity, blocked_steps, _, _ = self._persistent_front_block_state(**kwargs)
         persistence = torch.clamp(
             torch.relu(blocked_steps - float(grace_steps)) / max(float(ramp_steps), 1.0),
             0.0,
@@ -1894,16 +1908,17 @@ class RewardProcess(RewardProcessBase):
         yaw_sigma: float = 0.35,
         min_turn_command: float = 0.12,
         reward_floor: float = 0.20,
+        recovery_bonus: float = 0.35,
         **kwargs,
     ):
         """Reward a controlled escape turn only when navigation requests it."""
-        intensity, blocked_steps, turn_command = self._persistent_front_block_state(**kwargs)
+        intensity, blocked_steps, turn_command, escape_pulse = self._persistent_front_block_state(**kwargs)
         actual_yaw = torch.abs(self._get_robot_asset().data.root_ang_vel_b[:, 2])
         target = torch.clamp(turn_command, min=float(min_turn_command), max=float(target_yaw_rate))
         tracking = torch.exp(-torch.square(actual_yaw - target) / max(float(yaw_sigma) ** 2, 1.0e-6))
         gate = (blocked_steps > float(grace_steps)).float() * (turn_command > float(min_turn_command)).float()
         strength = float(reward_floor) + (1.0 - float(reward_floor)) * intensity
-        return gate * strength * tracking
+        return gate * strength * tracking + escape_pulse * float(recovery_bonus) * tracking
 
     def _reward_deadend_escape(
         self,
@@ -1912,6 +1927,7 @@ class RewardProcess(RewardProcessBase):
         yaw_sigma: float = 0.35,
         max_forward_speed: float = 0.12,
         reward_floor: float = 0.25,
+        recovery_bonus: float = 0.60,
         **kwargs,
     ):
         """Reward an in-place escape turn after persistent frontal blockage.
@@ -1922,7 +1938,7 @@ class RewardProcess(RewardProcessBase):
         The stair-context rejection in ``_persistent_front_block_state`` keeps
         this behaviour disabled on genuine stair approaches.
         """
-        intensity, blocked_steps, _ = self._persistent_front_block_state(**kwargs)
+        intensity, blocked_steps, _, escape_pulse = self._persistent_front_block_state(**kwargs)
         robot = self._get_robot_asset()
         actual_yaw = torch.abs(robot.data.root_ang_vel_b[:, 2])
         forward_speed = torch.clamp(robot.data.root_lin_vel_b[:, 0], min=0.0)
@@ -1939,7 +1955,9 @@ class RewardProcess(RewardProcessBase):
             1.0,
         )
         strength = float(reward_floor) + (1.0 - float(reward_floor)) * intensity
-        return persistence * strength * yaw_tracking * forward_gate
+        # Keep the shaping term for learning a turn, but give the decisive
+        # credit only on a measured escape transition.
+        return persistence * strength * yaw_tracking * forward_gate + escape_pulse * float(recovery_bonus) * yaw_tracking
 
     def _reward_wall_proximity_brake(
         self,
