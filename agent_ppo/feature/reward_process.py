@@ -1106,7 +1106,7 @@ class RewardProcess(RewardProcessBase):
         grid: torch.Tensor,
         goal_dist_gate: float = 14.0,
         require_goal_phase: bool = True,
-        obstacle_threshold: float = -0.80,
+        obstacle_threshold: float = -0.30,
         temperature: float = 0.18,
         front_cols: int = 10,
         side_width: int = 3,
@@ -1139,7 +1139,10 @@ class RewardProcess(RewardProcessBase):
         right_cols = wall_prob[:, -side:, :].mean(dim=1)
         left_cont = (left_cols > side_col_threshold).float().mean(dim=1)
         right_cont = (right_cols > side_col_threshold).float().mean(dim=1)
-        side_corridor = (left_cont > side_depth_ratio) & (right_cont > side_depth_ratio)
+        bilateral_corridor = (left_cont > side_depth_ratio) & (right_cont > side_depth_ratio)
+        # A robot normally meets one wall before it is centered in a corridor.
+        # Requiring both sides hid outer walls and dead-end corners completely.
+        unilateral_wall = torch.maximum(left_cont, right_cont) > side_depth_ratio
 
         center = wall_prob[:, side:-side, :] if grid.shape[1] > 2 * side else wall_prob
         center_cols = center.mean(dim=1)
@@ -1156,7 +1159,10 @@ class RewardProcess(RewardProcessBase):
         )
 
         front_gate = thick_front_wall.float() * (1.0 - stair_or_slope_like.float())
-        visual_gate = torch.clamp(side_corridor.float() + front_gate, max=1.0)
+        visual_gate = torch.clamp(
+            bilateral_corridor.float() + unilateral_wall.float() + front_gate,
+            max=1.0,
+        )
 
         if not require_goal_phase:
             return visual_gate
@@ -1172,7 +1178,7 @@ class RewardProcess(RewardProcessBase):
     def _reward_maze_context_gate(
         self,
         goal_dist_gate: float = 14.0,
-        obstacle_threshold: float = -0.80,
+        obstacle_threshold: float = -0.30,
         temperature: float = 0.18,
         front_cols: int = 10,
     ):
@@ -1666,14 +1672,14 @@ class RewardProcess(RewardProcessBase):
 
     def _reward_wall_proximity(
         self,
-        obstacle_threshold: float = -0.55,
+        obstacle_threshold: float = -0.20,
         front_cols: int = 7,
         body_y_start: int = 2,
         body_y_end: int = 14,
         wall_score_threshold: float = 0.18,
         temperature: float = 0.18,
         maze_goal_dist_gate: float = 14.0,
-        maze_gate_obstacle_threshold: float = -0.80,
+        maze_gate_obstacle_threshold: float = -0.30,
     ):
         """Small penalty for being close to wall-like geometry."""
         grid = self._height_grid()
@@ -1692,7 +1698,7 @@ class RewardProcess(RewardProcessBase):
 
     def _reward_wall_collision(
         self,
-        obstacle_threshold: float = -0.75,
+        obstacle_threshold: float = -0.35,
         front_cols: int = 3,
         body_y_start: int = 3,
         body_y_end: int = 13,
@@ -1703,7 +1709,7 @@ class RewardProcess(RewardProcessBase):
         impact_speed: float = 0.55,
         impact_penalty: float = 1.60,
         maze_goal_dist_gate: float = 14.0,
-        maze_gate_obstacle_threshold: float = -0.80,
+        maze_gate_obstacle_threshold: float = -0.30,
     ):
         """Speed-scaled wall penalty: touching slowly is cheap, ramming is expensive."""
         robot = self._get_robot_asset()
@@ -1735,7 +1741,7 @@ class RewardProcess(RewardProcessBase):
 
     def _reward_wall_stall_penalty(
         self,
-        obstacle_threshold: float = -0.70,
+        obstacle_threshold: float = -0.25,
         front_cols: int = 5,
         body_y_start: int = 3,
         body_y_end: int = 13,
@@ -1744,7 +1750,7 @@ class RewardProcess(RewardProcessBase):
         still_speed: float = 0.12,
         goal_dist_threshold: float = 0.8,
         maze_goal_dist_gate: float = 14.0,
-        maze_gate_obstacle_threshold: float = -0.80,
+        maze_gate_obstacle_threshold: float = -0.30,
     ):
         """Penalty for waiting near a clear front wall or pillar.
 
@@ -1780,7 +1786,7 @@ class RewardProcess(RewardProcessBase):
 
     def _persistent_front_block_state(
         self,
-        obstacle_threshold: float = -0.68,
+        obstacle_threshold: float = -0.30,
         front_cols: int = 7,
         body_y_start: int = 3,
         body_y_end: int = 13,
@@ -1869,6 +1875,83 @@ class RewardProcess(RewardProcessBase):
         tracking = torch.exp(-torch.square(actual_yaw - target) / max(float(yaw_sigma) ** 2, 1.0e-6))
         gate = (blocked_steps > float(grace_steps)).float() * (turn_command > float(min_turn_command)).float()
         return intensity * gate * tracking
+
+    def _reward_deadend_escape(
+        self,
+        grace_steps: int = 12,
+        target_yaw_rate: float = 0.55,
+        yaw_sigma: float = 0.35,
+        max_forward_speed: float = 0.12,
+        **kwargs,
+    ):
+        """Reward an in-place escape turn after persistent frontal blockage.
+
+        Unlike ``blocked_turn_recovery``, this term does not wait for the
+        navigation command to request yaw.  That makes a dead-end recoverable
+        when the high-level command is still incorrectly pointing into a wall.
+        The stair-context rejection in ``_persistent_front_block_state`` keeps
+        this behaviour disabled on genuine stair approaches.
+        """
+        intensity, blocked_steps, _ = self._persistent_front_block_state(**kwargs)
+        robot = self._get_robot_asset()
+        actual_yaw = torch.abs(robot.data.root_ang_vel_b[:, 2])
+        forward_speed = torch.clamp(robot.data.root_lin_vel_b[:, 0], min=0.0)
+        yaw_tracking = torch.exp(
+            -torch.square(actual_yaw - float(target_yaw_rate))
+            / max(float(yaw_sigma) ** 2, 1.0e-6)
+        )
+        forward_gate = torch.exp(
+            -torch.square(forward_speed / max(float(max_forward_speed), 1.0e-3))
+        )
+        persistence = torch.clamp(
+            torch.relu(blocked_steps - float(grace_steps)) / max(float(grace_steps), 1.0),
+            0.0,
+            1.0,
+        )
+        return intensity * persistence * yaw_tracking * forward_gate
+
+    def _reward_wall_proximity_brake(
+        self,
+        obstacle_threshold: float = -0.20,
+        front_cols: int = 10,
+        body_y_start: int = 2,
+        body_y_end: int = 14,
+        wall_score_threshold: float = 0.12,
+        temperature: float = 0.18,
+        safe_speed: float = 0.18,
+        maze_goal_dist_gate: float = 20.0,
+        maze_gate_obstacle_threshold: float = -0.30,
+    ):
+        """Penalize excessive forward speed near wall-like geometry.
+
+        This is deliberately a speed penalty, not a turning heuristic: distant
+        geometry first causes braking, while the persistent-block terms decide
+        whether an escape turn is needed. Stair-shaped scans are rejected by
+        the shared maze context gate.
+        """
+        robot = self._get_robot_asset()
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+        cols = max(1, min(int(front_cols), grid.shape[2]))
+        sector = grid[:, body_y_start:body_y_end, :cols]
+        wall_score = self._wall_score_from_sector(sector, obstacle_threshold, temperature)
+        wall_intensity = torch.clamp(
+            (wall_score - float(wall_score_threshold))
+            / max(1.0 - float(wall_score_threshold), 1.0e-6),
+            0.0,
+            1.0,
+        )
+        gate = self._maze_context_gate(
+            grid,
+            goal_dist_gate=maze_goal_dist_gate,
+            require_goal_phase=False,
+            obstacle_threshold=maze_gate_obstacle_threshold,
+            temperature=temperature,
+        )
+        forward_speed = torch.clamp(robot.data.root_lin_vel_b[:, 0], min=0.0)
+        overspeed = torch.square(torch.relu(forward_speed - float(safe_speed)))
+        return wall_intensity * overspeed * gate
 
     def _reward_open_space(
         self,

@@ -388,6 +388,22 @@ def build_monitor():
             .add_metric(metrics_name="reward_wall_proximity",
                         expr="avg(reward_wall_proximity{})")
             .end_panel()
+        .add_panel(name="近墙制动", name_en="reward_wall_proximity_brake", type="line")
+            .add_metric(metrics_name="reward_wall_proximity_brake",
+                        expr="avg(reward_wall_proximity_brake{})")
+            .end_panel()
+        .add_panel(name="持续顶墙", name_en="reward_persistent_wall_push", type="line")
+            .add_metric(metrics_name="reward_persistent_wall_push",
+                        expr="avg(reward_persistent_wall_push{})")
+            .end_panel()
+        .add_panel(name="受阻转向", name_en="reward_blocked_turn_recovery", type="line")
+            .add_metric(metrics_name="reward_blocked_turn_recovery",
+                        expr="avg(reward_blocked_turn_recovery{})")
+            .end_panel()
+        .add_panel(name="死角脱困", name_en="reward_deadend_escape", type="line")
+            .add_metric(metrics_name="reward_deadend_escape",
+                        expr="avg(reward_deadend_escape{})")
+            .end_panel()
         .add_panel(name="空旷奖励", name_en="reward_open_space", type="line")
             .add_metric(metrics_name="reward_open_space",
                         expr="avg(reward_open_space{})")

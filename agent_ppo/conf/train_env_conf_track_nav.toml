@@ -543,23 +543,23 @@ front_cols = 12 # 观察前方 12 列高度扫描。
 [rewards.wall_collision] # 撞墙惩罚。
 weight = -3.0 # 保留防撞，但降低固定扫描几何对未知地形的过拟合。
 [rewards.wall_collision.params] # 撞墙惩罚参数。
-obstacle_threshold = -0.70 # 墙体高度阈值。
+obstacle_threshold = -0.35 # 适配 height-scan 量程，普通墙体也能触发。
 front_cols = 4 # 只看最前方 4 列判断即将撞墙。
 body_y_start = 3 # 横向检测区域起始。
 body_y_end = 13 # 横向检测区域结束。
-wall_score_threshold = 0.45 # 墙体分数超过 0.45 才认为危险明显。
+wall_score_threshold = 0.25 # 普通连续墙面也能进入碰撞风险区。
 temperature = 0.18 # 墙体判断软化温度。
 touch_penalty = 0.12 # 轻微接触惩罚比例。
 slow_speed = 0.15 # 低于此速度认为是慢速贴墙。
 impact_speed = 0.55 # 高于此速度撞墙视为冲击。
 impact_penalty = 1.60 # 高速撞墙额外惩罚倍率。
 maze_goal_dist_gate = 20.0 # 只在接近迷宫/终点区域启用墙相关逻辑。
-maze_gate_obstacle_threshold = -0.70 # 迷宫门控使用的障碍阈值。
+maze_gate_obstacle_threshold = -0.30 # 单侧连续墙或正面阻挡均可触发。
 
 [rewards.wall_stall_penalty] # 贴墙卡住惩罚。
 weight = -0.50 # 只作迷宫辅助。
 [rewards.wall_stall_penalty.params] # 卡墙惩罚参数。
-obstacle_threshold = -0.70 # 墙体高度阈值。
+obstacle_threshold = -0.25 # 卡墙检测更早触发，避免持续顶墙。
 front_cols = 7 # 看前方 7 列判断是否被墙挡住。
 body_y_start = 3 # 横向检测区域起始。
 body_y_end = 13 # 横向检测区域结束。
@@ -568,12 +568,12 @@ temperature = 0.18 # 墙体判断软化温度。
 still_speed = 0.12 # 实际速度低于 0.12 认为卡住。
 goal_dist_threshold = 0.8 # 离目标 0.8m 内不强扣，避免终点附近误伤。
 maze_goal_dist_gate = 20.0 # 只在迷宫/终点附近启用。
-maze_gate_obstacle_threshold = -0.70 # 迷宫门控障碍阈值。
+maze_gate_obstacle_threshold = -0.30 # 与单侧墙门控保持一致。
 
 [rewards.persistent_wall_push]
 weight = -5.0
 [rewards.persistent_wall_push.params]
-obstacle_threshold = -0.68
+obstacle_threshold = -0.30
 front_cols = 7
 body_y_start = 3
 body_y_end = 13
@@ -588,7 +588,7 @@ ramp_steps = 55
 [rewards.blocked_turn_recovery]
 weight = 0.35
 [rewards.blocked_turn_recovery.params]
-obstacle_threshold = -0.68
+obstacle_threshold = -0.30
 front_cols = 7
 body_y_start = 3
 body_y_end = 13
@@ -602,17 +602,47 @@ target_yaw_rate = 0.55
 yaw_sigma = 0.35
 min_turn_command = 0.12
 
+[rewards.deadend_escape]
+weight = 0.80
+[rewards.deadend_escape.params]
+obstacle_threshold = -0.30
+front_cols = 7
+body_y_start = 3
+body_y_end = 13
+wall_score_threshold = 0.24
+temperature = 0.18
+min_command = 0.10
+slow_speed = 0.16
+min_progress = 0.002
+grace_steps = 12
+target_yaw_rate = 0.55
+yaw_sigma = 0.35
+max_forward_speed = 0.12
+
+[rewards.wall_proximity_brake]
+weight = -2.0
+[rewards.wall_proximity_brake.params]
+obstacle_threshold = -0.20
+front_cols = 10
+body_y_start = 2
+body_y_end = 14
+wall_score_threshold = 0.12
+temperature = 0.18
+safe_speed = 0.18
+maze_goal_dist_gate = 20.0
+maze_gate_obstacle_threshold = -0.30
+
 [rewards.wall_proximity] # 靠墙过近惩罚。
 weight = -0.12 # 提前约束贴墙和擦墙，同时保留楼梯形态门控。
 [rewards.wall_proximity.params] # 靠墙惩罚参数。
-obstacle_threshold = -0.55 # 更宽松的墙体阈值，用于提前感知靠墙。
+obstacle_threshold = -0.20 # 提前感知普通墙面，避免该奖励长期为零。
 front_cols = 10 # 看前方 10 列，范围比 wall_collision 更远。
 body_y_start = 2 # 横向检测区域起始。
 body_y_end = 14 # 横向检测区域结束。
 wall_score_threshold = 0.12 # 墙体分数超过 0.12 就开始轻扣。
 temperature = 0.18 # 墙体判断软化温度。
 maze_goal_dist_gate = 20.0 # 只在迷宫/终点附近启用。
-maze_gate_obstacle_threshold = -0.70 # 迷宫门控障碍阈值。
+maze_gate_obstacle_threshold = -0.30 # 单侧连续墙或正面阻挡均可触发。
 
 [rewards.open_space] # 前方开阔奖励。
 weight = 0.0 # 不奖励固定扫描模板，减少迁移到未知场地时的偏差。
