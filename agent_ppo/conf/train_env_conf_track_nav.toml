@@ -571,7 +571,7 @@ maze_goal_dist_gate = 20.0 # 只在迷宫/终点附近启用。
 maze_gate_obstacle_threshold = -0.30 # 与单侧墙门控保持一致。
 
 [rewards.persistent_wall_push]
-weight = -5.0
+weight = -7.5
 [rewards.persistent_wall_push.params]
 obstacle_threshold = -0.30
 front_cols = 7
@@ -589,7 +589,7 @@ ramp_steps = 40
 penalty_floor = 0.25
 
 [rewards.blocked_turn_recovery]
-weight = 0.80
+weight = 2.50
 [rewards.blocked_turn_recovery.params]
 obstacle_threshold = -0.30
 front_cols = 7
@@ -608,9 +608,11 @@ yaw_sigma = 0.35
 min_turn_command = 0.12
 reward_floor = 0.25
 recovery_bonus = 0.35
+progress_bonus = 1.00
+progress_scale = 0.012
 
 [rewards.deadend_escape]
-weight = 1.50
+weight = 4.00
 [rewards.deadend_escape.params]
 obstacle_threshold = -0.30
 front_cols = 7
@@ -629,6 +631,8 @@ yaw_sigma = 0.35
 max_forward_speed = 0.12
 reward_floor = 0.30
 recovery_bonus = 0.60
+progress_bonus = 1.50
+progress_scale = 0.012
 
 [rewards.wall_proximity_brake]
 weight = -2.0

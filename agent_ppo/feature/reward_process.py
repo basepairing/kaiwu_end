@@ -1809,6 +1809,7 @@ class RewardProcess(RewardProcessBase):
         zeros = torch.zeros_like(distance)
         if grid is None:
             result = (zeros, zeros, zeros, zeros)
+            self.env._persistent_front_block_progress = zeros.clone()
             self.env._persistent_front_block_cache = result
             self.env._persistent_front_block_step = step
             return result
@@ -1828,6 +1829,11 @@ class RewardProcess(RewardProcessBase):
         if previous is None or previous.shape != distance.shape:
             previous = distance.clone()
         progress = previous - distance
+        # Keep the measured goal-distance progress available to the recovery
+        # terms.  A one-shot transition signal is too sparse to teach escape
+        # behaviour; the continuous signal below is still grounded in actual
+        # progress, so spinning in place cannot earn it.
+        self.env._persistent_front_block_progress = progress.clone()
         previous_counter = getattr(self.env, "_persistent_front_block_steps", None)
         if previous_counter is None or previous_counter.shape != distance.shape:
             previous_counter = torch.zeros_like(distance, dtype=torch.long)
@@ -1909,6 +1915,8 @@ class RewardProcess(RewardProcessBase):
         min_turn_command: float = 0.12,
         reward_floor: float = 0.20,
         recovery_bonus: float = 0.35,
+        progress_bonus: float = 0.80,
+        progress_scale: float = 0.012,
         **kwargs,
     ):
         """Reward a controlled escape turn only when navigation requests it."""
@@ -1918,7 +1926,12 @@ class RewardProcess(RewardProcessBase):
         tracking = torch.exp(-torch.square(actual_yaw - target) / max(float(yaw_sigma) ** 2, 1.0e-6))
         gate = (blocked_steps > float(grace_steps)).float() * (turn_command > float(min_turn_command)).float()
         strength = float(reward_floor) + (1.0 - float(reward_floor)) * intensity
-        return gate * strength * tracking + escape_pulse * float(recovery_bonus) * tracking
+        progress = getattr(self.env, "_persistent_front_block_progress", torch.zeros_like(blocked_steps))
+        progress_signal = torch.clamp(progress / max(float(progress_scale), 1.0e-4), 0.0, 1.0)
+        # Dense credit after confirmation: reward turning that both tracks the
+        # requested yaw and measurably reduces goal distance.
+        dense_escape = gate * strength * tracking * progress_signal
+        return dense_escape * float(progress_bonus) + escape_pulse * float(recovery_bonus) * tracking
 
     def _reward_deadend_escape(
         self,
@@ -1928,6 +1941,8 @@ class RewardProcess(RewardProcessBase):
         max_forward_speed: float = 0.12,
         reward_floor: float = 0.25,
         recovery_bonus: float = 0.60,
+        progress_bonus: float = 1.20,
+        progress_scale: float = 0.012,
         **kwargs,
     ):
         """Reward an in-place escape turn after persistent frontal blockage.
@@ -1955,9 +1970,12 @@ class RewardProcess(RewardProcessBase):
             1.0,
         )
         strength = float(reward_floor) + (1.0 - float(reward_floor)) * intensity
-        # Keep the shaping term for learning a turn, but give the decisive
-        # credit only on a measured escape transition.
-        return persistence * strength * yaw_tracking * forward_gate + escape_pulse * float(recovery_bonus) * yaw_tracking
+        progress = getattr(self.env, "_persistent_front_block_progress", torch.zeros_like(blocked_steps))
+        progress_signal = torch.clamp(progress / max(float(progress_scale), 1.0e-4), 0.0, 1.0)
+        # Dense, progress-grounded shaping plus a larger transition bonus.  The
+        # maze gate in the detector keeps this disabled on genuine stairs.
+        dense_escape = persistence * strength * yaw_tracking * forward_gate * progress_signal
+        return dense_escape * float(progress_bonus) + escape_pulse * float(recovery_bonus) * yaw_tracking
 
     def _reward_wall_proximity_brake(
         self,
