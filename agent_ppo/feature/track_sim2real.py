@@ -53,6 +53,10 @@ class TrackSim2RealAugmenter:
             min(float(self.config.get("cycle_peak_strength", self.max_strength)), self.max_strength),
         )
         self.cycle_period_updates = max(4, int(self.config.get("cycle_period_updates", 1200)))
+        self.cycle_active_fraction = max(
+            0.1,
+            min(float(self.config.get("cycle_active_fraction", 0.5)), 0.9),
+        )
         self.strength = 0.0
         self.cycle_phase = 0.0
         self.cycle_pulse = 0.0
@@ -100,6 +104,23 @@ class TrackSim2RealAugmenter:
         self.cycle_pulse = 0.0
         if not self.enabled or self.update < self.clean_updates:
             self.strength = 0.0
+        elif self.cyclic_disturbance:
+            # Start the breathing curriculum immediately after warm-up.  During
+            # the active part, smoothly load then unload the disturbance; keep
+            # the remainder of every cycle completely clean so recovery is
+            # trained explicitly instead of merely reducing to a noisy floor.
+            cycle_update = self.update - self.clean_updates
+            self.cycle_phase = float(
+                (cycle_update % self.cycle_period_updates) / self.cycle_period_updates
+            )
+            if self.cycle_phase < self.cycle_active_fraction:
+                active_phase = self.cycle_phase / self.cycle_active_fraction
+                self.cycle_pulse = float(
+                    0.5 - 0.5 * math.cos(2.0 * math.pi * active_phase)
+                )
+            else:
+                self.cycle_pulse = 0.0
+            self.strength = self.cycle_peak_strength * self.cycle_pulse
         elif self.update < self.clean_updates + self.ramp_updates:
             progress = (self.update - self.clean_updates + 1) / float(self.ramp_updates)
             # First learn the useful low-noise solution.  Evaluation showed that
@@ -113,27 +134,14 @@ class TrackSim2RealAugmenter:
             self.strength = self.plateau_strength
         else:
             tail_update = self.update - self.clean_updates - self.ramp_updates - self.plateau_updates
-            if self.cyclic_disturbance:
-                # A small raised-cosine breathing cycle repeatedly loads and unloads
-                # the policy without switching noise off or introducing sharp jumps.
-                self.cycle_phase = float(
-                    (tail_update % self.cycle_period_updates) / self.cycle_period_updates
-                )
-                self.cycle_pulse = float(
-                    0.5 - 0.5 * math.cos(2.0 * math.pi * self.cycle_phase)
-                )
-                self.strength = self.cycle_base_strength + (
-                    self.cycle_peak_strength - self.cycle_base_strength
-                ) * self.cycle_pulse
-            else:
-                progress = max(
-                    0.0,
-                    min((tail_update + 1) / float(self.tail_ramp_updates), 1.0),
-                )
-                smooth = 0.5 * (1.0 - math.cos(math.pi * progress))
-                self.strength = self.plateau_strength + (
-                    self.max_strength - self.plateau_strength
-                ) * smooth
+            progress = max(
+                0.0,
+                min((tail_update + 1) / float(self.tail_ramp_updates), 1.0),
+            )
+            smooth = 0.5 * (1.0 - math.cos(math.pi * progress))
+            self.strength = self.plateau_strength + (
+                self.max_strength - self.plateau_strength
+            ) * smooth
 
     def _uniform(self, shape, low: float, high: float, dtype=torch.float32):
         value = torch.rand(shape, device=self.device, dtype=dtype)

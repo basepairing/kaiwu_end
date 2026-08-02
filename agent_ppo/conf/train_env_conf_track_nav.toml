@@ -47,16 +47,17 @@ add_noise = true # 给观测加噪声，提升策略鲁棒性。
 # 训练侧时序随机化：只改变数值，不改变维度；原始观测仍为304维，Actor输入仍为80维。
 [sim2real]
 enabled = true
-clean_updates = 60 # 短暂热身后即开始鲁棒性课程，避免整段训练强度为零。
+clean_updates = 30 # 短暂热身后立即进入小周期扰动，保证常规训练时长内确实执行。
 ramp_updates = 600 # 在一小时训练窗口内平缓引入扰动。
 plateau_strength = 0.06 # 低强度基线：保留适应性，同时避免卸载阶段突然回到纯净仿真。
 plateau_updates = 1200 # 中低强度平台期稳定收敛，避免过早进入强扰动区。
 tail_ramp_updates = 2400 # 后段仅极慢增加鲁棒性，平台手动停止前通常不会进入破坏性强度。
-max_strength = 0.11 # 小周期峰值硬上限，避免强扰动反复破坏已学会的完成策略。
+max_strength = 0.075 # 降低峰值，避免短周期扰动反复破坏已学会的完成策略。
 cyclic_disturbance = true # 平台期后循环执行小幅“加载—卸载”，增强抗扰且不长期压低成绩。
-cycle_base_strength = 0.06 # 卸载谷值不归零，防止策略只在完全干净观测下恢复。
-cycle_peak_strength = 0.11 # 加载峰值保持克制，不把训练推入破坏性随机化区间。
-cycle_period_updates = 1200 # 完整平滑周期；半周期增强、半周期撤销，不做高频开关。
+cycle_base_strength = 0.0 # 撤销阶段真正归零，显式训练受扰后的无扰恢复能力。
+cycle_peak_strength = 0.075 # 加载峰值保持克制，不把训练推入破坏性随机化区间。
+cycle_period_updates = 180 # 小周期：前半段平滑加扰再撤销，后半段保持完全无扰。
+cycle_active_fraction = 0.5 # 每周期一半用于平滑扰动脉冲，另一半用于干净恢复。
 actuator_strength_scale = 0.20 # 执行器随机化弱于观测随机化，优先保护上下台阶的落脚节拍。
 actuator_ramp_power = 2.0 # 执行器扰动按课程进度平方启用：前期近乎干净，后期才逐步接近真机。
 uwb_bearing_bias_rad = 0.08
