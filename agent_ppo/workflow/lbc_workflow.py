@@ -28,6 +28,22 @@ from agent_ppo.conf.conf import Config
 from agent_ppo.feature.lbc_sensor_augmentation import LBCSensorAugmenter
 
 
+def _find_wrapped_attr(obj, name):
+    """Find an attribute through common Gym/Isaac wrappers without assuming layout."""
+    seen = set()
+    for _ in range(10):
+        if obj is None or id(obj) in seen:
+            break
+        seen.add(id(obj))
+        if hasattr(obj, name):
+            return getattr(obj, name)
+        nxt = getattr(obj, "unwrapped", None)
+        if nxt is None or nxt is obj:
+            nxt = getattr(obj, "env", None)
+        obj = nxt
+    return None
+
+
 class _PersistentDriveScheduler:
     """Keep teacher/student ownership stable for multi-second DAgger blocks."""
 
@@ -300,6 +316,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     pure_completed_lengths = deque(maxlen=100)
     pure_completed_terminations = deque(maxlen=100)
     pure_completed_timeouts = deque(maxlen=100)
+    pure_completed_successes = deque(maxlen=100)
+    pure_success_signal_available = False
     pure_episode_count = 0
     for key, value in initial_aug_metrics.items():
         if key in metric_windows:
@@ -382,6 +400,18 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 )
                 pure_completed_terminations.extend(
                     (~rollout["timeouts"][finished]).float().detach().cpu().tolist()
+                )
+                # Only an explicit environment success signal counts as a
+                # completion.  Termination/timeout alone is not success.
+                success = rollout.get(
+                    "success", torch.zeros_like(dones, dtype=torch.bool)
+                )
+                pure_completed_successes.extend(
+                    success[finished].float().detach().cpu().tolist()
+                )
+                pure_success_signal_available = (
+                    pure_success_signal_available
+                    or bool(rollout.get("success_signal_seen", False))
                 )
                 pure_episode_count += int(finished.sum().item())
                 pure_episode_returns[finished] = 0.0
@@ -491,6 +521,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             pure_episode_length = _avg(pure_completed_lengths)
             pure_termination_rate = _avg(pure_completed_terminations)
             pure_timeout_rate = _avg(pure_completed_timeouts)
+            pure_completion_rate = _avg(pure_completed_successes)
             # angle_deg: 学生/教师 latent 的夹角（度）。两侧均 L2-normed，
             # 故 mse ≡ 2(1-cos)，真正可读指标是角度，越小越贴合。
             angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, mean_cos))))
@@ -506,6 +537,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
                 f"student_drive_ratio={mean_drive_ratio:.3f}  "
+                f"pure_completion={pure_completion_rate:.3f} "
+                f"pure_success_signal={int(pure_success_signal_available)} "
                 f"depth_invalid={mean_depth_invalid:.3f} "
                 f"depth_stale={mean_depth_stale:.3f} depth_zero={mean_depth_zero:.3f} "
                 f"depth_block={mean_depth_block:.3f}  "
@@ -563,6 +596,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_pure_student_episode_length": pure_episode_length,
                                 "lbc_pure_student_termination_rate": pure_termination_rate,
                                 "lbc_pure_student_timeout_rate": pure_timeout_rate,
+                                "lbc_pure_student_completion_rate": pure_completion_rate,
+                                "lbc_pure_student_success_signal": float(pure_success_signal_available),
+                                "lbc_pure_student_success_count": float(sum(pure_completed_successes)),
                                 "lbc_pure_student_episode_count": pure_episode_count,
                                 "lbc_pure_student_eval_envs": pure_student_eval_envs,
                             }
@@ -674,6 +710,50 @@ def _lbc_step(
     timeouts = truncated_tensor
     if isinstance(infos, dict) and "time_outs" in infos:
         timeouts = torch.as_tensor(infos["time_outs"], device=device).bool().view(-1)
+
+    # Derive success from the environment's explicit goal-reaching signal.
+    # A timeout, fall or ordinary termination must never be counted as a
+    # completed task.  Different wrappers expose this either through the
+    # termination manager or through info keys, so support both paths.
+    success = torch.zeros_like(dones, dtype=torch.bool)
+    success_signal_seen = False
+
+    def _as_env_bool(value):
+        candidate = torch.as_tensor(value, device=device)
+        if candidate.numel() == 1 and dones.numel() != 1:
+            candidate = candidate.expand_as(dones)
+        candidate = candidate.reshape(-1)
+        if candidate.numel() != dones.numel():
+            return None
+        return candidate.bool()
+
+    termination_manager = _find_wrapped_attr(env, "termination_manager")
+    if termination_manager is not None:
+        active_terms = getattr(termination_manager, "active_terms", ())
+        if "goal_reached" in active_terms:
+            try:
+                candidate = _as_env_bool(
+                    termination_manager.get_term("goal_reached")
+                )
+                if candidate is not None:
+                    success = candidate
+                    success_signal_seen = True
+            except (AttributeError, KeyError, RuntimeError, ValueError, TypeError):
+                pass
+
+    if isinstance(infos, dict):
+        for key in ("success", "is_success", "goal_reached", "task_complete"):
+            if key not in infos:
+                continue
+            candidate = _as_env_bool(infos[key])
+            if candidate is not None:
+                success = candidate
+                success_signal_seen = True
+                break
+
+    # Success is only meaningful on the terminal transition that ended the
+    # episode; stale/non-terminal goal flags cannot inflate completion rate.
+    success = success & dones
     if force_student_mask is not None:
         step_metrics["pure_student_step_reward"] = rewards[
             force_student_mask
@@ -694,4 +774,6 @@ def _lbc_step(
     return next_obs, step_metrics, dones, {
         "rewards": rewards,
         "timeouts": timeouts,
+        "success": success,
+        "success_signal_seen": success_signal_seen,
     }

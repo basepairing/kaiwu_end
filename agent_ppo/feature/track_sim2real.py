@@ -43,7 +43,19 @@ class TrackSim2RealAugmenter:
         )
         self.plateau_updates = max(0, int(self.config.get("plateau_updates", 0)))
         self.tail_ramp_updates = max(1, int(self.config.get("tail_ramp_updates", self.ramp_updates)))
+        self.cyclic_disturbance = bool(self.config.get("cyclic_disturbance", True))
+        self.cycle_base_strength = max(
+            0.0,
+            min(float(self.config.get("cycle_base_strength", self.plateau_strength)), self.max_strength),
+        )
+        self.cycle_peak_strength = max(
+            self.cycle_base_strength,
+            min(float(self.config.get("cycle_peak_strength", self.max_strength)), self.max_strength),
+        )
+        self.cycle_period_updates = max(4, int(self.config.get("cycle_period_updates", 1200)))
         self.strength = 0.0
+        self.cycle_phase = 0.0
+        self.cycle_pulse = 0.0
         self.update = 0
 
         # Every persistent tensor is created outside the rollout inference-mode.
@@ -84,6 +96,8 @@ class TrackSim2RealAugmenter:
 
     def set_update(self, update: int) -> None:
         self.update = max(0, int(update))
+        self.cycle_phase = 0.0
+        self.cycle_pulse = 0.0
         if not self.enabled or self.update < self.clean_updates:
             self.strength = 0.0
         elif self.update < self.clean_updates + self.ramp_updates:
@@ -98,14 +112,28 @@ class TrackSim2RealAugmenter:
             # every update.  This protects the newly acquired stair gait.
             self.strength = self.plateau_strength
         else:
-            tail_update = (
-                self.update - self.clean_updates - self.ramp_updates - self.plateau_updates + 1
-            )
-            progress = max(0.0, min(tail_update / float(self.tail_ramp_updates), 1.0))
-            smooth = 0.5 * (1.0 - math.cos(math.pi * progress))
-            self.strength = self.plateau_strength + (
-                self.max_strength - self.plateau_strength
-            ) * smooth
+            tail_update = self.update - self.clean_updates - self.ramp_updates - self.plateau_updates
+            if self.cyclic_disturbance:
+                # A small raised-cosine breathing cycle repeatedly loads and unloads
+                # the policy without switching noise off or introducing sharp jumps.
+                self.cycle_phase = float(
+                    (tail_update % self.cycle_period_updates) / self.cycle_period_updates
+                )
+                self.cycle_pulse = float(
+                    0.5 - 0.5 * math.cos(2.0 * math.pi * self.cycle_phase)
+                )
+                self.strength = self.cycle_base_strength + (
+                    self.cycle_peak_strength - self.cycle_base_strength
+                ) * self.cycle_pulse
+            else:
+                progress = max(
+                    0.0,
+                    min((tail_update + 1) / float(self.tail_ramp_updates), 1.0),
+                )
+                smooth = 0.5 * (1.0 - math.cos(math.pi * progress))
+                self.strength = self.plateau_strength + (
+                    self.max_strength - self.plateau_strength
+                ) * smooth
 
     def _uniform(self, shape, low: float, high: float, dtype=torch.float32):
         value = torch.rand(shape, device=self.device, dtype=dtype)
@@ -212,6 +240,8 @@ class TrackSim2RealAugmenter:
             zero = observation.new_tensor(0.0)
             return observation, {
                 "sim2real_strength": zero,
+                "sim2real_cycle_phase": zero,
+                "sim2real_cycle_pulse": zero,
                 "sim2real_uwb_stale_ratio": zero,
                 "sim2real_uwb_dropout_ratio": zero,
                 "sim2real_proprio_delay_ratio": zero,
@@ -285,6 +315,8 @@ class TrackSim2RealAugmenter:
 
             metrics = {
                 "sim2real_strength": obs.new_tensor(s),
+                "sim2real_cycle_phase": obs.new_tensor(self.cycle_phase),
+                "sim2real_cycle_pulse": obs.new_tensor(self.cycle_pulse),
                 "sim2real_uwb_stale_ratio": stale.float().mean(),
                 "sim2real_uwb_dropout_ratio": dropout.float().mean(),
                 "sim2real_proprio_delay_ratio": delayed.float().mean(),

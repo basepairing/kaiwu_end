@@ -49,10 +49,14 @@ add_noise = true # 给观测加噪声，提升策略鲁棒性。
 enabled = true
 clean_updates = 60 # 短暂热身后即开始鲁棒性课程，避免整段训练强度为零。
 ramp_updates = 600 # 在一小时训练窗口内平缓引入扰动。
-plateau_strength = 0.08 # 图表显示该区间楼梯动作已收敛，且level-0成绩尚未开始持续恶化。
+plateau_strength = 0.06 # 低强度基线：保留适应性，同时避免卸载阶段突然回到纯净仿真。
 plateau_updates = 1200 # 中低强度平台期稳定收敛，避免过早进入强扰动区。
 tail_ramp_updates = 2400 # 后段仅极慢增加鲁棒性，平台手动停止前通常不会进入破坏性强度。
-max_strength = 0.20 # 最终传感器扰动封顶；不再复现0.39强度下失败数持续上涨。
+max_strength = 0.11 # 小周期峰值硬上限，避免强扰动反复破坏已学会的完成策略。
+cyclic_disturbance = true # 平台期后循环执行小幅“加载—卸载”，增强抗扰且不长期压低成绩。
+cycle_base_strength = 0.06 # 卸载谷值不归零，防止策略只在完全干净观测下恢复。
+cycle_peak_strength = 0.11 # 加载峰值保持克制，不把训练推入破坏性随机化区间。
+cycle_period_updates = 1200 # 完整平滑周期；半周期增强、半周期撤销，不做高频开关。
 actuator_strength_scale = 0.20 # 执行器随机化弱于观测随机化，优先保护上下台阶的落脚节拍。
 actuator_ramp_power = 2.0 # 执行器扰动按课程进度平方启用：前期近乎干净，后期才逐步接近真机。
 uwb_bearing_bias_rad = 0.08
@@ -414,23 +418,27 @@ weight = -1.5 # 防止朝目标反方向倒退。
 deadband = 0.03 # 小于 0.03m/s 的轻微后退不计入。
 
 [rewards.goal_heading_alignment] # 朝向目标奖励。
-weight = 0.30 # 降低静态朝向刷分。
+weight = 0.42 # 提高目标方向约束，减少迷宫原地绕圈。
 [rewards.goal_heading_alignment.params] # 朝向目标参数。
 std = 0.75 # 目标方向误差容忍度；越小越要求正对目标。
 
 [rewards.goal_velocity_projection] # 朝目标方向的速度投影奖励。
-weight = 0.80 # 作为辅助瞬时方向信号，不压过安全进展。
+weight = 1.00 # 提高朝目标方向的有效速度，减少走得动但完成不了。
 [rewards.goal_velocity_projection.params] # 目标速度投影参数。
 max_speed = 0.55 # 与平地命令上限一致，楼梯速度仍由地形门控限制。
 
 [rewards.goal_backtrack_penalty] # 远离目标惩罚。
-weight = -0.30 # 允许迷宫必要绕行，只惩罚持续明显远离。
+weight = -0.65 # 以真实目标距离回退为主，压制贴墙横移和绕圈伪进展。
 [rewards.goal_backtrack_penalty.params] # 远离目标惩罚参数。
 deadband = 0.02 # 距离变化小于 0.02m 不算明显后退。
+regression_scale = 1.5
+max_regression_speed = 0.60
+min_distance = 0.8
+goal_switch_tolerance = 0.05
 
 # Main real-world navigation objective: progress only pays when posture and grip are safe.
 [rewards.safe_path_progress]
-weight = 4.5
+weight = 5.5
 [rewards.safe_path_progress.params]
 max_speed = 0.60
 negative_scale = 0.15
@@ -647,6 +655,20 @@ safe_speed = 0.18
 maze_goal_dist_gate = 20.0
 maze_gate_obstacle_threshold = -0.30
 
+[rewards.obstacle_clearance]
+weight = -1.60
+[rewards.obstacle_clearance.params]
+obstacle_threshold = -0.24
+front_cols = 12
+body_y_start = 2
+body_y_end = 14
+wall_score_threshold = 0.10
+temperature = 0.20
+safe_speed = 0.16
+impact_speed = 0.52
+maze_goal_dist_gate = 20.0
+maze_gate_obstacle_threshold = -0.30
+
 [rewards.wall_proximity] # 靠墙过近惩罚。
 weight = -0.12 # 提前约束贴墙和擦墙，同时保留楼梯形态门控。
 [rewards.wall_proximity.params] # 靠墙惩罚参数。
@@ -688,13 +710,15 @@ memory_size = 96 # 记忆最近 96 个探索点，避免重复刷。
 goal_heading_std = 1.0 # 探索方向和目标方向的容忍度。
 
 [rewards.maze_no_progress]
-weight = -3.0 # 即使仍在移动，只要长期没有刷新目标距离也判定为绕圈。
+weight = -3.5 # 只强罚真实卡死；迷宫必要绕路不再被误判为倒退。
 [rewards.maze_no_progress.params]
 improvement_epsilon = 0.18
-grace_steps = 180
-ramp_steps = 180
-reset_steps = 600
+grace_steps = 60
+ramp_steps = 100
+reset_steps = 300
 goal_radius = 1.0
+min_motion_speed = 0.10
+goal_switch_tolerance = 0.05
 
 [rewards.stuck_penalty] # 卡住惩罚。
 weight = 0.0 # 被带宽限与宽限期的 stuck_duration 替代。
@@ -703,7 +727,7 @@ min_command = 0.05 # 命令速度超过 0.05 才认为应该动。
 still_speed = 0.13 # 实际速度低于 0.13 认为卡住或不动。
 
 [rewards.stuck_duration]
-weight = -1.0
+weight = -1.8
 [rewards.stuck_duration.params]
 min_command = 0.10
 still_speed = 0.08

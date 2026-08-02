@@ -1158,10 +1158,29 @@ class RewardProcess(RewardProcessBase):
             & (dense_front_ratio < stair_max_front_depth_ratio)
         )
 
-        front_gate = thick_front_wall.float() * (1.0 - stair_or_slope_like.float())
+        # Keep the hard tests above for semantic rejection, but expose a
+        # differentiable wall-confidence signal to the reward terms.  The old
+        # boolean gate was exactly zero for most frames, so wall avoidance and
+        # dead-end recovery appeared flat in the charts and provided no useful
+        # gradient until a timeout was already inevitable.
+        side_confidence = torch.clamp(
+            torch.maximum(left_cont, right_cont) / max(float(side_depth_ratio), 1.0e-6),
+            0.0,
+            1.0,
+        )
+        front_confidence = torch.clamp(
+            dense_front_ratio / max(float(front_depth_ratio), 1.0e-6),
+            0.0,
+            1.0,
+        )
+        visual_confidence = torch.maximum(side_confidence, front_confidence)
+        # Retain strong suppression for thin, laterally uniform stair risers;
+        # unlike a binary mask this still leaves a small signal for a genuine
+        # wall when scan noise makes the classifier uncertain.
         visual_gate = torch.clamp(
-            bilateral_corridor.float() + unilateral_wall.float() + front_gate,
-            max=1.0,
+            visual_confidence * (1.0 - 0.85 * stair_or_slope_like.float()),
+            0.0,
+            1.0,
         )
 
         if not require_goal_phase:
@@ -1643,12 +1662,60 @@ class RewardProcess(RewardProcessBase):
         allowed = torch.sqrt(2.0 * max(float(max_decel), 1.0e-6) * remaining)
         return (distance < float(slow_radius)).float() * torch.square(torch.relu(radial_speed - allowed))
 
-    def _reward_goal_backtrack_penalty(self, deadband: float = 0.02):
-        """Penalize velocity whose projection moves away from the target."""
+    def _reward_goal_backtrack_penalty(
+        self,
+        deadband: float = 0.02,
+        regression_scale: float = 1.5,
+        max_regression_speed: float = 0.60,
+        min_distance: float = 0.8,
+        goal_switch_tolerance: float = 0.05,
+    ):
+        """Penalize both commanded-looking retreat and real distance regression.
+
+        Velocity projection alone can be fooled by wall contact, lateral slip or
+        circling.  The distance derivative makes the signal follow actual route
+        progress while the validity mask prevents reset jumps from being scored.
+        """
         robot = self._get_robot_asset()
         _, dist, goal_dir = self._goal_vector_body()
         projection = torch.sum(robot.data.root_lin_vel_b[:, :2] * goal_dir, dim=1)
-        return torch.clamp(-(projection + deadband), min=0.0) * (dist > 0.8).float()
+        away_speed = torch.clamp(-(projection + float(deadband)), min=0.0)
+
+        previous = getattr(self.env, "_goal_backtrack_prev_dist", None)
+        valid = getattr(self.env, "_goal_backtrack_prev_valid", None)
+        if previous is None or previous.shape != dist.shape:
+            previous = dist.clone()
+            valid = torch.zeros_like(dist, dtype=torch.bool)
+        if valid is None or valid.shape != dist.shape:
+            valid = torch.zeros_like(dist, dtype=torch.bool)
+
+        # A track waypoint change can make the new distance jump even though the
+        # robot moved correctly.  Never train that transition as backtracking.
+        goal = getattr(self.env, "goal_positions", None)
+        previous_goal = getattr(self.env, "_goal_backtrack_prev_goal", None)
+        goal_changed = torch.zeros_like(dist, dtype=torch.bool)
+        if isinstance(goal, torch.Tensor) and goal.shape[0] == dist.shape[0]:
+            goal = goal[:, :2]
+            if previous_goal is None or previous_goal.shape != goal.shape:
+                goal_changed = torch.ones_like(dist, dtype=torch.bool)
+            else:
+                goal_changed = torch.norm(goal - previous_goal, dim=1) > float(goal_switch_tolerance)
+            self.env._goal_backtrack_prev_goal = goal.clone()
+
+        done = self._done_mask()
+        sample_valid = valid & ~done & ~goal_changed
+        regression_speed = torch.clamp(
+            (dist - previous) / self._step_dt() - float(deadband),
+            min=0.0,
+            max=float(max_regression_speed),
+        )
+        regression_speed = torch.where(sample_valid, regression_speed, torch.zeros_like(regression_speed))
+        away_speed = torch.where(sample_valid, away_speed, torch.zeros_like(away_speed))
+        self.env._goal_backtrack_prev_dist = dist.clone()
+        self.env._goal_backtrack_prev_valid = (~done).clone()
+
+        penalty = torch.maximum(away_speed, float(regression_scale) * regression_speed)
+        return penalty * (dist > float(min_distance)).float()
 
     def _reward_goal_distance(self, scale: float = 8.0):
         """Dense bounded reward that increases as the robot gets closer."""
@@ -1799,7 +1866,34 @@ class RewardProcess(RewardProcessBase):
         maze_gate_obstacle_threshold: float = -0.30,
     ):
         """Detect persistent wall pushing without treating stairs as walls."""
-        step = int(getattr(self.env, "common_step_counter", -1))
+        # Some Kaiwu/Isaac wrappers do not expose ``common_step_counter`` (or
+        # keep it at -1).  Using that value as the cache key freezes the
+        # detector after its first call, while incrementing a local tick on
+        # every call advances it three times per simulator step (the three
+        # reward terms call this routine).  Prefer a simulator-owned episode
+        # counter so all callers see the same frame and distance progress is
+        # not averaged away.
+        raw_step = getattr(self.env, "common_step_counter", None)
+        try:
+            step = int(raw_step) if raw_step is not None else -1
+        except (TypeError, ValueError):
+            step = -1
+        if step < 0:
+            episode_buf = getattr(self.env, "episode_length_buf", None)
+            if torch.is_tensor(episode_buf) and episode_buf.numel() > 0:
+                # The sum is stable for all reward calls in one frame and
+                # changes monotonically even with vectorised environments.
+                step = int(episode_buf.detach().to(device="cpu", dtype=torch.int64).sum().item())
+            else:
+                raw_alt = getattr(self.env, "_step_count", None)
+                try:
+                    step = int(raw_alt) if raw_alt is not None else -1
+                except (TypeError, ValueError):
+                    step = -1
+        if step < 0:
+            # Last-resort compatibility path.  Keep a stable cache for the
+            # current call group rather than changing the key on every term.
+            step = int(getattr(self.env, "_persistent_front_block_tick", 0))
         cached = getattr(self.env, "_persistent_front_block_cache", None)
         if cached is not None and getattr(self.env, "_persistent_front_block_step", None) == step:
             return cached
@@ -1928,9 +2022,13 @@ class RewardProcess(RewardProcessBase):
         strength = float(reward_floor) + (1.0 - float(reward_floor)) * intensity
         progress = getattr(self.env, "_persistent_front_block_progress", torch.zeros_like(blocked_steps))
         progress_signal = torch.clamp(progress / max(float(progress_scale), 1.0e-4), 0.0, 1.0)
-        # Dense credit after confirmation: reward turning that both tracks the
-        # requested yaw and measurably reduces goal distance.
-        dense_escape = gate * strength * tracking * progress_signal
+        # Do not wait for a positive distance delta before giving any credit:
+        # a blocked robot must first turn, then make progress.  The progress
+        # term still dominates once it starts escaping, while the small base
+        # signal teaches the first controlled turn instead of leaving this
+        # reward effectively zero (as seen in the training charts).
+        turn_signal = 0.20 + 0.80 * progress_signal
+        dense_escape = gate * strength * tracking * turn_signal
         return dense_escape * float(progress_bonus) + escape_pulse * float(recovery_bonus) * tracking
 
     def _reward_deadend_escape(
@@ -1972,9 +2070,11 @@ class RewardProcess(RewardProcessBase):
         strength = float(reward_floor) + (1.0 - float(reward_floor)) * intensity
         progress = getattr(self.env, "_persistent_front_block_progress", torch.zeros_like(blocked_steps))
         progress_signal = torch.clamp(progress / max(float(progress_scale), 1.0e-4), 0.0, 1.0)
-        # Dense, progress-grounded shaping plus a larger transition bonus.  The
-        # maze gate in the detector keeps this disabled on genuine stairs.
-        dense_escape = persistence * strength * yaw_tracking * forward_gate * progress_signal
+        # A dead-end needs an initial turn before distance can improve.  Give a
+        # bounded initiation signal, then increase it with measured progress;
+        # this avoids both zero-gradient spinning and rewarding idle yaw.
+        turn_signal = 0.15 + 0.85 * progress_signal
+        dense_escape = persistence * strength * yaw_tracking * forward_gate * turn_signal
         return dense_escape * float(progress_bonus) + escape_pulse * float(recovery_bonus) * yaw_tracking
 
     def _reward_wall_proximity_brake(
@@ -2027,6 +2127,63 @@ class RewardProcess(RewardProcessBase):
         )
         overspeed = torch.square(overspeed)
         return wall_intensity * overspeed * gate
+
+    def _reward_obstacle_clearance(
+        self,
+        obstacle_threshold: float = -0.24,
+        front_cols: int = 12,
+        body_y_start: int = 2,
+        body_y_end: int = 14,
+        wall_score_threshold: float = 0.10,
+        temperature: float = 0.20,
+        safe_speed: float = 0.16,
+        impact_speed: float = 0.52,
+        maze_goal_dist_gate: float = 20.0,
+        maze_gate_obstacle_threshold: float = -0.30,
+    ):
+        """Dense near-obstacle shaping for learning to turn before contact.
+
+        The old collision/stall terms only fired after contact or after a long
+        timeout.  This term is continuous: a wall-like front sector produces a
+        small penalty that grows with forward speed.  The soft maze gate keeps
+        stair geometry from being treated as a wall while still preserving a
+        useful gradient in front of real obstacles.
+        """
+        robot = self._get_robot_asset()
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+
+        cols = max(1, min(int(front_cols), int(grid.shape[2])))
+        y0 = max(0, min(int(body_y_start), int(grid.shape[1]) - 1))
+        y1 = max(y0 + 1, min(int(body_y_end), int(grid.shape[1])))
+        sector = grid[:, y0:y1, :cols]
+        wall_score = self._wall_score_from_sector(sector, obstacle_threshold, temperature)
+        wall_intensity = torch.clamp(
+            (wall_score - float(wall_score_threshold))
+            / max(1.0 - float(wall_score_threshold), 1.0e-6),
+            0.0,
+            1.0,
+        )
+        speed = torch.clamp(robot.data.root_lin_vel_b[:, 0], min=0.0)
+        speed_ratio = torch.clamp(
+            (speed - float(safe_speed))
+            / max(float(impact_speed) - float(safe_speed), 0.05),
+            0.0,
+            1.0,
+        )
+        # Preserve a small gradient even while slowing down; otherwise the
+        # policy can learn to freeze in front of a wall.
+        speed_factor = 0.20 + 0.80 * torch.square(speed_ratio)
+        gate = self._maze_context_gate(
+            grid,
+            goal_dist_gate=maze_goal_dist_gate,
+            require_goal_phase=False,
+            obstacle_threshold=maze_gate_obstacle_threshold,
+            temperature=temperature,
+            front_cols=max(cols, 10),
+        )
+        return wall_intensity * speed_factor * (0.25 + 0.75 * gate)
 
     def _reward_open_space(
         self,
@@ -2166,14 +2323,20 @@ class RewardProcess(RewardProcessBase):
         ramp_steps: int = 120,
         reset_steps: int = 300,
         goal_radius: float = 1.0,
+        min_motion_speed: float = 0.10,
+        goal_switch_tolerance: float = 0.05,
     ):
-        """Penalize moving loops that ordinary low-speed stall checks miss.
+        """Penalize persistent physical stalls without punishing valid detours.
 
-        The timer resets only after setting a meaningfully better goal-distance
-        record.  Thus circling at normal speed still accumulates pressure to
-        try another corridor, while short necessary maze detours remain free.
+        Euclidean goal distance is not monotonic in a maze: a correct corridor
+        can initially lead away from the goal.  Distance regression therefore
+        must not be used as a large direct penalty.  This timer grows only when
+        the robot is both not improving and barely moving; directed exploration
+        supplies the separate incentive to choose new corridors.
         """
         _, distance = self._goal_delta_body()
+        robot = self._get_robot_asset()
+        planar_speed = torch.norm(robot.data.root_lin_vel_w[:, :2], dim=1)
         done = self._done_mask()
         best = getattr(self.env, "_maze_best_goal_distance", None)
         steps = getattr(self.env, "_maze_no_progress_steps", None)
@@ -2182,12 +2345,27 @@ class RewardProcess(RewardProcessBase):
         if steps is None or steps.shape != distance.shape:
             steps = torch.zeros_like(distance, dtype=torch.long)
 
+        goal = getattr(self.env, "goal_positions", None)
+        previous_goal = getattr(self.env, "_maze_no_progress_goal", None)
+        goal_changed = torch.zeros_like(distance, dtype=torch.bool)
+        if isinstance(goal, torch.Tensor) and goal.shape[0] == distance.shape[0]:
+            goal = goal[:, :2]
+            if previous_goal is None or previous_goal.shape != goal.shape:
+                goal_changed = torch.ones_like(distance, dtype=torch.bool)
+            else:
+                goal_changed = torch.norm(goal - previous_goal, dim=1) > float(goal_switch_tolerance)
+            self.env._maze_no_progress_goal = goal.clone()
+
         improved = distance < (best - float(improvement_epsilon))
-        steps = torch.where(improved | done, torch.zeros_like(steps), steps + 1)
-        # Periodically rebase so a long mandatory detour is not punished forever.
-        rebase = improved | done | (steps >= int(reset_steps))
+        reset = improved | done | goal_changed
+        stalled = (planar_speed < float(min_motion_speed)) & ~reset
+        # Decay rather than instantly clear on a single noisy velocity sample.
+        decayed = torch.clamp(steps - 2, min=0)
+        steps = torch.where(reset, torch.zeros_like(steps), torch.where(stalled, steps + 1, decayed))
+        periodic_reset = steps >= int(reset_steps)
+        rebase = reset | periodic_reset
         best = torch.where(rebase, distance, torch.minimum(best, distance))
-        steps = torch.where(steps >= int(reset_steps), torch.zeros_like(steps), steps)
+        steps = torch.where(periodic_reset, torch.zeros_like(steps), steps)
         self.env._maze_best_goal_distance = best.clone()
         self.env._maze_no_progress_steps = steps.clone()
 
