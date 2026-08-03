@@ -86,17 +86,42 @@ class VisionEncoder(nn.Module):
                 nn.Linear(rnn_hidden_dim, rnn_output_dim),
             )
 
-    def reset_hidden_state(self, batch_size=None, device=None):
+    def reset_hidden_state(self, batch_size=None, device=None, dtype=None):
         """Reset LSTM hidden state."""
         if not self.use_lstm:
             return
         if batch_size is not None and device is not None:
+            if dtype is None:
+                dtype = next(self.parameters()).dtype
             self._hidden_state = (
-                torch.zeros(self.rnn_num_layers, batch_size, self.rnn_hidden_dim, device=device),
-                torch.zeros(self.rnn_num_layers, batch_size, self.rnn_hidden_dim, device=device),
+                torch.zeros(
+                    self.rnn_num_layers,
+                    batch_size,
+                    self.rnn_hidden_dim,
+                    device=device,
+                    dtype=dtype,
+                ),
+                torch.zeros(
+                    self.rnn_num_layers,
+                    batch_size,
+                    self.rnn_hidden_dim,
+                    device=device,
+                    dtype=dtype,
+                ),
             )
         else:
             self._hidden_state = None
+
+    def _live_hidden_is_compatible(self, reference: torch.Tensor) -> bool:
+        if self._hidden_state is None:
+            return False
+        expected = (self.rnn_num_layers, reference.shape[0], self.rnn_hidden_dim)
+        return all(
+            state.shape == expected
+            and state.device == reference.device
+            and state.dtype == reference.dtype
+            for state in self._hidden_state
+        )
 
     def reset_hidden_state_for_envs(self, env_ids: torch.Tensor):
         """Reset LSTM hidden state for specified env indices (typically done envs)."""
@@ -136,14 +161,19 @@ class VisionEncoder(nn.Module):
             rnn_input = rnn_input.unsqueeze(1)
 
             # Initialize hidden state if needed
-            if self._hidden_state is None:
-                self._hidden_state = (
-                    torch.zeros(self.rnn_num_layers, batch_size, self.rnn_hidden_dim, device=device),
-                    torch.zeros(self.rnn_num_layers, batch_size, self.rnn_hidden_dim, device=device),
+            if not self._live_hidden_is_compatible(rnn_input[:, 0]):
+                self.reset_hidden_state(
+                    batch_size=batch_size,
+                    device=device,
+                    dtype=rnn_input.dtype,
                 )
 
             # Handle mask: reset hidden state for envs where masks is False
             if masks is not None:
+                if masks.numel() != batch_size:
+                    raise ValueError(
+                        f"Expected {batch_size} recurrent masks, got {masks.numel()}"
+                    )
                 reset_indices = ~masks.bool()
                 if reset_indices.any():
                     self._hidden_state[0][:, reset_indices, :] = 0
@@ -223,7 +253,15 @@ class VisionEncoder(nn.Module):
                 ),
             )
         else:
-            hidden_state = tuple(state.to(device=device) for state in hidden_state)
+            expected = (self.rnn_num_layers, batch_size, self.rnn_hidden_dim)
+            if any(state.shape != expected for state in hidden_state):
+                raise ValueError(
+                    f"Sequence hidden state must have shape {expected}"
+                )
+            hidden_state = tuple(
+                state.to(device=device, dtype=proprio.dtype)
+                for state in hidden_state
+            )
 
         outputs = []
         h, c = hidden_state
@@ -249,7 +287,11 @@ class VisionEncoder(nn.Module):
         return self._hidden_state
 
     def set_hidden_state(self, hidden_state: Tuple[torch.Tensor, torch.Tensor]):
-        self._hidden_state = hidden_state
+        self._hidden_state = (
+            None
+            if hidden_state is None
+            else tuple(state.detach() for state in hidden_state)
+        )
 
 
 class DmEncoder(nn.Module):

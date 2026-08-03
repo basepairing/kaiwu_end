@@ -44,6 +44,59 @@ def _find_wrapped_attr(obj, name):
     return None
 
 
+def _validate_level_mix(usr_conf) -> None:
+    """Fail early when the configured distillation terrain mix is malformed."""
+    level_mix = usr_conf.get("terrain", {}).get("level_mix", {})
+    if not bool(level_mix.get("enabled", False)):
+        return
+    levels = [int(level) for level in level_mix.get("levels", [])]
+    weights = [float(weight) for weight in level_mix.get("weights", [])]
+    if not levels or len(levels) != len(weights):
+        raise ValueError("terrain.level_mix levels/weights must be non-empty and aligned")
+    if len(set(levels)) != len(levels) or any(weight < 0.0 for weight in weights):
+        raise ValueError("terrain.level_mix levels must be unique and weights non-negative")
+    if sum(weights) <= 0.0:
+        raise ValueError("terrain.level_mix weights must have a positive sum")
+    missing_scored = sorted({0, 1, 2, 3}.difference(levels))
+    if missing_scored:
+        raise ValueError(
+            f"Track-LBC terrain mix omits scored levels {missing_scored}"
+        )
+
+
+def _step_cosine_scheduler_monotonic(scheduler) -> bool:
+    """Advance cosine decay without entering its periodic upswing.
+
+    ``CosineAnnealingLR`` is periodic after ``T_max``.  Distillation resumes
+    may intentionally keep optimizing at ``eta_min``, but must never raise the
+    learning rate again after reaching that floor.
+    """
+    t_max = int(getattr(scheduler, "T_max", 0))
+    if t_max > 0 and int(scheduler.last_epoch) >= t_max:
+        eta_min = float(getattr(scheduler, "eta_min", 0.0))
+        for param_group in scheduler.optimizer.param_groups:
+            param_group["lr"] = eta_min
+        scheduler.last_epoch = t_max
+        scheduler._last_lr = [
+            param_group["lr"] for param_group in scheduler.optimizer.param_groups
+        ]
+        return False
+    scheduler.step()
+    return True
+
+
+def _sanitize_observation_rows(obs: torch.Tensor):
+    """Replace a non-finite environment observation with the safe zero row."""
+    if obs.ndim != 2:
+        raise ValueError(f"LBC observations must be [B,D], got {tuple(obs.shape)}")
+    invalid = ~torch.isfinite(obs).all(dim=1)
+    if not invalid.any():
+        return obs, invalid
+    safe_obs = obs.clone()
+    safe_obs[invalid] = 0.0
+    return safe_obs, invalid
+
+
 class _PersistentDriveScheduler:
     """Keep teacher/student ownership stable for multi-second DAgger blocks."""
 
@@ -99,8 +152,12 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     usr_conf, usr_conf_file, is_eval, _stage = Config.load_conf(logger)
     section = stage.name  # "lbc_loco"
     lbc_conf = usr_conf.get(section, {}) if isinstance(usr_conf, dict) else {}
+    _validate_level_mix(usr_conf)
 
     max_iterations = int(lbc_conf.get("max_iterations", stage.max_iterations))
+    lr_schedule_iterations = max(
+        1, int(lbc_conf.get("lr_schedule_iterations", stage.max_iterations))
+    )
     log_interval = int(lbc_conf.get("log_interval", stage.log_interval))
     save_interval = int(lbc_conf.get("save_interval", stage.model_save_interval))
     save_time_interval_seconds = float(
@@ -111,10 +168,31 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     student_drive = bool(lbc_conf.get("student_drive", False))
     dagger_training = bool(lbc_conf.get("dagger_training", False))
     sequence_training = bool(lbc_conf.get("sequence_training", False))
+    online_update_with_sequence = bool(
+        lbc_conf.get("online_update_with_sequence", True)
+    )
+    online_update_interval = max(
+        1, int(lbc_conf.get("online_update_interval", 1))
+    )
     sequence_replay_envs = max(
         1, min(agent.num_envs, int(lbc_conf.get("sequence_replay_envs", 4)))
     )
-    tbptt_steps = max(2, int(lbc_conf.get("tbptt_steps", 8)))
+    sequence_burn_in_steps = max(
+        0, int(lbc_conf.get("sequence_burn_in_steps", 8))
+    )
+    sequence_train_steps = max(
+        2,
+        int(
+            lbc_conf.get(
+                "sequence_train_steps", lbc_conf.get("tbptt_steps", 16)
+            )
+        ),
+    )
+    rebuild_context_steps = max(
+        1,
+        int(lbc_conf.get("rebuild_context_steps", sequence_burn_in_steps)),
+        sequence_burn_in_steps,
+    )
     sequence_epochs = max(1, int(lbc_conf.get("sequence_epochs", 1)))
     require_student_checkpoint = bool(
         lbc_conf.get("require_student_checkpoint", False)
@@ -140,10 +218,6 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     pure_student_eval_envs = max(
         1, min(agent.num_envs, int(lbc_conf.get("pure_student_eval_envs", 8)))
     )
-    if sequence_training and dagger_training:
-        raise RuntimeError(
-            "[LBC] sequence_training and dagger_training are mutually exclusive"
-        )
     training_enabled = sequence_training or not student_drive or dagger_training
     if require_student_checkpoint and not getattr(
         algorithm, "student_checkpoint_loaded", False
@@ -159,18 +233,19 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             "Select model.ckpt-track-lbc-loco-* (or its model.ckpt-* alias), "
             "not the original TrackNav teacher checkpoint."
         )
-    if sequence_training and not getattr(
-        algorithm, "student_checkpoint_loaded", False
-    ):
-        raise RuntimeError(
-            "[LBC] sequence_training requires a complete Track-LBC student "
-            "checkpoint as platform preload."
-        )
     fresh_student = not getattr(algorithm, "student_checkpoint_loaded", False)
+    iteration_offset = (
+        int(getattr(algorithm, "current_iteration", -1)) + 1
+        if getattr(algorithm, "student_checkpoint_loaded", False)
+        else 0
+    )
+    iterations_to_run = max(0, max_iterations - iteration_offset)
 
     # LR override：toml 优先于 conf.py 的 stage.lr。
     override_lr = lbc_conf.get("learning_rate")
-    if override_lr is not None:
+    if override_lr is not None and not getattr(
+        algorithm, "optimizer_state_loaded", False
+    ):
         override_lr = float(override_lr)
         for pg in algorithm.optimizer.param_groups:
             pg["lr"] = override_lr
@@ -178,6 +253,12 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             algorithm.learning_rate = override_lr
         logger.info(
             f"[LBC] toml override learning_rate: stage.lr={stage.lr} -> {override_lr}"
+        )
+    elif override_lr is not None:
+        logger.info(
+            "[LBC] Exact resume keeps checkpoint optimizer LR "
+            f"{algorithm.optimizer.param_groups[0]['lr']:.3e}; "
+            f"TOML initial LR {float(override_lr):.3e} is not reapplied"
         )
     lr_min = float(lbc_conf.get("lr_min", getattr(stage, "lr_min", 1e-5)))
     temporal_consistency_weight = max(
@@ -192,7 +273,22 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     action_bound_weight = max(0.0, float(lbc_conf.get("action_bound_weight", 0.0)))
     action_slew_weight = max(0.0, float(lbc_conf.get("action_slew_weight", 0.0)))
     action_soft_limit = float(lbc_conf.get("action_soft_limit", 2.7))
+    action_teacher_margin = max(
+        0.0, float(lbc_conf.get("action_teacher_margin", 0.1))
+    )
     hard_sample_weight = max(0.0, float(lbc_conf.get("hard_sample_weight", 0.0)))
+    latent_smooth_l1_beta = max(
+        0.0, float(lbc_conf.get("latent_smooth_l1_beta", 0.0))
+    )
+    command_dropout_prob = max(
+        0.0, min(1.0, float(lbc_conf.get("command_dropout_prob", 0.0)))
+    )
+    last_action_dropout_prob = max(
+        0.0, min(1.0, float(lbc_conf.get("last_action_dropout_prob", 0.0)))
+    )
+    input_dropout_ramp_iterations = max(
+        0, int(lbc_conf.get("student_input_dropout_ramp_iterations", 0))
+    )
     algorithm.configure_distillation_losses(
         action_weight=action_consistency_weight,
         cosine_weight=latent_cosine_weight,
@@ -200,28 +296,64 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         action_bound_weight=action_bound_weight,
         action_slew_weight=action_slew_weight,
         action_soft_limit=action_soft_limit,
+        action_teacher_margin=action_teacher_margin,
         hard_sample_weight=hard_sample_weight,
+        latent_smooth_l1_beta=latent_smooth_l1_beta,
+    )
+    algorithm.configure_student_input_dropout(
+        command_probability=command_dropout_prob,
+        last_action_probability=last_action_dropout_prob,
     )
 
     lr_scheduler = None
     if training_enabled:
         lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             algorithm.optimizer,
-            T_max=max_iterations,
+            T_max=lr_schedule_iterations,
             eta_min=lr_min,
         )
+        pending_scheduler = getattr(
+            algorithm, "pending_lr_scheduler_state", None
+        )
+        if pending_scheduler is not None:
+            lr_scheduler.load_state_dict(pending_scheduler)
+            for param_group, last_lr in zip(
+                algorithm.optimizer.param_groups,
+                lr_scheduler.get_last_lr(),
+            ):
+                param_group["lr"] = last_lr
+            if int(lr_scheduler.last_epoch) >= int(lr_scheduler.T_max):
+                _step_cosine_scheduler_monotonic(lr_scheduler)
+            logger.info(
+                "[LBC] Restored cosine scheduler state at "
+                f"last_epoch={lr_scheduler.last_epoch}"
+            )
+        elif not fresh_student:
+            logger.warning(
+                "[LBC] Legacy student checkpoint has no scheduler state; "
+                "the cosine schedule restarts from the restored optimizer LR"
+            )
+        algorithm.attach_lr_scheduler(lr_scheduler)
 
     logger.info(
         f"[LBC-Loco] Start: "
         f"max_iterations={max_iterations}, log_interval={log_interval}, "
+        f"lr_schedule_iterations={lr_schedule_iterations}, "
+        f"iteration_offset={iteration_offset}, "
+        f"iterations_to_run={iterations_to_run}, "
         f"save_interval={save_interval}, "
         f"save_time_interval_seconds={save_time_interval_seconds}, "
         f"num_steps_per_env={num_steps_per_env}, "
         f"student_drive={student_drive}, "
         f"dagger_training={dagger_training}, "
         f"sequence_training={sequence_training}, "
+        f"online_update_with_sequence={online_update_with_sequence}, "
+        f"online_update_interval={online_update_interval}, "
         f"sequence_replay_envs={sequence_replay_envs}, "
-        f"tbptt_steps={tbptt_steps}, sequence_epochs={sequence_epochs}, "
+        f"sequence_burn={sequence_burn_in_steps}, "
+        f"sequence_train={sequence_train_steps}, "
+        f"rebuild_context={rebuild_context_steps}, "
+        f"sequence_epochs={sequence_epochs}, "
         f"require_student_checkpoint={require_student_checkpoint}, "
         f"dagger_schedule_from_resume={dagger_schedule_from_resume}, "
         f"fresh_student={fresh_student}, "
@@ -231,6 +363,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"dagger_blocks={dagger_min_block_steps}-{dagger_max_block_steps}steps, "
         f"loss_weights=latent:1/action:{action_consistency_weight:.2f}/"
         f"cos:{latent_cosine_weight:.2f}/temporal:{temporal_consistency_weight:.2f}, "
+        f"latent_smooth_l1_beta={latent_smooth_l1_beta:.2f}, "
+        f"student_dropout=cmd:{command_dropout_prob:.2f}/"
+        f"last_action:{last_action_dropout_prob:.2f}/"
+        f"ramp:{input_dropout_ramp_iterations}iter, "
         f"init_lr={algorithm.optimizer.param_groups[0]['lr']:.2e}, "
         f"lr_scheduler={f'cosine(eta_min={lr_min:.0e})' if lr_scheduler else 'none'}"
     )
@@ -241,6 +377,21 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         raise RuntimeError("[LBC] env.reset returned None, check env configuration.")
     obs, _critic_obs = data
     obs = torch.as_tensor(obs).to(agent.device)
+
+    runtime_levels = _find_wrapped_attr(env, "terrain_levels")
+    if runtime_levels is None:
+        logger.warning(
+            "[LBC] Runtime terrain_levels is unavailable; verify the external "
+            "environment consumes terrain.level_mix in the startup log"
+        )
+    else:
+        runtime_levels = torch.as_tensor(runtime_levels).view(-1).long().cpu()
+        unique_levels, counts = torch.unique(runtime_levels, return_counts=True)
+        histogram = {
+            int(level): int(count)
+            for level, count in zip(unique_levels.tolist(), counts.tolist())
+        }
+        logger.info(f"[LBC] Runtime terrain-level histogram: {histogram}")
 
     sensor_augmenter = LBCSensorAugmenter(
         usr_conf.get("lbc_real_sensor_augmentation", {}),
@@ -267,40 +418,59 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         algorithm.eval_mode()
 
     # 指标 windows
+    sequence_updates_per_iteration = (
+        sequence_epochs * math.ceil(num_steps_per_env / sequence_train_steps)
+        if sequence_training
+        else 0
+    )
+    online_updates_per_iteration = (
+        num_steps_per_env
+        if not sequence_training
+        else (
+            math.ceil(num_steps_per_env / online_update_interval)
+            if online_update_with_sequence
+            else 0
+        )
+    )
+    metric_window_size = max(
+        1,
+        log_interval
+        * max(1, online_updates_per_iteration + sequence_updates_per_iteration),
+    )
     metric_windows = {
-        "grad_norm": deque(maxlen=log_interval),
-        "total_loss": deque(maxlen=log_interval),
-        "mse_loss": deque(maxlen=log_interval),
-        "l2_distance": deque(maxlen=log_interval),
-        "action_mse_loss": deque(maxlen=log_interval),
-        "cosine_loss": deque(maxlen=log_interval),
-        "temporal_loss": deque(maxlen=log_interval),
-        "action_bound_loss": deque(maxlen=log_interval),
-        "action_slew_loss": deque(maxlen=log_interval),
-        "cos_sim": deque(maxlen=log_interval),
-        "student_std": deque(maxlen=log_interval),
-        "teacher_std": deque(maxlen=log_interval),
-        "student_drive_ratio": deque(maxlen=log_interval),
-        "depth_stale_ratio": deque(maxlen=log_interval),
-        "depth_zero_ratio": deque(maxlen=log_interval),
-        "depth_block_ratio": deque(maxlen=log_interval),
-        "depth_invalid_ratio": deque(maxlen=log_interval),
-        "uwb_stale_ratio": deque(maxlen=log_interval),
-        "uwb_jump_ratio": deque(maxlen=log_interval),
-        "uwb_dropout_ratio": deque(maxlen=log_interval),
-        "uwb_hold_ratio": deque(maxlen=log_interval),
-        "uwb_cmd_vx": deque(maxlen=log_interval),
-        "uwb_cmd_abs_wz": deque(maxlen=log_interval),
-        "terrain_rough_ratio": deque(maxlen=log_interval),
-        "terrain_vx_limit": deque(maxlen=log_interval),
-        "lstm_hidden_norm": deque(maxlen=log_interval),
-        "lstm_cell_norm": deque(maxlen=log_interval),
-        "student_action_abs": deque(maxlen=log_interval),
-        "student_action_max": deque(maxlen=log_interval),
-        "teacher_action_abs": deque(maxlen=log_interval),
-        "action_disagreement_mean": deque(maxlen=log_interval),
-        "action_disagreement_p95": deque(maxlen=log_interval),
-        "pure_student_step_reward": deque(maxlen=log_interval),
+        "grad_norm": deque(maxlen=metric_window_size),
+        "total_loss": deque(maxlen=metric_window_size),
+        "mse_loss": deque(maxlen=metric_window_size),
+        "l2_distance": deque(maxlen=metric_window_size),
+        "action_mse_loss": deque(maxlen=metric_window_size),
+        "cosine_loss": deque(maxlen=metric_window_size),
+        "temporal_loss": deque(maxlen=metric_window_size),
+        "action_bound_loss": deque(maxlen=metric_window_size),
+        "action_slew_loss": deque(maxlen=metric_window_size),
+        "cos_sim": deque(maxlen=metric_window_size),
+        "student_std": deque(maxlen=metric_window_size),
+        "teacher_std": deque(maxlen=metric_window_size),
+        "update_applied": deque(maxlen=metric_window_size),
+        "nonfinite_update_skipped": deque(maxlen=metric_window_size),
+        "student_drive_ratio": deque(maxlen=metric_window_size),
+        "depth_stale_ratio": deque(maxlen=metric_window_size),
+        "depth_zero_ratio": deque(maxlen=metric_window_size),
+        "depth_block_ratio": deque(maxlen=metric_window_size),
+        "depth_invalid_ratio": deque(maxlen=metric_window_size),
+        "uwb_stale_ratio": deque(maxlen=metric_window_size),
+        "uwb_jump_ratio": deque(maxlen=metric_window_size),
+        "uwb_dropout_ratio": deque(maxlen=metric_window_size),
+        "uwb_hold_ratio": deque(maxlen=metric_window_size),
+        "uwb_cmd_vx": deque(maxlen=metric_window_size),
+        "uwb_cmd_abs_wz": deque(maxlen=metric_window_size),
+        "lstm_hidden_norm": deque(maxlen=metric_window_size),
+        "lstm_cell_norm": deque(maxlen=metric_window_size),
+        "student_action_abs": deque(maxlen=metric_window_size),
+        "student_action_max": deque(maxlen=metric_window_size),
+        "teacher_action_abs": deque(maxlen=metric_window_size),
+        "action_disagreement_mean": deque(maxlen=metric_window_size),
+        "action_disagreement_p95": deque(maxlen=metric_window_size),
+        "pure_student_step_reward": deque(maxlen=metric_window_size),
     }
     # Fixed student-only environments make the closed-loop measurement
     # comparable across iterations. Teacher interventions never contaminate it.
@@ -325,21 +495,24 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     loop_start = time.time()
     last_save_iter = 0
-    iteration_offset = (
-        int(getattr(algorithm, "current_iteration", -1)) + 1
-        if getattr(algorithm, "student_checkpoint_loaded", False)
-        else 0
-    )
     next_save_time = (
         loop_start + save_time_interval_seconds
         if save_time_interval_seconds > 0
         else None
     )
+    sequence_history_obs = deque(maxlen=rebuild_context_steps)
+    sequence_history_dones = deque(maxlen=rebuild_context_steps)
 
     # Main loop
-    for iteration in range(max_iterations):
+    for iteration in range(iterations_to_run):
         global_iteration = iteration_offset + iteration
         algorithm.current_iteration = global_iteration
+        dropout_scale = (
+            1.0
+            if input_dropout_ramp_iterations <= 0
+            else min(1.0, global_iteration / input_dropout_ramp_iterations)
+        )
+        algorithm.set_student_input_dropout_scale(dropout_scale)
         ep_start = time.time()
         if dagger_training:
             schedule_iteration = (
@@ -356,22 +529,46 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         else:
             student_drive_ratio = float(student_drive)
 
+        successful_updates_this_iteration = 0
         sequence_obs_frames = []
         sequence_done_frames = []
         replay_env_ids = None
+        prefix_obs_frames = []
+        prefix_done_frames = []
         if sequence_training:
             replay_env_ids = torch.randperm(
                 agent.num_envs, device=agent.device
             )[:sequence_replay_envs]
+            prefix_obs_frames = [
+                frame.index_select(0, replay_env_ids.cpu())
+                for frame in sequence_history_obs
+            ]
+            prefix_done_frames = [
+                frame.index_select(0, replay_env_ids.cpu())
+                for frame in sequence_history_dones
+            ]
 
         for _step in range(num_steps_per_env):
+            online_update_this_step = (
+                (not sequence_training)
+                or (
+                    online_update_with_sequence
+                    and _step % online_update_interval == 0
+                )
+            )
+            collect_only_this_step = not online_update_this_step
+            obs, invalid_obs = _sanitize_observation_rows(obs)
+            if invalid_obs.any():
+                algorithm.reset_student_hidden_states(invalid_obs)
+                sensor_augmenter.reset(invalid_obs)
             if sequence_training:
                 # Store exactly what the frozen student saw. Float16 keeps a
                 # 64-frame replay small while preserving normalized depth.
+                cpu_obs = obs.detach().to(device="cpu", dtype=torch.float16)
+                cpu_obs, _cpu_invalid = _sanitize_observation_rows(cpu_obs)
+                sequence_history_obs.append(cpu_obs)
                 sequence_obs_frames.append(
-                    obs.index_select(0, replay_env_ids)
-                    .detach()
-                    .to(device="cpu", dtype=torch.float16)
+                    cpu_obs.index_select(0, replay_env_ids.cpu())
                 )
             obs, step_metrics, dones, rollout = _lbc_step(
                 env,
@@ -384,6 +581,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 drive_scheduler=drive_scheduler,
                 sensor_augmenter=sensor_augmenter,
                 force_student_mask=pure_student_mask,
+                collect_only=collect_only_this_step,
             )
             pure_episode_returns[pure_student_mask] += rollout["rewards"][pure_student_mask]
             pure_episode_lengths[pure_student_mask] += 1
@@ -417,11 +615,16 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 pure_episode_returns[finished] = 0.0
                 pure_episode_lengths[finished] = 0
             if sequence_training:
+                cpu_dones = dones.detach().to("cpu")
+                sequence_history_dones.append(cpu_dones)
                 sequence_done_frames.append(
-                    dones.index_select(0, replay_env_ids).detach().to("cpu")
+                    cpu_dones.index_select(0, replay_env_ids.cpu())
                 )
+            successful_updates_this_iteration += int(
+                step_metrics.get("update_applied", 0.0) > 0.5
+            )
             for key, window in metric_windows.items():
-                if sequence_training and key in {
+                if collect_only_this_step and key in {
                     "grad_norm",
                     "total_loss",
                     "mse_loss",
@@ -434,6 +637,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                     "cos_sim",
                     "student_std",
                     "teacher_std",
+                    "update_applied",
+                    "nonfinite_update_skipped",
                 }:
                     continue
                 if key in step_metrics:
@@ -442,36 +647,58 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         if sequence_training:
             replay_obs = torch.stack(sequence_obs_frames, dim=1)
             replay_dones = torch.stack(sequence_done_frames, dim=1).bool()
+            prefix_length = len(prefix_obs_frames)
+            if prefix_length:
+                replay_obs = torch.cat(
+                    (torch.stack(prefix_obs_frames, dim=1), replay_obs), dim=1
+                )
+                replay_dones = torch.cat(
+                    (
+                        torch.stack(prefix_done_frames, dim=1).bool(),
+                        replay_dones,
+                    ),
+                    dim=1,
+                )
             for _epoch in range(sequence_epochs):
-                replay_hidden = None
-                for start in range(0, num_steps_per_env, tbptt_steps):
-                    end = min(start + tbptt_steps, num_steps_per_env)
-                    chunk_obs = replay_obs[:, start:end].to(
+                for rollout_start in range(
+                    0, num_steps_per_env, sequence_train_steps
+                ):
+                    train_start = prefix_length + rollout_start
+                    train_end = min(
+                        train_start + sequence_train_steps,
+                        prefix_length + num_steps_per_env,
+                    )
+                    burn_start = max(0, train_start - sequence_burn_in_steps)
+                    window_obs = replay_obs[:, burn_start:train_end].to(
                         device=agent.device,
                         dtype=torch.float32,
                     )
-                    chunk_dones = replay_dones[:, start:end].to(agent.device)
-                    update_metrics, replay_hidden = algorithm.update_sequence(
-                        chunk_obs,
-                        chunk_dones,
-                        hidden_state=replay_hidden,
+                    window_dones = replay_dones[:, burn_start:train_end].to(
+                        agent.device
                     )
-                    if replay_hidden is not None:
-                        keep = (~chunk_dones[:, -1]).to(
-                            replay_hidden[0].dtype
-                        ).view(1, -1, 1)
-                        replay_hidden = tuple(state * keep for state in replay_hidden)
+                    update_metrics = algorithm.update_sequence_window(
+                        window_obs,
+                        window_dones,
+                        burn_steps=train_start - burn_start,
+                    )
+                    successful_updates_this_iteration += int(
+                        update_metrics.get("update_applied", 0.0) > 0.5
+                    )
                     for key, window in metric_windows.items():
                         if key in update_metrics:
                             window.append(update_metrics[key])
-            # Parameters changed after collection, so the live recurrent state
-            # must not be carried into the next frozen rollout.
-            algorithm.reset_student_rollout_state(agent.num_envs)
+            history_obs = torch.stack(list(sequence_history_obs), dim=1).to(
+                device=agent.device, dtype=torch.float32
+            )
+            history_dones = torch.stack(
+                list(sequence_history_dones), dim=1
+            ).bool().to(agent.device)
+            algorithm.rebuild_student_rollout_state(history_obs, history_dones)
             agent.learn(list_sample_data=None)
 
         # LR scheduler 步进
-        if lr_scheduler is not None:
-            lr_scheduler.step()
+        if lr_scheduler is not None and successful_updates_this_iteration > 0:
+            _step_cosine_scheduler_monotonic(lr_scheduler)
 
         # 日志
         if (iteration + 1) % log_interval == 0 or iteration == 0:
@@ -493,6 +720,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             mean_cos = _avg(metric_windows["cos_sim"])
             mean_s_std = _avg(metric_windows["student_std"])
             mean_t_std = _avg(metric_windows["teacher_std"])
+            mean_update_applied = _avg(metric_windows["update_applied"])
+            mean_nonfinite_skip = _avg(
+                metric_windows["nonfinite_update_skipped"]
+            )
             mean_grad = _avg(metric_windows["grad_norm"])
             mean_drive_ratio = _avg(metric_windows["student_drive_ratio"])
             mean_depth_stale = _avg(metric_windows["depth_stale_ratio"])
@@ -505,8 +736,6 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             mean_uwb_hold = _avg(metric_windows["uwb_hold_ratio"])
             mean_cmd_vx = _avg(metric_windows["uwb_cmd_vx"])
             mean_cmd_abs_wz = _avg(metric_windows["uwb_cmd_abs_wz"])
-            mean_terrain_rough = _avg(metric_windows["terrain_rough_ratio"])
-            mean_terrain_vx_limit = _avg(metric_windows["terrain_vx_limit"])
             mean_hidden_norm = _avg(metric_windows["lstm_hidden_norm"])
             mean_cell_norm = _avg(metric_windows["lstm_cell_norm"])
             mean_student_action = _avg(metric_windows["student_action_abs"])
@@ -536,6 +765,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"action_bound={mean_action_bound:.5f} action_slew={mean_action_slew:.5f}  "
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
+                f"update_ok={mean_update_applied:.3f} "
+                f"nonfinite_skip={mean_nonfinite_skip:.3f}  "
                 f"student_drive_ratio={mean_drive_ratio:.3f}  "
                 f"pure_completion={pure_completion_rate:.3f} "
                 f"pure_success_signal={int(pure_success_signal_available)} "
@@ -570,6 +801,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_student_std": mean_s_std,
                                 "lbc_teacher_std": mean_t_std,
                                 "lbc_grad_norm": mean_grad,
+                                "lbc_update_applied": mean_update_applied,
+                                "lbc_nonfinite_update_skipped": mean_nonfinite_skip,
                                 "lbc_total_steps": algorithm.total_steps,
                                 "lbc_student_drive": mean_drive_ratio,
                                 "lbc_depth_invalid": mean_depth_invalid,
@@ -582,8 +815,6 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_uwb_hold": mean_uwb_hold,
                                 "lbc_uwb_cmd_vx": mean_cmd_vx,
                                 "lbc_uwb_cmd_abs_wz": mean_cmd_abs_wz,
-                                "lbc_terrain_rough_ratio": mean_terrain_rough,
-                                "lbc_terrain_vx_limit": mean_terrain_vx_limit,
                                 "lbc_lstm_hidden_norm": mean_hidden_norm,
                                 "lbc_lstm_cell_norm": mean_cell_norm,
                                 "lbc_student_action_abs": mean_student_action,
@@ -649,15 +880,26 @@ def _lbc_step(
     drive_scheduler=None,
     sensor_augmenter=None,
     force_student_mask=None,
+    collect_only=False,
 ):
     """LBC 单步。按 student_drive 分发教师/学生驱动 env，update 返回 metrics。"""
     device = agent.device
+    obs, invalid_obs = _sanitize_observation_rows(obs)
+    if invalid_obs.any():
+        algorithm.reset_student_hidden_states(invalid_obs)
+        if sensor_augmenter is not None:
+            sensor_augmenter.reset(invalid_obs)
 
     # 1. 选择驱动源
     if dagger_training:
-        teacher_actions, student_actions, step_metrics = (
-            algorithm.update_dagger_step(obs)
-        )
+        if collect_only:
+            teacher_actions, student_actions, step_metrics = (
+                algorithm.collect_teacher_student_step(obs)
+            )
+        else:
+            teacher_actions, student_actions, step_metrics = (
+                algorithm.update_dagger_step(obs)
+            )
         use_student = (
             drive_scheduler.sample(student_drive_ratio)
             if drive_scheduler is not None
@@ -676,21 +918,33 @@ def _lbc_step(
         step_metrics["action_disagreement_p95"] = torch.quantile(
             disagreement, 0.95
         ).item()
-        agent.learn(list_sample_data=None)
+        if not collect_only:
+            agent.learn(list_sample_data=None)
     elif student_drive:
         # One student forward supplies both the action and metrics, so the LSTM
         # hidden state advances exactly once per environment frame.
-        actions, step_metrics = algorithm.evaluate_student_step(obs)
+        if collect_only:
+            _teacher_actions, actions, step_metrics = (
+                algorithm.collect_teacher_student_step(obs)
+            )
+        else:
+            actions, step_metrics = algorithm.evaluate_student_step(obs)
         step_metrics["student_drive_ratio"] = 1.0
         step_metrics["student_action_abs"] = actions.abs().mean().item()
         step_metrics["student_action_max"] = actions.abs().max().item()
     else:
-        actions = algorithm.act_teacher(obs)
-        step_metrics = algorithm.update(obs)
+        if collect_only:
+            actions, _student_actions, step_metrics = (
+                algorithm.collect_teacher_student_step(obs)
+            )
+        else:
+            actions = algorithm.act_teacher(obs)
+            step_metrics = algorithm.update(obs)
         step_metrics["student_drive_ratio"] = 0.0
         step_metrics["teacher_action_abs"] = actions.abs().mean().item()
-        agent.learn(list_sample_data=None)
-    actions_clipped = torch.clip(actions, -6.0, 6.0).to(device)
+        if not collect_only:
+            agent.learn(list_sample_data=None)
+    actions_clipped = agent._postprocess_lbc_actions(actions).to(device)
 
     # 3. env.step
     step_data = env.step(actions_clipped)

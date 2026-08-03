@@ -2,7 +2,7 @@
 
 [env]
 num_envs = 64
-episode_length_s = 180.0
+episode_length_s = 120.0
 
 [env_conf]
 task_name = "Unitree-Go2-Velocity-Camera"
@@ -14,12 +14,17 @@ num_rows = 10
 num_cols = 10
 difficulty_range = [0.0, 1.0]
 curriculum = false
-max_init_terrain_level = 0
+# Fallback for platform environments that do not consume the custom level_mix
+# table: train the actually scored L0-L3 range instead of diluting supervision
+# across L4-L9 or silently using only L0.
+max_init_terrain_level = 3
 
 [terrain.level_mix]
 enabled = true
-levels = [0, 1, 3, 4, 5, 6, 7, 8, 9]
-weights = [0.050, 0.060, 0.080, 0.095, 0.115, 0.140, 0.160, 0.150, 0.150]
+levels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+# Platform scoring evaluates levels 0-3. Keep harder levels for real-robot
+# generalisation without omitting any scored level.
+weights = [0.145, 0.145, 0.145, 0.145, 0.070, 0.070, 0.070, 0.070, 0.070, 0.070]
 pool_size = 200
 
 [terrain.track]
@@ -29,10 +34,10 @@ sub_terrains = ["pyramid_slope", "pyramid_slope_inv", "pyramid_stairs", "pyramid
 [domain_rand]
 enable_domain_rand = true
 randomize_friction = true
-friction_range = [0.45, 1.4]
-push_robots = false
-push_interval_s = 15
-max_push_vel_xy = 0.5
+friction_range = [0.35, 1.5]
+push_robots = true
+push_interval_s = 18
+max_push_vel_xy = 0.20
 
 [noise]
 add_noise = true
@@ -44,14 +49,14 @@ pos = [0.0, 0.0, 0.35]
 resampling_time = [2.5, 4.0]
 
 [commands.limit]
-lin_vel_x = [0.0, 0.8]
+lin_vel_x = [0.0, 0.55]
 lin_vel_y = [-0.3, 0.3]
-ang_vel_z = [-1.5, 1.5]
+ang_vel_z = [-0.4, 0.4]
 
 [commands.ranges]
-lin_vel_x = [0.8, 0.8]
+lin_vel_x = [0.35, 0.55]
 lin_vel_y = [0.0, 0.0]
-ang_vel_yaw = [0.0, 0.0]
+ang_vel_yaw = [-0.40, 0.40]
 
 [navigation]
 enabled = false
@@ -59,17 +64,20 @@ enabled = false
 [track_lbc_loco]
 learning_rate = 1.0e-4
 lr_min = 1.0e-5
-max_iterations = 10000
+max_iterations = 1500
+lr_schedule_iterations = 10000
 max_grad_norm = 1.0
-action_consistency_weight = 2.5
-latent_cosine_weight = 0.25
-temporal_consistency_weight = 0.03
-action_bound_weight = 0.20
-action_slew_weight = 0.10
+action_consistency_weight = 1.5
+latent_cosine_weight = 0.02
+temporal_consistency_weight = 0.02
+action_bound_weight = 0.10
+action_slew_weight = 0.05
 action_soft_limit = 2.5
-# Up-weight high-amplitude teacher actions, which mostly occur on stairs and
-# during recovery, without changing the observation or checkpoint format.
-hard_sample_weight = 2.0
+action_teacher_margin = 0.10
+# Up-weight the samples with the largest current student/teacher action
+# disagreement instead of assuming every large teacher action is difficult.
+hard_sample_weight = 1.5
+latent_smooth_l1_beta = 1.0
 # LBC iterations are much faster than PPO episodes. These values preserve the
 # teammate run's roughly 2-3 minute dashboard/checkpoint cadence without
 # exceeding the platform's two-saves-per-minute limit.
@@ -81,16 +89,26 @@ num_steps_per_env = 64
 # progressively longer closed-loop blocks to the student through DAgger.
 student_drive = false
 dagger_training = true
-sequence_training = false
+sequence_training = true
+online_update_with_sequence = true
+online_update_interval = 1
 sequence_replay_envs = 4
-tbptt_steps = 8
+sequence_burn_in_steps = 8
+sequence_train_steps = 16
+rebuild_context_steps = 16
+# Compatibility alias used by older config readers.
+tbptt_steps = 16
 sequence_epochs = 1
+command_dropout_prob = 0.08
+last_action_dropout_prob = 0.05
+student_input_dropout_ramp_iterations = 200
+initialization_mode = "fresh_teacher"
 require_student_checkpoint = false
 dagger_schedule_from_resume = false
-dagger_warmup_iterations = 100
-dagger_start_ratio = 0.0
-dagger_end_ratio = 1.0
-dagger_ramp_iterations = 900
+dagger_warmup_iterations = 50
+dagger_start_ratio = 0.05
+dagger_end_ratio = 0.65
+dagger_ramp_iterations = 400
 dagger_min_block_steps = 25
 dagger_max_block_steps = 150
 # A fixed cohort is always driven by the student. Its completed episodes are
@@ -134,14 +152,17 @@ max_vx = 0.55
 max_vy = 0.00
 max_wz = 0.40
 yaw_kp = 0.80
-rough_min_vx = 0.24
-rough_edge_start = 0.045
-rough_edge_end = 0.12
 stop_distance = 0.20
 stop_exit_distance = 0.50
-slow_distance = 1.00
-turn_in_place_angle_rad = 1.0472
+slow_distance = 1.20
+heading_slow_angle_rad = 0.90
+min_heading_scale = 0.15
+yaw_deadband_rad = 0.06
+yaw_ema_alpha = 0.22
+maze_goal_distance_m = 20.0
+maze_max_vx = 0.22
 
 [camera.depth_camera]
-offset_pos = [0.377246, 0.025511, 0.022645]
-offset_rot = [0.944077, 0.026107, 0.321230, -0.069630]
+offset_pos = [0.380194, 0.021823, 0.037754]
+offset_rot = [0.941876, 0.027666, 0.327860, -0.067912]
+convention = "world"

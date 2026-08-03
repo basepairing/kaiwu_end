@@ -15,8 +15,16 @@ Exports:
     - AlgorithmLBC：教师-学生 MSE 蒸馏
 """
 
-from .algorithm_ppo import AlgorithmPPO
-from .algorithm_lbc import AlgorithmLBC
+def __getattr__(name):
+    if name == "AlgorithmPPO":
+        from .algorithm_ppo import AlgorithmPPO
+
+        return AlgorithmPPO
+    if name == "AlgorithmLBC":
+        from .algorithm_lbc import AlgorithmLBC
+
+        return AlgorithmLBC
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "AlgorithmPPO",

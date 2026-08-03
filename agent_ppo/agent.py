@@ -10,6 +10,7 @@ Author: Tencent AI Arena Authors
 
 import copy
 import os
+import shutil
 
 import numpy as np
 import torch
@@ -379,6 +380,12 @@ class Agent(BaseAgent):
         import torch.nn as _nn
         from agent_ppo.model.vision_encoder import DmEncoder, VisionEncoder
         from agent_ppo.algorithm.algorithm_lbc import AlgorithmLBC
+        from agent_ppo.feature.lbc_command_adapter import GoalCommandAdapter
+
+        lbc_conf = usr_conf.get(stage.name, {}) if isinstance(usr_conf, dict) else {}
+        self.lbc_initialization_mode = str(
+            lbc_conf.get("initialization_mode", "resume_student")
+        ).strip().lower()
 
         # 1. 学生：VisionEncoder (CNN + LSTM)
         #    LSTM 输入 = cat(cnn_feat, proprio)
@@ -440,6 +447,34 @@ class Agent(BaseAgent):
             depth_shape=(stage.depth_height, stage.depth_width, stage.depth_channels),
         )
 
+        # Track evaluation and distillation must expose the same command fields
+        # to both the recurrent student and the frozen actor. Parameters come
+        # from the Track-LBC training contract even when the active TOML is the
+        # external platform evaluation configuration.
+        self.lbc_action_clip = 6.0
+        self.lbc_goal_command = None
+        self.lbc_command_contract = {}
+        train_stage_conf = self._load_train_stage_conf(stage)
+        command_source = usr_conf
+        if "lbc_real_sensor_augmentation" not in command_source:
+            command_source = train_stage_conf
+        command_conf = command_source.get(
+            "lbc_real_sensor_augmentation", {}
+        ).get("uwb_command", {})
+        if getattr(stage, "num_goal_obs", 0) == 3:
+            goal_command = GoalCommandAdapter(
+                command_conf, self.num_envs, self.device
+            )
+            self.lbc_command_contract = goal_command.contract()
+            if goal_command.enabled:
+                self.lbc_goal_command = goal_command
+        self.lbc_camera_contract = train_stage_conf.get("camera", {}).get(
+            "depth_camera", usr_conf.get("camera", {}).get("depth_camera", {})
+        )
+        self.lbc_runtime_camera_contract = usr_conf.get("camera", {}).get(
+            "depth_camera", {}
+        )
+
         # 为与 PPO 路径下某些属性兼容，point self.model 到学生
         self.model = self.vision_encoder
 
@@ -462,22 +497,131 @@ class Agent(BaseAgent):
         obs: standard [proprio+scan+depth], or Track [proprio+scan+goal+depth]
         Returns: [ActData(action=joint_actions[B, 12])]
         """
-        obs_dict = self.algorithm._split_obs(obs)
+        bad_obs = ~torch.isfinite(obs).all(dim=1)
+        safe_obs = obs.clone()
+        safe_obs[bad_obs] = 0.0
+        obs_dict = self.algorithm._split_obs(safe_obs)
+        proprio = obs_dict["proprio"].clone()
+        goal = obs_dict.get("goal")
+        from agent_ppo.feature.lbc_command_adapter import (
+            episode_reset_mask_from_proprio,
+        )
+
+        episode_resets = episode_reset_mask_from_proprio(proprio)
+        if episode_resets.any():
+            self.reset(episode_resets)
+        if self.lbc_goal_command is not None and goal is not None:
+            proprio[:, 6:9] = self.lbc_goal_command(goal, valid=~bad_obs)
 
         # 1. 学生: depth + proprio → LSTM → student_latent
         student_latent = self.vision_encoder(
             depth_image=obs_dict["depth_image"],
-            proprio=obs_dict["proprio"],
+            proprio=proprio,
             masks=None,
         )  # [B, latent_dim]
 
         # 2. 教师 Actor: proprio + student_latent → joint_actions
         actor_input = self.algorithm._build_actor_input(
-            obs_dict["proprio"], student_latent, obs_dict.get("goal")
+            proprio, student_latent, goal
         )
         joint_actions = self.teacher_actor(actor_input)  # [B, num_actions]
+        if bad_obs.any():
+            joint_actions = joint_actions.clone()
+            joint_actions[bad_obs] = torch.nan
 
-        return [ActData(action=joint_actions)]
+        return [ActData(action=self._postprocess_lbc_actions(joint_actions))]
+
+    def _postprocess_lbc_actions(self, actions):
+        """Apply the same finite fallback and raw-action clip in train/eval."""
+        if actions.ndim != 2 or actions.shape[1] != self.num_actions:
+            raise ValueError(
+                f"LBC actions must have shape [B,{self.num_actions}], "
+                f"got {tuple(actions.shape)}"
+            )
+        invalid = ~torch.isfinite(actions).all(dim=1)
+        safe_actions = torch.where(
+            invalid.unsqueeze(1), torch.zeros_like(actions), actions
+        )
+        if invalid.any():
+            self.algorithm.reset_student_hidden_states(invalid)
+            if self.lbc_goal_command is not None:
+                self.lbc_goal_command.reset(invalid)
+        return torch.clamp(
+            safe_actions, -self.lbc_action_clip, self.lbc_action_clip
+        )
+
+    def _apply_eval_command_contract(self, checkpoint, checkpoint_path):
+        """Use the checkpoint's deployable command projection during eval."""
+        if "command_contract" not in checkpoint:
+            self.logger.warning(
+                f"[LBC-Loco eval] Legacy checkpoint {checkpoint_path} has no "
+                "command_contract; using the packaged Track-LBC configuration"
+            )
+            return
+        saved = checkpoint["command_contract"]
+        if not isinstance(saved, dict):
+            raise TypeError(
+                f"command_contract must be a dict in {checkpoint_path}"
+            )
+        if int(getattr(self.stage, "num_goal_obs", 0)) != 3:
+            if saved:
+                raise ValueError(
+                    f"Non-Track LBC checkpoint has a goal command contract: {saved}"
+                )
+            self.lbc_goal_command = None
+            self.lbc_command_contract = {}
+            return
+        runtime = self.lbc_command_contract
+        from agent_ppo.feature.lbc_command_adapter import GoalCommandAdapter
+
+        restored = GoalCommandAdapter(saved, self.num_envs, self.device)
+        self.lbc_command_contract = restored.contract()
+        self.lbc_goal_command = restored if restored.enabled else None
+        if runtime != self.lbc_command_contract:
+            self.logger.warning(
+                "[LBC-Loco eval] Goal-command projection differs from the "
+                "packaged configuration; using checkpoint contract: "
+                f"checkpoint={self.lbc_command_contract}, packaged={runtime}"
+            )
+
+    def _validate_training_command_contract(self, checkpoint, checkpoint_path):
+        """Refuse a silent command-distribution change for a training oracle."""
+        if "command_contract" not in checkpoint:
+            self.logger.warning(
+                f"[LBC-Loco train] Legacy checkpoint {checkpoint_path} has no "
+                "command_contract; continuing with the current configuration"
+            )
+            return
+        saved = checkpoint["command_contract"]
+        if not isinstance(saved, dict):
+            raise TypeError(
+                f"command_contract must be a dict in {checkpoint_path}"
+            )
+        if saved != self.lbc_command_contract:
+            raise ValueError(
+                "Track-LBC command contract differs from the training oracle: "
+                f"checkpoint={saved}, current={self.lbc_command_contract}. "
+                "Start a fresh distillation run when changing command projection."
+            )
+
+    def reset(self, dones=None):
+        """Reset recurrent Track-LBC state for all or selected environments."""
+        if not getattr(self, "is_lbc", False) or not hasattr(self, "algorithm"):
+            return None
+        if dones is None:
+            dones = torch.ones(
+                self.num_envs, dtype=torch.bool, device=self.device
+            )
+        else:
+            dones = torch.as_tensor(dones, device=self.device).bool().view(-1)
+            if dones.numel() != self.num_envs:
+                raise ValueError(
+                    f"Agent reset has {dones.numel()} envs, expected {self.num_envs}"
+                )
+        self.algorithm.reset_student_hidden_states(dones)
+        if self.lbc_goal_command is not None:
+            self.lbc_goal_command.reset(dones)
+        return None
 
     def learn(self, list_sample_data=None):
         """
@@ -559,15 +703,19 @@ class Agent(BaseAgent):
                 model_file_path,
                 format_tag=self.algorithm_name,
                 iteration=self.algorithm.current_iteration,
+                camera_contract=self.lbc_camera_contract,
+                command_contract=self.lbc_command_contract,
             )
             self.logger.info(f"[{self.algorithm_name}] save {model_file_path} successfully")
             platform_alias = os.path.join(path, f"model.ckpt-{str(id)}.pkl")
             if os.path.abspath(platform_alias) != os.path.abspath(model_file_path):
-                self.algorithm.save(
-                    platform_alias,
-                    format_tag=self.algorithm_name,
-                    iteration=self.algorithm.current_iteration,
-                )
+                temp_alias = f"{platform_alias}.tmp-{os.getpid()}"
+                try:
+                    shutil.copyfile(model_file_path, temp_alias)
+                    os.replace(temp_alias, platform_alias)
+                finally:
+                    if os.path.exists(temp_alias):
+                        os.remove(temp_alias)
                 self.logger.info(
                     f"[{self.algorithm_name}] save platform alias "
                     f"{platform_alias} successfully"
@@ -843,9 +991,17 @@ class Agent(BaseAgent):
         def _is_lbc_checkpoint(candidate):
             if not os.path.exists(candidate):
                 return False
-            checkpoint = torch.load(
-                candidate, weights_only=False, map_location=self.device
-            )
+            try:
+                checkpoint = torch.load(
+                    candidate, weights_only=False, map_location=self.device
+                )
+            except Exception as exc:
+                if self.logger is not None:
+                    self.logger.warning(
+                        f"[LBC-Loco] Ignore unreadable checkpoint candidate "
+                        f"{candidate}: {exc}"
+                    )
+                return False
             return (
                 isinstance(checkpoint, dict)
                 and checkpoint.get("format") == self.algorithm_name
@@ -877,16 +1033,27 @@ class Agent(BaseAgent):
             return
 
         # 训练期路径 P1: 续训 main ckpt
+        initialization_mode = getattr(
+            self, "lbc_initialization_mode", "resume_student"
+        )
+        valid_modes = {"fresh_teacher", "resume_student"}
+        if initialization_mode not in valid_modes:
+            raise ValueError(
+                f"Unknown Track-LBC initialization_mode={initialization_mode!r}; "
+                f"expected one of {sorted(valid_modes)}"
+            )
+
         main_path = _first_lbc_checkpoint(main_paths)
-        if main_path is not None:
-            self.algorithm.load(
+        if initialization_mode == "resume_student" and main_path is not None:
+            checkpoint = self.algorithm.load(
                 main_path,
                 expected_format=self.algorithm_name,
                 load_optimizer=True,
             )
+            self._validate_training_command_contract(checkpoint, main_path)
             self.cur_model_name = main_path
             self.logger.info(
-                f"[LBC-Loco] Loaded main ckpt {main_path} "
+                f"[LBC-Loco] initialization_mode=resume_student: loaded {main_path} "
                 f"(iter={self.algorithm.current_iteration})"
             )
             return
@@ -900,12 +1067,33 @@ class Agent(BaseAgent):
             ),
             None,
         )
+        if initialization_mode == "resume_student":
+            raise FileNotFoundError(
+                f"[LBC-Loco] initialization_mode=resume_student requires a "
+                f"complete LBC checkpoint; tried {main_paths}. "
+                f"Available files: {available_files}."
+            )
+        if teacher_path is None and main_path is not None:
+            embedded_checkpoint = self.algorithm.load_teacher_from_lbc_ckpt(
+                main_path
+            )
+            self._validate_training_command_contract(
+                embedded_checkpoint, main_path
+            )
+            self.cur_model_name = main_path
+            self.logger.info(
+                f"[LBC-Loco] initialization_mode=fresh_teacher: loaded the "
+                f"teacher embedded in {main_path}; student and optimizer "
+                f"remain freshly initialized."
+            )
+            return
         if teacher_path is not None:
             self.algorithm.load_teacher_from_locomotion_ckpt(teacher_path)
             self.cur_model_name = teacher_path
             self.logger.info(
-                f"[LBC-Loco] Teacher loaded by splitting flat ckpt {teacher_path}; "
-                f"student randomly initialized."
+                f"[LBC-Loco] initialization_mode=fresh_teacher: teacher loaded "
+                f"from flat checkpoint {teacher_path}; student and optimizer "
+                f"remain freshly initialized."
             )
             return
 
@@ -935,10 +1123,60 @@ class Agent(BaseAgent):
                 f"LBC checkpoint goal_dim mismatch: expected {expected_goal_dim}, "
                 f"got {checkpoint_goal_dim} at {vision_path}"
             )
+        contract = ckpt.get("observation_contract")
+        if contract is not None:
+            expected_contract = {
+                "proprio_dim": int(self.stage.proprio_dim),
+                "scan_dim": int(self.stage.scan_dim),
+                "goal_dim": expected_goal_dim,
+                "depth_shape": (
+                    int(self.stage.depth_height),
+                    int(self.stage.depth_width),
+                    int(self.stage.depth_channels),
+                ),
+            }
+            for key, expected_value in expected_contract.items():
+                got_value = contract.get(key)
+                if key == "depth_shape" and got_value is not None:
+                    got_value = tuple(got_value)
+                if got_value != expected_value:
+                    raise ValueError(
+                        f"LBC observation contract mismatch for {key}: "
+                        f"expected {expected_value}, got {got_value}"
+                    )
+        saved_camera = ckpt.get("camera_contract")
+        runtime_camera = getattr(self, "lbc_runtime_camera_contract", {})
+        if saved_camera and runtime_camera:
+            saved_pos = saved_camera.get("offset_pos")
+            saved_rot = saved_camera.get("offset_rot")
+            saved_convention = saved_camera.get("convention", "world")
+            runtime_pos = runtime_camera.get("offset_pos")
+            runtime_rot = runtime_camera.get("offset_rot")
+            runtime_convention = runtime_camera.get("convention", "world")
+            if (
+                saved_pos != runtime_pos
+                or saved_rot != runtime_rot
+                or saved_convention != runtime_convention
+            ):
+                self.logger.warning(
+                    "[LBC-Loco eval] Camera contract differs from training: "
+                    f"train_pos={saved_pos}, eval_pos={runtime_pos}, "
+                    f"train_rot={saved_rot}, eval_rot={runtime_rot}. "
+                    f"train_convention={saved_convention}, "
+                    f"eval_convention={runtime_convention}. "
+                    "Evaluation configuration is left unchanged."
+                )
+            else:
+                self.logger.info(
+                    "[LBC-Loco eval] Camera calibration matches checkpoint contract"
+                )
+        self._apply_eval_command_contract(ckpt, vision_path)
 
         # 学生 VisionEncoder：真机推理主角
         if "vision_encoder_state_dict" not in ckpt:
             raise KeyError(f"vision_encoder_state_dict missing in {vision_path}")
+        if not self.algorithm._tree_is_finite(ckpt["vision_encoder_state_dict"]):
+            raise ValueError(f"Non-finite vision encoder state in {vision_path}")
         self.vision_encoder.load_state_dict(ckpt["vision_encoder_state_dict"])
         self.vision_encoder.eval()
         self.vision_encoder.reset_hidden_state(batch_size=self.num_envs, device=self.device)
@@ -946,6 +1184,8 @@ class Agent(BaseAgent):
         # 教师 Actor：latent → joint 的解码器，真机仍需要
         if "teacher_actor_state_dict" not in ckpt:
             raise KeyError(f"teacher_actor_state_dict missing in {vision_path}")
+        if not self.algorithm._tree_is_finite(ckpt["teacher_actor_state_dict"]):
+            raise ValueError(f"Non-finite teacher actor state in {vision_path}")
         self.teacher_actor.load_state_dict(ckpt["teacher_actor_state_dict"])
         self.teacher_actor.eval()
 

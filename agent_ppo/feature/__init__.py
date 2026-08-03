@@ -18,10 +18,6 @@ current stage's ``algorithm`` attribute in ``Config.CURRENT``:
   - 其他（默认） → PolicyObservationProcess
 """
 
-from agent_ppo.feature.critic_observation_process import CriticObservationProcess
-from agent_ppo.feature.reward_process import RewardProcess
-
-
 def _resolve_policy_observation_process():
     """根据 Config.CURRENT.algorithm 返回合适的 PolicyObservationProcess 类。
 
@@ -51,6 +47,16 @@ def _resolve_policy_observation_process():
 def __getattr__(name):
     if name == "PolicyObservationProcess":
         return _resolve_policy_observation_process()
+    if name == "CriticObservationProcess":
+        from agent_ppo.feature.critic_observation_process import (
+            CriticObservationProcess,
+        )
+
+        return CriticObservationProcess
+    if name == "RewardProcess":
+        from agent_ppo.feature.reward_process import RewardProcess
+
+        return RewardProcess
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

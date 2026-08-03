@@ -87,7 +87,16 @@ class AlgorithmLBC:
         self.action_bound_weight = 0.0
         self.action_slew_weight = 0.0
         self.action_soft_limit = 2.7
+        self.action_teacher_margin = 0.1
         self.hard_sample_weight = 0.0
+        self.latent_smooth_l1_beta = 0.0
+        self.command_dropout_probability = 0.0
+        self.last_action_dropout_probability = 0.0
+        self.student_input_dropout_scale = 0.0
+        self.lr_scheduler = None
+        self.pending_lr_scheduler_state = None
+        self.optimizer_state_loaded = False
+        self.skipped_updates = 0
         self._previous_teacher_latent = None
         self._previous_student_latent = None
         self._previous_teacher_action = None
@@ -121,7 +130,9 @@ class AlgorithmLBC:
         action_bound_weight: float = 0.0,
         action_slew_weight: float = 0.0,
         action_soft_limit: float = 2.7,
+        action_teacher_margin: float = 0.1,
         hard_sample_weight: float = 0.0,
+        latent_smooth_l1_beta: float = 0.0,
     ) -> None:
         """Configure latent, action and temporal teacher-student supervision."""
         self.action_consistency_weight = max(0.0, float(action_weight))
@@ -129,21 +140,78 @@ class AlgorithmLBC:
         self.action_bound_weight = max(0.0, float(action_bound_weight))
         self.action_slew_weight = max(0.0, float(action_slew_weight))
         self.action_soft_limit = max(0.5, float(action_soft_limit))
+        self.action_teacher_margin = max(0.0, float(action_teacher_margin))
         self.hard_sample_weight = max(0.0, float(hard_sample_weight))
+        self.latent_smooth_l1_beta = max(0.0, float(latent_smooth_l1_beta))
         self._previous_teacher_action = None
         self._previous_student_action = None
         self.configure_temporal_consistency(temporal_weight)
 
+    def configure_student_input_dropout(
+        self,
+        command_probability: float = 0.0,
+        last_action_probability: float = 0.0,
+    ) -> None:
+        """Mask shortcut-prone fields only on the student encoder path."""
+        self.command_dropout_probability = min(
+            1.0, max(0.0, float(command_probability))
+        )
+        self.last_action_dropout_probability = min(
+            1.0, max(0.0, float(last_action_probability))
+        )
+
+    def set_student_input_dropout_scale(self, scale: float) -> None:
+        """Ramp student-only dropout without changing teacher/actor inputs."""
+        self.student_input_dropout_scale = min(1.0, max(0.0, float(scale)))
+
+    def _student_encoder_proprio(self, proprio: torch.Tensor) -> torch.Tensor:
+        """Return a training-only copy that cannot overfit command/action shortcuts."""
+        if not self.vision_encoder.training:
+            return proprio
+        scale = self.student_input_dropout_scale
+        command_probability = self.command_dropout_probability * scale
+        action_probability = self.last_action_dropout_probability * scale
+        if (command_probability <= 0.0 or self.proprio_dim < 9) and (
+            action_probability <= 0.0 or self.proprio_dim < 45
+        ):
+            return proprio
+
+        student_proprio = proprio.clone()
+        sample_shape = proprio.shape[:-1]
+        if command_probability > 0.0 and self.proprio_dim >= 9:
+            mask = torch.rand(sample_shape, device=proprio.device) < command_probability
+            student_proprio[..., 6:9] = torch.where(
+                mask.unsqueeze(-1),
+                torch.zeros_like(student_proprio[..., 6:9]),
+                student_proprio[..., 6:9],
+            )
+        if action_probability > 0.0 and self.proprio_dim >= 45:
+            mask = torch.rand(sample_shape, device=proprio.device) < action_probability
+            student_proprio[..., 33:45] = torch.where(
+                mask.unsqueeze(-1),
+                torch.zeros_like(student_proprio[..., 33:45]),
+                student_proprio[..., 33:45],
+            )
+        return student_proprio
+
     def _weighted_action_mse(self, student_actions, teacher_actions):
-        """Focus imitation on large teacher motions used on stairs/recovery."""
+        """Focus imitation on the samples the current student gets most wrong."""
         error = (student_actions - teacher_actions).pow(2).mean(dim=-1)
-        demand = teacher_actions.detach().abs().amax(dim=-1)
-        hard = torch.clamp((demand - 0.8) / 1.2, 0.0, 1.0)
+        if self.hard_sample_weight <= 0.0 or error.numel() <= 1:
+            return error.mean()
+        threshold = torch.quantile(error.detach(), 0.75)
+        hard = (error.detach() >= threshold).to(error.dtype)
         weights = 1.0 + self.hard_sample_weight * hard
         return (error * weights).sum() / weights.sum().clamp_min(1.0)
 
-    def _action_bound_loss(self, student_actions):
-        excess = F.relu(student_actions.abs() - self.action_soft_limit)
+    def _action_bound_loss(self, student_actions, teacher_actions):
+        """Penalize only excursions beyond both the soft and teacher envelope."""
+        teacher_envelope = teacher_actions.detach().abs() + self.action_teacher_margin
+        allowed = torch.maximum(
+            torch.full_like(teacher_envelope, self.action_soft_limit),
+            teacher_envelope,
+        )
+        excess = F.relu(student_actions.abs() - allowed)
         return excess.pow(2).mean()
 
     def _split_obs(self, obs) -> Dict[str, torch.Tensor]:
@@ -289,8 +357,8 @@ class AlgorithmLBC:
                 "cos_sim": F.cosine_similarity(
                     student_latent, teacher_latent, dim=-1
                 ).mean().item(),
-                "student_std": student_latent.std(dim=0).mean().item(),
-                "teacher_std": teacher_latent.std(dim=0).mean().item(),
+                "student_std": student_latent.std(dim=0, unbiased=False).mean().item(),
+                "teacher_std": teacher_latent.std(dim=0, unbiased=False).mean().item(),
             }
 
     def compute_latent_loss(
@@ -324,7 +392,7 @@ class AlgorithmLBC:
         # Student forward (trainable) — LSTM 吃 cnn_feat+proprio
         student_latent = self.vision_encoder(
             depth_image=obs["depth_image"],
-            proprio=obs["proprio"],
+            proprio=self._student_encoder_proprio(obs["proprio"]),
             masks=masks,
         )
 
@@ -334,6 +402,15 @@ class AlgorithmLBC:
         # 改为：先在 dim 维 sum，再在 batch 维 mean，等价于"逐样本平方距离的均值"。
         per_sample_sq = (student_latent - teacher_latent).pow(2).sum(dim=-1)  # [B]
         mse_loss = per_sample_sq.mean()
+        if self.latent_smooth_l1_beta > 0.0:
+            latent_loss = F.smooth_l1_loss(
+                student_latent,
+                teacher_latent,
+                beta=self.latent_smooth_l1_beta,
+                reduction="none",
+            ).sum(dim=-1).mean()
+        else:
+            latent_loss = mse_loss
 
         # L2 distance (for monitoring)
         with torch.no_grad():
@@ -351,7 +428,9 @@ class AlgorithmLBC:
             teacher_actions = self.teacher_actor(teacher_actor_input)
         student_actions = self.teacher_actor(student_actor_input)
         action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
-        action_bound_loss = self._action_bound_loss(student_actions)
+        action_bound_loss = self._action_bound_loss(
+            student_actions, teacher_actions
+        )
         cosine_loss = (
             1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
         ).mean()
@@ -387,7 +466,7 @@ class AlgorithmLBC:
             student_latent.shape[0], dtype=torch.bool, device=student_latent.device
         )
         total_loss = (
-            mse_loss
+            latent_loss
             + self.action_consistency_weight * action_mse_loss
             + self.latent_cosine_weight * cosine_loss
             + self.temporal_consistency_weight * temporal_loss
@@ -397,6 +476,7 @@ class AlgorithmLBC:
 
         return {
             "loss": total_loss,
+            "latent_loss": latent_loss,
             "mse_loss": mse_loss,
             "l2_distance": l2_distance,
             "action_mse_loss": action_mse_loss,
@@ -456,6 +536,7 @@ class AlgorithmLBC:
 
         flat_obs = self._split_obs(obs_sequence.reshape(-1, obs_dim))
         proprio = flat_obs["proprio"].reshape(batch_size, sequence_length, -1)
+        student_proprio = self._student_encoder_proprio(proprio)
         height_scan = self._require_height_scan(flat_obs).reshape(
             batch_size, sequence_length, -1
         )
@@ -473,13 +554,22 @@ class AlgorithmLBC:
 
         student_latent, final_hidden = self.vision_encoder.forward_sequence(
             depth_images=depth_image,
-            proprio=proprio,
+            proprio=student_proprio,
             dones=dones,
             hidden_state=hidden_state,
         )
 
         per_sample_sq = (student_latent - teacher_latent).pow(2).sum(dim=-1)
         mse_loss = per_sample_sq.mean()
+        if self.latent_smooth_l1_beta > 0.0:
+            latent_loss = F.smooth_l1_loss(
+                student_latent,
+                teacher_latent,
+                beta=self.latent_smooth_l1_beta,
+                reduction="none",
+            ).sum(dim=-1).mean()
+        else:
+            latent_loss = mse_loss
         with torch.no_grad():
             l2_distance = per_sample_sq.sqrt().mean()
 
@@ -499,7 +589,9 @@ class AlgorithmLBC:
             teacher_actions = self.teacher_actor(teacher_actor_input)
         student_actions = self.teacher_actor(student_actor_input)
         action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
-        action_bound_loss = self._action_bound_loss(student_actions)
+        action_bound_loss = self._action_bound_loss(
+            student_actions, teacher_actions
+        )
         cosine_loss = (
             1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
         ).mean()
@@ -525,7 +617,7 @@ class AlgorithmLBC:
                 action_slew_loss = action_delta_error[valid].mean()
 
         total_loss = (
-            mse_loss
+            latent_loss
             + self.action_consistency_weight * action_mse_loss
             + self.latent_cosine_weight * cosine_loss
             + self.temporal_consistency_weight * temporal_loss
@@ -534,6 +626,7 @@ class AlgorithmLBC:
         )
         return {
             "loss": total_loss,
+            "latent_loss": latent_loss,
             "mse_loss": mse_loss,
             "l2_distance": l2_distance,
             "action_mse_loss": action_mse_loss,
@@ -555,58 +648,185 @@ class AlgorithmLBC:
         metrics = self._apply_latent_update(loss_dict)
         return metrics, final_hidden
 
+    def collect_teacher_student_step(self, obs, masks: torch.Tensor = None):
+        """Advance the live LSTM once without changing any model parameter."""
+        with torch.no_grad():
+            loss_dict = self.compute_latent_loss(obs, masks)
+        metrics = self._loss_metrics(loss_dict, grad_norm=0.0, update_applied=False)
+        metrics["nonfinite_update_skipped"] = 0.0
+        return (
+            loss_dict["teacher_actions"],
+            loss_dict["student_actions"],
+            metrics,
+        )
+
+    def _hidden_from_sequence(
+        self, obs_sequence, dones, apply_student_dropout: bool = False
+    ):
+        """Replay context with current weights and return state after its last frame."""
+        if obs_sequence.ndim != 3 or dones.ndim != 2:
+            raise ValueError("context must be obs [B,T,D] and dones [B,T]")
+        if obs_sequence.shape[:2] != dones.shape or obs_sequence.shape[1] == 0:
+            raise ValueError("context observation and done dimensions do not match")
+        batch_size, sequence_length, obs_dim = obs_sequence.shape
+        flat_obs = self._split_obs(obs_sequence.reshape(-1, obs_dim))
+        proprio = flat_obs["proprio"].reshape(batch_size, sequence_length, -1)
+        encoder_proprio = (
+            self._student_encoder_proprio(proprio)
+            if apply_student_dropout
+            else proprio
+        )
+        depth = flat_obs["depth_image"].reshape(
+            batch_size, sequence_length, *self.depth_shape
+        )
+        with torch.no_grad():
+            _latent, hidden = self.vision_encoder.forward_sequence(
+                depth_images=depth,
+                proprio=encoder_proprio,
+                dones=dones,
+                hidden_state=None,
+            )
+        if hidden is not None:
+            keep = (~dones[:, -1].bool()).to(hidden[0].dtype).view(1, -1, 1)
+            hidden = tuple(state.detach() * keep for state in hidden)
+        return hidden
+
+    def update_sequence_window(self, obs_window, dones_window, burn_steps: int):
+        """Burn context without gradients, then train only the following frames."""
+        burn_steps = int(burn_steps)
+        if burn_steps < 0 or burn_steps >= obs_window.shape[1]:
+            raise ValueError(
+                f"burn_steps must be in [0,T), got {burn_steps} for T={obs_window.shape[1]}"
+            )
+        hidden = None
+        if burn_steps:
+            hidden = self._hidden_from_sequence(
+                obs_window[:, :burn_steps],
+                dones_window[:, :burn_steps],
+                apply_student_dropout=True,
+            )
+        metrics, _unused_final_hidden = self.update_sequence(
+            obs_window[:, burn_steps:],
+            dones_window[:, burn_steps:],
+            hidden_state=hidden,
+        )
+        return metrics
+
+    def rebuild_student_rollout_state(self, history_obs, history_dones) -> None:
+        """Rebuild live recurrent state with current weights after replay updates."""
+        batch_size = history_obs.shape[0]
+        finite_envs = torch.isfinite(history_obs).flatten(1).all(dim=1)
+        if finite_envs.all():
+            safe_history = history_obs
+        else:
+            safe_history = history_obs.clone()
+            safe_history[~finite_envs] = 0.0
+        hidden = self._hidden_from_sequence(safe_history, history_dones)
+        if hidden is not None:
+            keep = finite_envs.to(hidden[0].dtype).view(1, -1, 1)
+            hidden = tuple(
+                torch.nan_to_num(
+                    state.detach(), nan=0.0, posinf=0.0, neginf=0.0
+                )
+                * keep
+                for state in hidden
+            )
+        if hasattr(self.vision_encoder, "set_hidden_state"):
+            self.vision_encoder.set_hidden_state(hidden)
+        else:
+            self.vision_encoder.reset_hidden_state(
+                batch_size=batch_size, device=self.device
+            )
+        self._clear_temporal_state()
+
     def reset_student_rollout_state(self, batch_size: int) -> None:
         """Reset live recurrent and one-step metric state after weight updates."""
         self.vision_encoder.reset_hidden_state(
             batch_size=batch_size,
             device=self.device,
         )
+        self._clear_temporal_state()
+
+    def _clear_temporal_state(self) -> None:
         self._previous_teacher_latent = None
         self._previous_student_latent = None
         self._previous_teacher_action = None
         self._previous_student_action = None
         self._temporal_valid = None
 
-    def _apply_latent_update(self, loss_dict) -> Dict[str, float]:
-        """Backpropagate a previously computed latent distillation loss."""
-        loss = loss_dict["loss"]
+    @staticmethod
+    def _tree_is_finite(value) -> bool:
+        if torch.is_tensor(value):
+            return bool(torch.isfinite(value).all().item())
+        if isinstance(value, dict):
+            return all(AlgorithmLBC._tree_is_finite(item) for item in value.values())
+        if isinstance(value, (list, tuple)):
+            return all(AlgorithmLBC._tree_is_finite(item) for item in value)
+        return True
 
-        self.optimizer.zero_grad()
-        loss.backward()
-        grad_norm = nn.utils.clip_grad_norm_(
-            self.vision_encoder.parameters(),
-            self.max_grad_norm,
-        )
-        self.optimizer.step()
-
-        self.total_steps += 1
-        mse_val = loss_dict["mse_loss"].item()
-        l2_dist = loss_dict["l2_distance"].item()
-        self.mse_buffer.append(mse_val)
-
+    def _loss_metrics(self, loss_dict, grad_norm, update_applied) -> Dict[str, float]:
         with torch.no_grad():
             t_lat = loss_dict["teacher_latent"]
             s_lat = loss_dict["student_latent"]
             cos_sim = F.cosine_similarity(s_lat, t_lat, dim=-1).mean().item()
-            student_std = s_lat.std(dim=0).mean().item()
-            teacher_std = t_lat.std(dim=0).mean().item()
+            student_std = s_lat.std(dim=0, unbiased=False).mean().item()
+            teacher_std = t_lat.std(dim=0, unbiased=False).mean().item()
             student_norm = s_lat.norm(dim=-1).mean().item()
-
         return {
-            "total_loss": loss.item(),
-            "mse_loss": mse_val,
-            "l2_distance": l2_dist,
+            "total_loss": loss_dict["loss"].item(),
+            "mse_loss": loss_dict["mse_loss"].item(),
+            "l2_distance": loss_dict["l2_distance"].item(),
             "action_mse_loss": loss_dict["action_mse_loss"].item(),
             "cosine_loss": loss_dict["cosine_loss"].item(),
             "temporal_loss": loss_dict["temporal_loss"].item(),
             "action_bound_loss": loss_dict["action_bound_loss"].item(),
             "action_slew_loss": loss_dict["action_slew_loss"].item(),
-            "grad_norm": grad_norm.item(),
+            "grad_norm": float(grad_norm),
             "cos_sim": cos_sim,
             "student_std": student_std,
             "teacher_std": teacher_std,
             "student_norm": student_norm,
+            "update_applied": float(bool(update_applied)),
+            "nonfinite_update_skipped": float(not update_applied),
         }
+
+    def _apply_latent_update(self, loss_dict) -> Dict[str, float]:
+        """Backpropagate a previously computed latent distillation loss."""
+        loss = loss_dict["loss"]
+
+        self.optimizer.zero_grad(set_to_none=True)
+        if not self._tree_is_finite(loss):
+            self.skipped_updates += 1
+            self._clear_temporal_state()
+            return self._loss_metrics(loss_dict, grad_norm=0.0, update_applied=False)
+
+        loss.backward()
+        gradients_finite = all(
+            parameter.grad is None or self._tree_is_finite(parameter.grad)
+            for parameter in self.vision_encoder.parameters()
+        )
+        if not gradients_finite:
+            self.optimizer.zero_grad(set_to_none=True)
+            self.skipped_updates += 1
+            self._clear_temporal_state()
+            return self._loss_metrics(loss_dict, grad_norm=0.0, update_applied=False)
+
+        grad_norm = nn.utils.clip_grad_norm_(
+            self.vision_encoder.parameters(),
+            self.max_grad_norm,
+        )
+        if not self._tree_is_finite(grad_norm):
+            self.optimizer.zero_grad(set_to_none=True)
+            self.skipped_updates += 1
+            self._clear_temporal_state()
+            return self._loss_metrics(loss_dict, grad_norm=0.0, update_applied=False)
+
+        self.optimizer.step()
+        self.total_steps += 1
+        self.mse_buffer.append(loss_dict["mse_loss"].item())
+        return self._loss_metrics(
+            loss_dict, grad_norm=grad_norm.item(), update_applied=True
+        )
 
     def reset_student_hidden_states(self, dones: torch.Tensor):
         """Reset LSTM hidden states of student encoder (for terminated envs)。
@@ -675,6 +895,10 @@ class AlgorithmLBC:
         """Set to evaluation mode."""
         self.vision_encoder.eval()
 
+    def attach_lr_scheduler(self, scheduler) -> None:
+        """Attach the workflow scheduler so checkpointing can resume exactly."""
+        self.lr_scheduler = scheduler
+
     def save(self, path: str, format_tag: str = "lbc_loco", **kwargs):
         """保存训练期 ckpt（包含续训需要的全部 state）。
 
@@ -692,25 +916,53 @@ class AlgorithmLBC:
             )
         saved = {
             "format": format_tag,
+            "checkpoint_schema_version": 2,
             "vision_encoder_state_dict": self.vision_encoder.state_dict(),
             "teacher_encoder_state_dict": self.teacher_encoder.state_dict(),
             "teacher_actor_state_dict": self.teacher_actor.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
+            "lr_scheduler_state_dict": (
+                None if self.lr_scheduler is None else self.lr_scheduler.state_dict()
+            ),
             "current_iteration": self.current_iteration,
             "total_steps": self.total_steps,
-            "learning_rate": self.learning_rate,
+            "learning_rate": self.optimizer.param_groups[0]["lr"],
             "goal_dim": self.goal_dim,
+            "observation_contract": {
+                "proprio_dim": self.proprio_dim,
+                "scan_dim": self.scan_dim,
+                "goal_dim": self.goal_dim,
+                "depth_shape": tuple(self.depth_shape),
+                "depth_normalization_max_m": 5.0,
+                "action_dim": 12,
+                "action_clip": 6.0,
+            },
         }
+        overlap = set(saved).intersection(kwargs)
+        if overlap:
+            raise ValueError(
+                f"Checkpoint metadata cannot override reserved keys: {sorted(overlap)}"
+            )
         saved.update(kwargs)
 
         dir_name = os.path.dirname(path)
         if dir_name:
             os.makedirs(dir_name, exist_ok=True)
-        torch.save(saved, path)
+        temp_path = f"{path}.tmp-{os.getpid()}"
+        try:
+            torch.save(saved, temp_path)
+            os.replace(temp_path, path)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
 
     def load(self, path: str, expected_format: Optional[str] = None, load_optimizer: bool = True):
         """加载训练期 ckpt（续训用）。"""
         ckpt = torch.load(path, weights_only=False, map_location=self.device)
+        if not isinstance(ckpt, dict):
+            raise TypeError(
+                f"LBC checkpoint must be a dict, got {type(ckpt).__name__}"
+            )
 
         # Format guard
         if expected_format is not None:
@@ -729,29 +981,65 @@ class AlgorithmLBC:
                 f"got {checkpoint_goal_dim} at {path}"
             )
 
+        contract = ckpt.get("observation_contract")
+        if contract is not None:
+            expected_contract = {
+                "proprio_dim": self.proprio_dim,
+                "scan_dim": self.scan_dim,
+                "goal_dim": self.goal_dim,
+                "depth_shape": tuple(self.depth_shape),
+            }
+            for key, expected_value in expected_contract.items():
+                got_value = contract.get(key)
+                if key == "depth_shape" and got_value is not None:
+                    got_value = tuple(got_value)
+                if got_value != expected_value:
+                    raise ValueError(
+                        f"LBC observation contract mismatch for {key}: "
+                        f"expected {expected_value}, got {got_value} at {path}"
+                    )
+
         # 学生 VisionEncoder
-        if "vision_encoder_state_dict" in ckpt:
-            self.vision_encoder.load_state_dict(ckpt["vision_encoder_state_dict"])
-            self.student_checkpoint_loaded = True
+        required = {
+            "vision_encoder_state_dict",
+            "teacher_encoder_state_dict",
+            "teacher_actor_state_dict",
+        }
+        missing = required.difference(ckpt)
+        if missing:
+            raise KeyError(
+                f"Incomplete LBC checkpoint {path}; missing {sorted(missing)}"
+            )
+        for key in sorted(required):
+            if not self._tree_is_finite(ckpt[key]):
+                raise ValueError(f"Non-finite tensor in {key} at {path}")
+
+        self.vision_encoder.load_state_dict(ckpt["vision_encoder_state_dict"])
+        self.student_checkpoint_loaded = True
 
         # Loco 侧教师
-        if "teacher_encoder_state_dict" in ckpt:
-            self.teacher_encoder.load_state_dict(ckpt["teacher_encoder_state_dict"])
-        if "teacher_actor_state_dict" in ckpt:
-            self.teacher_actor.load_state_dict(ckpt["teacher_actor_state_dict"])
+        self.teacher_encoder.load_state_dict(ckpt["teacher_encoder_state_dict"])
+        self.teacher_actor.load_state_dict(ckpt["teacher_actor_state_dict"])
 
         # Optimizer
-        if load_optimizer and "optimizer_state_dict" in ckpt:
-            try:
-                self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-            except ValueError:
-                # optimizer state 不匹配时静默忽略，不影响 student 权重
-                pass
+        if load_optimizer:
+            if "optimizer_state_dict" not in ckpt:
+                raise KeyError(
+                    f"optimizer_state_dict missing in resume checkpoint {path}"
+                )
+            if not self._tree_is_finite(ckpt["optimizer_state_dict"]):
+                raise ValueError(f"Non-finite optimizer state in {path}")
+            self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            self.optimizer_state_loaded = True
+            self.learning_rate = float(self.optimizer.param_groups[0]["lr"])
+        self.pending_lr_scheduler_state = ckpt.get("lr_scheduler_state_dict")
 
         if "current_iteration" in ckpt:
             self.current_iteration = ckpt["current_iteration"]
         if "total_steps" in ckpt:
             self.total_steps = ckpt["total_steps"]
+        self._freeze_teacher()
+        return ckpt
 
     def load_teacher_from_locomotion_ckpt(self, ckpt_path: str):
         """从 locomotion ckpt (ActorCriticEncoder.state_dict()) 按前缀拆分加载教师。
@@ -772,6 +1060,10 @@ class AlgorithmLBC:
             ckpt_path: locomotion 模型文件路径（model.ckpt-locomotion-{id}.pkl）。
         """
         full_state = torch.load(ckpt_path, weights_only=False, map_location=self.device)
+        if not isinstance(full_state, dict):
+            raise TypeError(f"Teacher checkpoint must be a dict: {ckpt_path}")
+        if not self._tree_is_finite(full_state):
+            raise ValueError(f"Teacher checkpoint contains non-finite tensors: {ckpt_path}")
 
         # 拆分 encoder 权重 → teacher_encoder.mlp
         encoder_state = {
@@ -806,3 +1098,48 @@ class AlgorithmLBC:
 
         # 确保教师冻结
         self._freeze_teacher()
+
+    def load_teacher_from_lbc_ckpt(self, ckpt_path: str):
+        """Load only the frozen oracle from an LBC checkpoint for a fresh student."""
+        checkpoint = torch.load(
+            ckpt_path, weights_only=False, map_location=self.device
+        )
+        if not isinstance(checkpoint, dict) or checkpoint.get("format") != "lbc_loco":
+            raise ValueError(f"Expected an lbc_loco checkpoint at {ckpt_path}")
+        checkpoint_goal_dim = int(checkpoint.get("goal_dim", 0))
+        if checkpoint_goal_dim != self.goal_dim:
+            raise ValueError(
+                f"LBC checkpoint goal_dim mismatch: expected {self.goal_dim}, "
+                f"got {checkpoint_goal_dim} at {ckpt_path}"
+            )
+        contract = checkpoint.get("observation_contract")
+        if contract is not None:
+            expected = {
+                "proprio_dim": self.proprio_dim,
+                "scan_dim": self.scan_dim,
+                "goal_dim": self.goal_dim,
+                "depth_shape": tuple(self.depth_shape),
+            }
+            for key, expected_value in expected.items():
+                value = contract.get(key)
+                if key == "depth_shape" and value is not None:
+                    value = tuple(value)
+                if value != expected_value:
+                    raise ValueError(
+                        f"LBC teacher contract mismatch for {key}: "
+                        f"expected {expected_value}, got {value}"
+                    )
+        required = {"teacher_encoder_state_dict", "teacher_actor_state_dict"}
+        missing = required.difference(checkpoint)
+        if missing:
+            raise KeyError(
+                f"Incomplete LBC teacher checkpoint {ckpt_path}; "
+                f"missing {sorted(missing)}"
+            )
+        for key in sorted(required):
+            if not self._tree_is_finite(checkpoint[key]):
+                raise ValueError(f"Non-finite tensor in {key} at {ckpt_path}")
+        self.teacher_encoder.load_state_dict(checkpoint["teacher_encoder_state_dict"])
+        self.teacher_actor.load_state_dict(checkpoint["teacher_actor_state_dict"])
+        self._freeze_teacher()
+        return checkpoint

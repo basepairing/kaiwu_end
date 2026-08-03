@@ -285,9 +285,10 @@ class Config:
 
     # Explicit stage selector for both training and evaluation.
     # 训练和评估均显式使用该阶段，避免环境名称误改模型结构。
-    # Track PPO training/fine-tuning from the model selected on the platform.
-    # Distillation is enabled explicitly only after the teacher is validated.
-    CURRENT = TrackNavConfig
+    # Stage 2: distil the validated TrackNav teacher into the depth-camera
+    # student. Keep this explicit because the Camera task alone cannot safely
+    # identify whether the selected checkpoint is PPO or Track-LBC.
+    CURRENT = TrackLBCLocoConfig
 
     @staticmethod
     def load_conf(logger):
@@ -333,22 +334,16 @@ class Config:
             logger.error(error_msg)
             raise Exception(error_msg)
 
-        # The platform evaluation TOML contains a generic camera calibration.
-        # Always replace it with the calibration used by this robot and by LBC
-        # training, otherwise the student's image geometry changes at eval time.
+        # Do not rewrite the platform evaluation camera pose here. The external
+        # evaluation workflow owns that environment configuration. Track-LBC
+        # training uses the same nominal calibration in its own TOML.
         task_name = usr_conf.get("env_conf", {}).get("task_name", "")
         if "Camera" in task_name:
-            depth_camera = usr_conf.setdefault("camera", {}).setdefault(
-                "depth_camera", {}
-            )
-            depth_camera["offset_pos"] = [0.377246, 0.025511, 0.022645]
-            depth_camera["offset_rot"] = [
-                0.944077, 0.026107, 0.321230, -0.069630
-            ]
+            depth_camera = usr_conf.get("camera", {}).get("depth_camera", {})
             logger.info(
-                "[camera] Override depth camera calibration: "
-                "pos=[0.377246, 0.025511, 0.022645], "
-                "rot(wxyz)=[0.944077, 0.026107, 0.321230, -0.069630]"
+                "[camera] Use environment-provided depth camera calibration: "
+                f"pos={depth_camera.get('offset_pos')}, "
+                f"rot(wxyz)={depth_camera.get('offset_rot')}"
             )
 
         # train_test 显存不足，将 num_envs 降为 1

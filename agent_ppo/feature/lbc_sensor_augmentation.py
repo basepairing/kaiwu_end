@@ -7,10 +7,11 @@ module keeps per-environment burst, stale-frame, and jump state.
 
 from __future__ import annotations
 
-import math
 from typing import Dict, Tuple
 
 import torch
+
+from agent_ppo.feature.lbc_command_adapter import GoalCommandAdapter
 
 
 def _clamp_probability(value, default: float) -> float:
@@ -81,37 +82,8 @@ class LBCSensorAugmenter:
 
         command = conf.get("uwb_command", {})
         self.command_enabled = bool(command.get("enabled", self.goal_dim == 3))
-        self.command_max_vx = max(0.0, float(command.get("max_vx", 0.30)))
-        self.command_max_vy = max(0.0, float(command.get("max_vy", 0.0)))
-        self.command_max_wz = max(0.0, float(command.get("max_wz", 0.40)))
-        self.command_yaw_kp = max(0.0, float(command.get("yaw_kp", 0.80)))
-        self.command_stop_distance = max(
-            0.0, float(command.get("stop_distance", 0.20))
-        )
-        self.command_stop_exit_distance = max(
-            self.command_stop_distance + 0.05,
-            float(command.get("stop_exit_distance", 0.50)),
-        )
-        self.command_slow_distance = max(
-            self.command_stop_distance + 0.05,
-            float(command.get("slow_distance", 1.0)),
-        )
-        self.command_turn_angle = max(
-            0.1, float(command.get("turn_in_place_angle_rad", math.pi / 3.0))
-        )
-        # The height scan is available to the student before the depth encoder.
-        # Use a continuous roughness gate: flat ground keeps the brisk command,
-        # while stairs/slopes are approached more slowly without a brittle
-        # discrete terrain classifier.
-        self.command_rough_min_vx = max(
-            0.0, min(self.command_max_vx, float(command.get("rough_min_vx", 0.22)))
-        )
-        self.command_rough_edge_start = max(
-            0.0, float(command.get("rough_edge_start", 0.045))
-        )
-        self.command_rough_edge_end = max(
-            self.command_rough_edge_start + 1.0e-3,
-            float(command.get("rough_edge_end", 0.12)),
+        self.command_adapter = GoalCommandAdapter(
+            command, self.num_envs, self.device
         )
 
         self._initialized = torch.zeros(
@@ -122,9 +94,6 @@ class LBCSensorAugmenter:
         )
         self._previous_goal = torch.zeros(
             self.num_envs, max(1, self.goal_dim), device=self.device
-        )
-        self._goal_hold = torch.zeros(
-            self.num_envs, dtype=torch.bool, device=self.device
         )
         self._depth_stale_remaining = self._long_state()
         self._depth_zero_remaining = self._long_state()
@@ -160,7 +129,7 @@ class LBCSensorAugmenter:
         if not mask.any():
             return
         self._initialized[mask] = False
-        self._goal_hold[mask] = False
+        self.command_adapter.reset(mask)
         for state in (
             self._depth_stale_remaining,
             self._depth_zero_remaining,
@@ -318,86 +287,6 @@ class LBCSensorAugmenter:
             "uwb_hold_ratio": hold.float().mean().item(),
         }
 
-    def _terrain_command_limit(
-        self, height_scan: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return per-env vx limit and a continuous terrain roughness gate."""
-        if height_scan.shape[1] != self.scan_dim or self.scan_dim != 256:
-            flat_limit = torch.full(
-                (self.num_envs,), self.command_max_vx, device=self.device
-            )
-            return flat_limit, torch.zeros_like(flat_limit)
-
-        grid = height_scan.reshape(self.num_envs, 16, 16)
-        # Ignore the robot footprint and the far/noisy border; height change in
-        # the forward corridor is a useful common signal for both stairs and
-        # slopes. Quantiles keep isolated bad rays from slowing the whole dog.
-        corridor = grid[:, 3:13, :8]
-        longitudinal_edges = torch.abs(corridor[:, 1:, :] - corridor[:, :-1, :])
-        edge_strength = torch.quantile(
-            longitudinal_edges.flatten(1), 0.85, dim=1
-        )
-        roughness = torch.clamp(
-            (edge_strength - self.command_rough_edge_start)
-            / (self.command_rough_edge_end - self.command_rough_edge_start),
-            0.0,
-            1.0,
-        )
-        limit = self.command_max_vx + roughness * (
-            self.command_rough_min_vx - self.command_max_vx
-        )
-        return limit, roughness
-
-    def _uwb_command(
-        self,
-        goal: torch.Tensor,
-        valid: torch.Tensor,
-        max_vx: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        xy_m = goal[:, :2] * 10.0
-        beta = torch.atan2(xy_m[:, 1], xy_m[:, 0])
-        distance = torch.clamp(goal[:, 2] * 20.0, min=0.0)
-        self._goal_hold = torch.where(
-            distance <= self.command_stop_distance,
-            torch.ones_like(self._goal_hold),
-            torch.where(
-                distance >= self.command_stop_exit_distance,
-                torch.zeros_like(self._goal_hold),
-                self._goal_hold,
-            ),
-        )
-        distance_scale = torch.clamp(
-            (distance - self.command_stop_distance)
-            / (self.command_slow_distance - self.command_stop_distance),
-            0.0,
-            1.0,
-        )
-        heading_scale = torch.clamp(torch.cos(beta), min=0.0)
-        can_advance = (~self._goal_hold) & (
-            beta.abs() < self.command_turn_angle
-        )
-        if max_vx is None:
-            max_vx = torch.full_like(distance, self.command_max_vx)
-        vx = max_vx * distance_scale * heading_scale
-        vx = torch.where(can_advance & valid, vx, torch.zeros_like(vx))
-        vy = torch.clamp(
-            self.command_max_vy * torch.sin(beta),
-            -self.command_max_vy,
-            self.command_max_vy,
-        )
-        vy = torch.where(valid & (~self._goal_hold), vy, torch.zeros_like(vy))
-        wz = torch.clamp(
-            self.command_yaw_kp * beta,
-            -self.command_max_wz,
-            self.command_max_wz,
-        )
-        wz = torch.where(
-            valid & (~self._goal_hold),
-            wz,
-            torch.zeros_like(wz),
-        )
-        return torch.stack((vx, vy, wz), dim=1)
-
     def apply(self, obs: torch.Tensor) -> tuple[torch.Tensor, Dict[str, float]]:
         if not self.enabled:
             return obs, {}
@@ -428,14 +317,13 @@ class LBCSensorAugmenter:
             out[:, goal_start:depth_start] = goal
             metrics.update(goal_metrics)
             if self.command_enabled:
-                height_scan = out[:, self.proprio_dim:goal_start]
-                max_vx, roughness = self._terrain_command_limit(height_scan)
-                command = self._uwb_command(goal, goal_valid, max_vx=max_vx)
+                # This command is also used by platform LBC inference and only
+                # depends on public UWB goal features. Simulator-only scan data
+                # must never be converted into a student-visible command.
+                command = self.command_adapter(goal, goal_valid)
                 out[:, 6:9] = command
                 metrics["uwb_cmd_vx"] = command[:, 0].mean().item()
                 metrics["uwb_cmd_abs_wz"] = command[:, 2].abs().mean().item()
-                metrics["terrain_rough_ratio"] = roughness.mean().item()
-                metrics["terrain_vx_limit"] = max_vx.mean().item()
 
         self._initialized.fill_(True)
         return out, metrics
