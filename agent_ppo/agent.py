@@ -1164,7 +1164,8 @@ class Agent(BaseAgent):
                     f"train_rot={saved_rot}, eval_rot={runtime_rot}. "
                     f"train_convention={saved_convention}, "
                     f"eval_convention={runtime_convention}. "
-                    "Evaluation configuration is left unchanged."
+                    "Evaluation uses the packaged calibrated camera override; "
+                    "retrain this checkpoint if it was distilled with another pose."
                 )
             else:
                 self.logger.info(

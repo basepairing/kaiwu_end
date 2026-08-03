@@ -89,6 +89,9 @@ class AlgorithmLBC:
         self.action_soft_limit = 2.7
         self.action_teacher_margin = 0.1
         self.hard_sample_weight = 0.0
+        self.wall_sample_weight = 0.0
+        self.wall_obstacle_threshold = -0.30
+        self.wall_temperature = 0.12
         self.latent_smooth_l1_beta = 0.0
         self.command_dropout_probability = 0.0
         self.last_action_dropout_probability = 0.0
@@ -101,6 +104,7 @@ class AlgorithmLBC:
         self._previous_student_latent = None
         self._previous_teacher_action = None
         self._previous_student_action = None
+        self._previous_wall_weights = None
         self._temporal_valid = None
 
         # Logging buffers
@@ -120,6 +124,7 @@ class AlgorithmLBC:
         self.temporal_consistency_weight = max(0.0, float(weight))
         self._previous_teacher_latent = None
         self._previous_student_latent = None
+        self._previous_wall_weights = None
         self._temporal_valid = None
 
     def configure_distillation_losses(
@@ -133,6 +138,9 @@ class AlgorithmLBC:
         action_teacher_margin: float = 0.1,
         hard_sample_weight: float = 0.0,
         latent_smooth_l1_beta: float = 0.0,
+        wall_sample_weight: float = 0.0,
+        wall_obstacle_threshold: float = -0.30,
+        wall_temperature: float = 0.12,
     ) -> None:
         """Configure latent, action and temporal teacher-student supervision."""
         self.action_consistency_weight = max(0.0, float(action_weight))
@@ -143,8 +151,12 @@ class AlgorithmLBC:
         self.action_teacher_margin = max(0.0, float(action_teacher_margin))
         self.hard_sample_weight = max(0.0, float(hard_sample_weight))
         self.latent_smooth_l1_beta = max(0.0, float(latent_smooth_l1_beta))
+        self.wall_sample_weight = max(0.0, float(wall_sample_weight))
+        self.wall_obstacle_threshold = float(wall_obstacle_threshold)
+        self.wall_temperature = max(1.0e-4, float(wall_temperature))
         self._previous_teacher_action = None
         self._previous_student_action = None
+        self._previous_wall_weights = None
         self.configure_temporal_consistency(temporal_weight)
 
     def configure_student_input_dropout(
@@ -194,15 +206,75 @@ class AlgorithmLBC:
             )
         return student_proprio
 
-    def _weighted_action_mse(self, student_actions, teacher_actions):
+    @staticmethod
+    def _weighted_mean(values: torch.Tensor, sample_weights=None) -> torch.Tensor:
+        """Reduce per-sample values without allowing weights to change scale."""
+        if sample_weights is None:
+            return values.mean()
+        weights = sample_weights.to(device=values.device, dtype=values.dtype).detach()
+        if weights.shape != values.shape:
+            raise ValueError(
+                f"Sample weights must match loss shape {tuple(values.shape)}, "
+                f"got {tuple(weights.shape)}"
+            )
+        return (values * weights).sum() / weights.sum().clamp_min(1.0)
+
+    def _wall_sample_weights(self, height_scan: torch.Tensor):
+        """Return bounded weights for near-wall and two-sided corner samples.
+
+        The official 256-value scan is a 16x16 grid.  Columns 0..5 cover the
+        near forward sector and rows 3..13 cover the robot body corridor.
+        Other scan layouts keep unit weights so small synthetic tests and the
+        standard observation contract remain compatible.
+        """
+        if height_scan.ndim != 2:
+            raise ValueError(
+                f"height_scan must be [B,D], got {tuple(height_scan.shape)}"
+            )
+        batch_size = height_scan.shape[0]
+        zeros = height_scan.new_zeros(batch_size)
+        if height_scan.shape[1] != 256:
+            return torch.ones_like(zeros), zeros
+
+        grid = height_scan.reshape(batch_size, 16, 16)
+        obstacle = (grid < self.wall_obstacle_threshold).to(height_scan.dtype)
+        front = obstacle[:, 3:14, 0:6]
+        left = obstacle[:, 3:8, 0:6]
+        right = obstacle[:, 8:14, 0:6]
+
+        temperature = self.wall_temperature
+        front_signal = 1.0 - torch.exp(-front.mean(dim=(1, 2)) / temperature)
+        left_signal = 1.0 - torch.exp(-left.mean(dim=(1, 2)) / temperature)
+        right_signal = 1.0 - torch.exp(-right.mean(dim=(1, 2)) / temperature)
+        corner_signal = torch.minimum(left_signal, right_signal)
+        wall_risk = torch.clamp(
+            0.65 * front_signal + 0.35 * corner_signal,
+            min=0.0,
+            max=1.0,
+        )
+        weights = 1.0 + self.wall_sample_weight * wall_risk
+        return weights.detach(), wall_risk.detach()
+
+    def _weighted_action_mse(
+        self, student_actions, teacher_actions, sample_weights=None
+    ):
         """Focus imitation on the samples the current student gets most wrong."""
         error = (student_actions - teacher_actions).pow(2).mean(dim=-1)
-        if self.hard_sample_weight <= 0.0 or error.numel() <= 1:
-            return error.mean()
-        threshold = torch.quantile(error.detach(), 0.75)
-        hard = (error.detach() >= threshold).to(error.dtype)
-        weights = 1.0 + self.hard_sample_weight * hard
-        return (error * weights).sum() / weights.sum().clamp_min(1.0)
+        weights = torch.ones_like(error)
+        if self.hard_sample_weight > 0.0 and error.numel() > 1:
+            threshold = torch.quantile(error.detach(), 0.75)
+            hard = (error.detach() >= threshold).to(error.dtype)
+            weights = weights + self.hard_sample_weight * hard
+        if sample_weights is not None:
+            wall_weights = sample_weights.to(
+                device=error.device, dtype=error.dtype
+            ).detach()
+            # Both terms already mean "emphasize this sample". Multiplication
+            # would make a hard wall frame 7.5x with the current config and
+            # drown out ordinary gait supervision; take the stronger bounded
+            # signal instead (max 3x here).
+            weights = torch.maximum(weights, wall_weights)
+        return self._weighted_mean(error, weights)
 
     def _action_bound_loss(self, student_actions, teacher_actions):
         """Penalize only excursions beyond both the soft and teacher envelope."""
@@ -353,6 +425,10 @@ class AlgorithmLBC:
                 "temporal_loss": loss_dict["temporal_loss"].item(),
                 "action_bound_loss": loss_dict["action_bound_loss"].item(),
                 "action_slew_loss": loss_dict["action_slew_loss"].item(),
+                "wall_risk_mean": loss_dict["wall_risk_mean"].item(),
+                "wall_risk_max": loss_dict["wall_risk_max"].item(),
+                "wall_weight_mean": loss_dict["wall_weight_mean"].item(),
+                "wall_weight_max": loss_dict["wall_weight_max"].item(),
                 "grad_norm": 0.0,
                 "cos_sim": F.cosine_similarity(
                     student_latent, teacher_latent, dim=-1
@@ -384,10 +460,12 @@ class AlgorithmLBC:
                 - "teacher_latent" / "student_latent": 用于调试
         """
         obs = self._split_obs(obs)
+        height_scan = self._require_height_scan(obs)
+        wall_weights, wall_risk = self._wall_sample_weights(height_scan)
 
         # Teacher forward (frozen)
         with torch.no_grad():
-            teacher_latent = self.teacher_encoder(self._require_height_scan(obs))
+            teacher_latent = self.teacher_encoder(height_scan)
 
         # Student forward (trainable) — LSTM 吃 cnn_feat+proprio
         student_latent = self.vision_encoder(
@@ -401,14 +479,15 @@ class AlgorithmLBC:
         # 导致 loss 数值被 latent_dim 稀释 32 倍，难以观察）。
         # 改为：先在 dim 维 sum，再在 batch 维 mean，等价于"逐样本平方距离的均值"。
         per_sample_sq = (student_latent - teacher_latent).pow(2).sum(dim=-1)  # [B]
-        mse_loss = per_sample_sq.mean()
+        mse_loss = self._weighted_mean(per_sample_sq, wall_weights)
         if self.latent_smooth_l1_beta > 0.0:
-            latent_loss = F.smooth_l1_loss(
+            latent_per_sample = F.smooth_l1_loss(
                 student_latent,
                 teacher_latent,
                 beta=self.latent_smooth_l1_beta,
                 reduction="none",
-            ).sum(dim=-1).mean()
+            ).sum(dim=-1)
+            latent_loss = self._weighted_mean(latent_per_sample, wall_weights)
         else:
             latent_loss = mse_loss
 
@@ -427,13 +506,16 @@ class AlgorithmLBC:
         with torch.no_grad():
             teacher_actions = self.teacher_actor(teacher_actor_input)
         student_actions = self.teacher_actor(student_actor_input)
-        action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
+        action_mse_loss = self._weighted_action_mse(
+            student_actions, teacher_actions, sample_weights=wall_weights
+        )
         action_bound_loss = self._action_bound_loss(
             student_actions, teacher_actions
         )
-        cosine_loss = (
+        cosine_per_sample = (
             1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
-        ).mean()
+        )
+        cosine_loss = self._weighted_mean(cosine_per_sample, wall_weights)
 
         temporal_loss = student_latent.new_zeros(())
         action_slew_loss = student_latent.new_zeros(())
@@ -441,6 +523,7 @@ class AlgorithmLBC:
             (self.temporal_consistency_weight > 0.0 or self.action_slew_weight > 0.0)
             and self._previous_teacher_latent is not None
             and self._previous_student_latent is not None
+            and self._previous_wall_weights is not None
             and self._temporal_valid is not None
         ):
             valid = self._temporal_valid
@@ -448,7 +531,12 @@ class AlgorithmLBC:
                 teacher_delta = teacher_latent - self._previous_teacher_latent
                 student_delta = student_latent - self._previous_student_latent
                 temporal_per_sample = (student_delta - teacher_delta).pow(2).sum(dim=-1)
-                temporal_loss = temporal_per_sample[valid].mean()
+                pair_weights = torch.maximum(
+                    wall_weights, self._previous_wall_weights
+                )
+                temporal_loss = self._weighted_mean(
+                    temporal_per_sample[valid], pair_weights[valid]
+                )
                 if (
                     self._previous_teacher_action is not None
                     and self._previous_student_action is not None
@@ -456,12 +544,15 @@ class AlgorithmLBC:
                     teacher_action_delta = teacher_actions - self._previous_teacher_action
                     student_action_delta = student_actions - self._previous_student_action
                     slew_error = (student_action_delta - teacher_action_delta).pow(2).mean(dim=-1)
-                    action_slew_loss = slew_error[valid].mean()
+                    action_slew_loss = self._weighted_mean(
+                        slew_error[valid], pair_weights[valid]
+                    )
 
         self._previous_teacher_latent = teacher_latent.detach()
         self._previous_student_latent = student_latent.detach()
         self._previous_teacher_action = teacher_actions.detach()
         self._previous_student_action = student_actions.detach()
+        self._previous_wall_weights = wall_weights.detach()
         self._temporal_valid = torch.ones(
             student_latent.shape[0], dtype=torch.bool, device=student_latent.device
         )
@@ -488,6 +579,10 @@ class AlgorithmLBC:
             "student_latent": student_latent.detach(),
             "teacher_actions": teacher_actions.detach(),
             "student_actions": student_actions.detach(),
+            "wall_risk_mean": wall_risk.mean(),
+            "wall_risk_max": wall_risk.max(),
+            "wall_weight_mean": wall_weights.mean(),
+            "wall_weight_max": wall_weights.max(),
         }
 
     def update(
@@ -537,7 +632,13 @@ class AlgorithmLBC:
         flat_obs = self._split_obs(obs_sequence.reshape(-1, obs_dim))
         proprio = flat_obs["proprio"].reshape(batch_size, sequence_length, -1)
         student_proprio = self._student_encoder_proprio(proprio)
-        height_scan = self._require_height_scan(flat_obs).reshape(
+        flat_height_scan = self._require_height_scan(flat_obs)
+        flat_wall_weights, flat_wall_risk = self._wall_sample_weights(
+            flat_height_scan
+        )
+        wall_weights = flat_wall_weights.reshape(batch_size, sequence_length)
+        wall_risk = flat_wall_risk.reshape(batch_size, sequence_length)
+        height_scan = flat_height_scan.reshape(
             batch_size, sequence_length, -1
         )
         depth_image = flat_obs["depth_image"].reshape(
@@ -560,14 +661,15 @@ class AlgorithmLBC:
         )
 
         per_sample_sq = (student_latent - teacher_latent).pow(2).sum(dim=-1)
-        mse_loss = per_sample_sq.mean()
+        mse_loss = self._weighted_mean(per_sample_sq, wall_weights)
         if self.latent_smooth_l1_beta > 0.0:
-            latent_loss = F.smooth_l1_loss(
+            latent_per_sample = F.smooth_l1_loss(
                 student_latent,
                 teacher_latent,
                 beta=self.latent_smooth_l1_beta,
                 reduction="none",
-            ).sum(dim=-1).mean()
+            ).sum(dim=-1)
+            latent_loss = self._weighted_mean(latent_per_sample, wall_weights)
         else:
             latent_loss = mse_loss
         with torch.no_grad():
@@ -588,13 +690,18 @@ class AlgorithmLBC:
         with torch.no_grad():
             teacher_actions = self.teacher_actor(teacher_actor_input)
         student_actions = self.teacher_actor(student_actor_input)
-        action_mse_loss = self._weighted_action_mse(student_actions, teacher_actions)
+        action_mse_loss = self._weighted_action_mse(
+            student_actions,
+            teacher_actions,
+            sample_weights=flat_wall_weights,
+        )
         action_bound_loss = self._action_bound_loss(
             student_actions, teacher_actions
         )
-        cosine_loss = (
+        cosine_per_sample = (
             1.0 - F.cosine_similarity(student_latent, teacher_latent, dim=-1)
-        ).mean()
+        )
+        cosine_loss = self._weighted_mean(cosine_per_sample, wall_weights)
 
         temporal_loss = student_latent.new_zeros(())
         action_slew_loss = student_latent.new_zeros(())
@@ -607,14 +714,21 @@ class AlgorithmLBC:
                 teacher_delta = teacher_latent[:, 1:] - teacher_latent[:, :-1]
                 student_delta = student_latent[:, 1:] - student_latent[:, :-1]
                 temporal_error = (student_delta - teacher_delta).pow(2).sum(dim=-1)
-                temporal_loss = temporal_error[valid].mean()
+                pair_weights = torch.maximum(
+                    wall_weights[:, 1:], wall_weights[:, :-1]
+                )
+                temporal_loss = self._weighted_mean(
+                    temporal_error[valid], pair_weights[valid]
+                )
                 teacher_action_seq = teacher_actions.reshape(batch_size, sequence_length, -1)
                 student_action_seq = student_actions.reshape(batch_size, sequence_length, -1)
                 action_delta_error = (
                     (student_action_seq[:, 1:] - student_action_seq[:, :-1])
                     - (teacher_action_seq[:, 1:] - teacher_action_seq[:, :-1])
                 ).pow(2).mean(dim=-1)
-                action_slew_loss = action_delta_error[valid].mean()
+                action_slew_loss = self._weighted_mean(
+                    action_delta_error[valid], pair_weights[valid]
+                )
 
         total_loss = (
             latent_loss
@@ -638,6 +752,10 @@ class AlgorithmLBC:
             "student_latent": student_latent.detach().reshape(-1, self.latent_dim),
             "teacher_actions": teacher_actions.detach(),
             "student_actions": student_actions.detach(),
+            "wall_risk_mean": wall_risk.mean(),
+            "wall_risk_max": wall_risk.max(),
+            "wall_weight_mean": wall_weights.mean(),
+            "wall_weight_max": wall_weights.max(),
             "final_hidden": final_hidden,
         }
 
@@ -752,6 +870,7 @@ class AlgorithmLBC:
         self._previous_student_latent = None
         self._previous_teacher_action = None
         self._previous_student_action = None
+        self._previous_wall_weights = None
         self._temporal_valid = None
 
     @staticmethod
@@ -772,6 +891,7 @@ class AlgorithmLBC:
             student_std = s_lat.std(dim=0, unbiased=False).mean().item()
             teacher_std = t_lat.std(dim=0, unbiased=False).mean().item()
             student_norm = s_lat.norm(dim=-1).mean().item()
+            zero = loss_dict["loss"].detach().new_zeros(())
         return {
             "total_loss": loss_dict["loss"].item(),
             "mse_loss": loss_dict["mse_loss"].item(),
@@ -781,6 +901,10 @@ class AlgorithmLBC:
             "temporal_loss": loss_dict["temporal_loss"].item(),
             "action_bound_loss": loss_dict["action_bound_loss"].item(),
             "action_slew_loss": loss_dict["action_slew_loss"].item(),
+            "wall_risk_mean": loss_dict.get("wall_risk_mean", zero).item(),
+            "wall_risk_max": loss_dict.get("wall_risk_max", zero).item(),
+            "wall_weight_mean": loss_dict.get("wall_weight_mean", zero).item(),
+            "wall_weight_max": loss_dict.get("wall_weight_max", zero).item(),
             "grad_norm": float(grad_norm),
             "cos_sim": cos_sim,
             "student_std": student_std,

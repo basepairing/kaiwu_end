@@ -218,6 +218,14 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     pure_student_eval_envs = max(
         1, min(agent.num_envs, int(lbc_conf.get("pure_student_eval_envs", 8)))
     )
+    pure_student_eval_start_iteration = max(
+        0,
+        int(
+            lbc_conf.get(
+                "pure_student_eval_start_iteration", dagger_warmup_iterations
+            )
+        ),
+    )
     training_enabled = sequence_training or not student_drive or dagger_training
     if require_student_checkpoint and not getattr(
         algorithm, "student_checkpoint_loaded", False
@@ -277,6 +285,15 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         0.0, float(lbc_conf.get("action_teacher_margin", 0.1))
     )
     hard_sample_weight = max(0.0, float(lbc_conf.get("hard_sample_weight", 0.0)))
+    wall_sample_weight = max(
+        0.0, float(lbc_conf.get("wall_sample_weight", 0.0))
+    )
+    wall_obstacle_threshold = float(
+        lbc_conf.get("wall_obstacle_threshold", -0.30)
+    )
+    wall_temperature = max(
+        1.0e-6, float(lbc_conf.get("wall_temperature", 0.12))
+    )
     latent_smooth_l1_beta = max(
         0.0, float(lbc_conf.get("latent_smooth_l1_beta", 0.0))
     )
@@ -298,6 +315,9 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         action_soft_limit=action_soft_limit,
         action_teacher_margin=action_teacher_margin,
         hard_sample_weight=hard_sample_weight,
+        wall_sample_weight=wall_sample_weight,
+        wall_obstacle_threshold=wall_obstacle_threshold,
+        wall_temperature=wall_temperature,
         latent_smooth_l1_beta=latent_smooth_l1_beta,
     )
     algorithm.configure_student_input_dropout(
@@ -361,8 +381,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"dagger_ratio={dagger_start_ratio:.2f}->{dagger_end_ratio:.2f}/"
         f"{dagger_ramp_iterations}iter, "
         f"dagger_blocks={dagger_min_block_steps}-{dagger_max_block_steps}steps, "
+        f"pure_student_start={pure_student_eval_start_iteration}iter, "
         f"loss_weights=latent:1/action:{action_consistency_weight:.2f}/"
         f"cos:{latent_cosine_weight:.2f}/temporal:{temporal_consistency_weight:.2f}, "
+        f"wall_sample=weight:{wall_sample_weight:.2f}/"
+        f"threshold:{wall_obstacle_threshold:.2f}/temp:{wall_temperature:.2f}, "
         f"latent_smooth_l1_beta={latent_smooth_l1_beta:.2f}, "
         f"student_dropout=cmd:{command_dropout_prob:.2f}/"
         f"last_action:{last_action_dropout_prob:.2f}/"
@@ -447,6 +470,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         "temporal_loss": deque(maxlen=metric_window_size),
         "action_bound_loss": deque(maxlen=metric_window_size),
         "action_slew_loss": deque(maxlen=metric_window_size),
+        "wall_risk_mean": deque(maxlen=metric_window_size),
+        "wall_risk_max": deque(maxlen=metric_window_size),
+        "wall_weight_mean": deque(maxlen=metric_window_size),
+        "wall_weight_max": deque(maxlen=metric_window_size),
         "cos_sim": deque(maxlen=metric_window_size),
         "student_std": deque(maxlen=metric_window_size),
         "teacher_std": deque(maxlen=metric_window_size),
@@ -478,6 +505,12 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         agent.num_envs, dtype=torch.bool, device=agent.device
     )
     pure_student_mask[:pure_student_eval_envs] = True
+    # A cohort can become student-driven in the middle of an episode when the
+    # teacher warmup ends. Do not call that first mixed episode a pure-student
+    # result; each environment becomes eligible only after its next reset.
+    pure_student_ready = torch.zeros(
+        agent.num_envs, dtype=torch.bool, device=agent.device
+    )
     pure_episode_returns = torch.zeros(agent.num_envs, device=agent.device)
     pure_episode_lengths = torch.zeros(
         agent.num_envs, dtype=torch.long, device=agent.device
@@ -514,10 +547,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         )
         algorithm.set_student_input_dropout_scale(dropout_scale)
         ep_start = time.time()
+        schedule_iteration = (
+            iteration if dagger_schedule_from_resume else global_iteration
+        )
         if dagger_training:
-            schedule_iteration = (
-                iteration if dagger_schedule_from_resume else global_iteration
-            )
             if schedule_iteration < dagger_warmup_iterations:
                 student_drive_ratio = 0.0
             else:
@@ -528,6 +561,18 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 ) * progress
         else:
             student_drive_ratio = float(student_drive)
+        pure_student_active = (
+            (dagger_training or student_drive)
+            and schedule_iteration >= pure_student_eval_start_iteration
+        )
+        pure_student_force_mask = (
+            pure_student_mask if pure_student_active else None
+        )
+        # The workflow itself resets all environments before iteration zero,
+        # so an immediately active cohort already has a clean student-only
+        # episode boundary (important when resuming beyond the warmup).
+        if iteration == 0 and pure_student_active:
+            pure_student_ready[pure_student_mask] = True
 
         successful_updates_this_iteration = 0
         sequence_obs_frames = []
@@ -580,40 +625,49 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 student_drive_ratio=student_drive_ratio,
                 drive_scheduler=drive_scheduler,
                 sensor_augmenter=sensor_augmenter,
-                force_student_mask=pure_student_mask,
+                force_student_mask=pure_student_force_mask,
                 collect_only=collect_only_this_step,
             )
-            pure_episode_returns[pure_student_mask] += rollout["rewards"][pure_student_mask]
-            pure_episode_lengths[pure_student_mask] += 1
-            finished = pure_student_mask & dones
-            if finished.any():
-                pure_completed_rewards.extend(
-                    pure_episode_returns[finished].detach().cpu().tolist()
-                )
-                pure_completed_lengths.extend(
-                    pure_episode_lengths[finished].detach().cpu().tolist()
-                )
-                pure_completed_timeouts.extend(
-                    rollout["timeouts"][finished].float().detach().cpu().tolist()
-                )
-                pure_completed_terminations.extend(
-                    (~rollout["timeouts"][finished]).float().detach().cpu().tolist()
-                )
-                # Only an explicit environment success signal counts as a
-                # completion.  Termination/timeout alone is not success.
-                success = rollout.get(
-                    "success", torch.zeros_like(dones, dtype=torch.bool)
-                )
-                pure_completed_successes.extend(
-                    success[finished].float().detach().cpu().tolist()
-                )
-                pure_success_signal_available = (
-                    pure_success_signal_available
-                    or bool(rollout.get("success_signal_seen", False))
-                )
-                pure_episode_count += int(finished.sum().item())
-                pure_episode_returns[finished] = 0.0
-                pure_episode_lengths[finished] = 0
+            if pure_student_active:
+                ready_before_step = pure_student_ready.clone()
+                pure_episode_returns[ready_before_step] += rollout["rewards"][
+                    ready_before_step
+                ]
+                pure_episode_lengths[ready_before_step] += 1
+                finished = ready_before_step & dones
+                if finished.any():
+                    pure_completed_rewards.extend(
+                        pure_episode_returns[finished].detach().cpu().tolist()
+                    )
+                    pure_completed_lengths.extend(
+                        pure_episode_lengths[finished].detach().cpu().tolist()
+                    )
+                    pure_completed_timeouts.extend(
+                        rollout["timeouts"][finished].float().detach().cpu().tolist()
+                    )
+                    pure_completed_terminations.extend(
+                        (~rollout["timeouts"][finished]).float().detach().cpu().tolist()
+                    )
+                    # Only an explicit environment success signal counts as a
+                    # completion. Termination/timeout alone is not success.
+                    success = rollout.get(
+                        "success", torch.zeros_like(dones, dtype=torch.bool)
+                    )
+                    pure_completed_successes.extend(
+                        success[finished].float().detach().cpu().tolist()
+                    )
+                    pure_success_signal_available = (
+                        pure_success_signal_available
+                        or bool(rollout.get("success_signal_seen", False))
+                    )
+                    pure_episode_count += int(finished.sum().item())
+                    pure_episode_returns[finished] = 0.0
+                    pure_episode_lengths[finished] = 0
+                newly_ready = pure_student_mask & dones & ~ready_before_step
+                if newly_ready.any():
+                    pure_student_ready[newly_ready] = True
+                    pure_episode_returns[newly_ready] = 0.0
+                    pure_episode_lengths[newly_ready] = 0
             if sequence_training:
                 cpu_dones = dones.detach().to("cpu")
                 sequence_history_dones.append(cpu_dones)
@@ -634,6 +688,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                     "temporal_loss",
                     "action_bound_loss",
                     "action_slew_loss",
+                    "wall_risk_mean",
+                    "wall_risk_max",
+                    "wall_weight_mean",
+                    "wall_weight_max",
                     "cos_sim",
                     "student_std",
                     "teacher_std",
@@ -717,6 +775,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             mean_temporal = _avg(metric_windows["temporal_loss"])
             mean_action_bound = _avg(metric_windows["action_bound_loss"])
             mean_action_slew = _avg(metric_windows["action_slew_loss"])
+            mean_wall_risk = _avg(metric_windows["wall_risk_mean"])
+            max_wall_risk = max(metric_windows["wall_risk_max"], default=0.0)
+            mean_wall_weight = _avg(metric_windows["wall_weight_mean"])
+            max_wall_weight = max(metric_windows["wall_weight_max"], default=1.0)
             mean_cos = _avg(metric_windows["cos_sim"])
             mean_s_std = _avg(metric_windows["student_std"])
             mean_t_std = _avg(metric_windows["teacher_std"])
@@ -751,6 +813,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
             pure_termination_rate = _avg(pure_completed_terminations)
             pure_timeout_rate = _avg(pure_completed_timeouts)
             pure_completion_rate = _avg(pure_completed_successes)
+            pure_ready_envs = int(pure_student_ready.sum().item())
             # angle_deg: 学生/教师 latent 的夹角（度）。两侧均 L2-normed，
             # 故 mse ≡ 2(1-cos)，真正可读指标是角度，越小越贴合。
             angle_deg = math.degrees(math.acos(max(-1.0, min(1.0, mean_cos))))
@@ -763,11 +826,14 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 f"l2={mean_l2:.4f}  "
                 f"temporal={mean_temporal:.5f}  "
                 f"action_bound={mean_action_bound:.5f} action_slew={mean_action_slew:.5f}  "
+                f"wall_risk={mean_wall_risk:.3f}/{max_wall_risk:.3f} "
+                f"wall_weight={mean_wall_weight:.3f}/{max_wall_weight:.3f}  "
                 f"s_lat_bstd={mean_s_std:.4f}  t_lat_bstd={mean_t_std:.4f}  "
                 f"grad={mean_grad:.3f}  lr={cur_lr:.2e}  "
                 f"update_ok={mean_update_applied:.3f} "
                 f"nonfinite_skip={mean_nonfinite_skip:.3f}  "
                 f"student_drive_ratio={mean_drive_ratio:.3f}  "
+                f"pure_ready={pure_ready_envs}/{pure_student_eval_envs} "
                 f"pure_completion={pure_completion_rate:.3f} "
                 f"pure_success_signal={int(pure_success_signal_available)} "
                 f"depth_invalid={mean_depth_invalid:.3f} "
@@ -798,6 +864,10 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_temporal_loss": mean_temporal,
                                 "lbc_action_bound_loss": mean_action_bound,
                                 "lbc_action_slew_loss": mean_action_slew,
+                                "lbc_wall_risk_mean": mean_wall_risk,
+                                "lbc_wall_risk_max": max_wall_risk,
+                                "lbc_wall_weight_mean": mean_wall_weight,
+                                "lbc_wall_weight_max": max_wall_weight,
                                 "lbc_student_std": mean_s_std,
                                 "lbc_teacher_std": mean_t_std,
                                 "lbc_grad_norm": mean_grad,
@@ -831,7 +901,17 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                                 "lbc_pure_student_success_signal": float(pure_success_signal_available),
                                 "lbc_pure_student_success_count": float(sum(pure_completed_successes)),
                                 "lbc_pure_student_episode_count": pure_episode_count,
-                                "lbc_pure_student_eval_envs": pure_student_eval_envs,
+                                "lbc_pure_student_eval_envs": (
+                                    pure_student_eval_envs
+                                    if pure_student_active
+                                    else 0
+                                ),
+                                "lbc_pure_student_eval_active": float(
+                                    pure_student_active
+                                ),
+                                "lbc_pure_student_ready_envs": int(
+                                    pure_ready_envs
+                                ),
                             }
                         }
                     )

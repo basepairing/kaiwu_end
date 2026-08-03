@@ -1,11 +1,19 @@
 import math
 import pathlib
+import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 import torch
 
-from agent_ppo.conf.conf import Config, TrackLBCLocoConfig
+from agent_ppo.conf.conf import (
+    Config,
+    TrackLBCLocoConfig,
+    TrackNavConfig,
+    _configure_eval_depth_camera_override,
+    _persist_eval_depth_camera_override,
+)
 from agent_ppo.feature.lbc_command_adapter import (
     GoalCommandAdapter,
     episode_reset_mask_from_proprio,
@@ -50,6 +58,18 @@ class _TinyStage:
     depth_channels = 1
 
 
+class _CapturingLogger:
+    def __init__(self):
+        self.infos = []
+        self.warnings = []
+
+    def info(self, message):
+        self.infos.append(str(message))
+
+    def warning(self, message):
+        self.warnings.append(str(message))
+
+
 class LBCContractTests(unittest.TestCase):
     def setUp(self):
         with TRACK_LBC_TOML.open("rb") as stream:
@@ -59,11 +79,11 @@ class LBCContractTests(unittest.TestCase):
         self.assertIs(Config.CURRENT, TrackLBCLocoConfig)
         self.assertEqual(
             self.conf["camera"]["depth_camera"]["offset_pos"],
-            [0.380194, 0.021823, 0.037754],
+            [0.377246, 0.025511, 0.022645],
         )
         self.assertEqual(
             self.conf["camera"]["depth_camera"]["offset_rot"],
-            [0.941876, 0.027666, 0.327860, -0.067912],
+            [0.944077, 0.026107, 0.321230, -0.069630],
         )
         self.assertTrue(self.conf["track_lbc_loco"]["sequence_training"])
         self.assertTrue(self.conf["track_lbc_loco"]["dagger_training"])
@@ -72,6 +92,31 @@ class LBCContractTests(unittest.TestCase):
         )
         self.assertEqual(
             self.conf["track_lbc_loco"]["online_update_interval"], 1
+        )
+        self.assertEqual(
+            self.conf["track_lbc_loco"]["sequence_replay_envs"], 8
+        )
+        self.assertEqual(
+            self.conf["track_lbc_loco"]["sequence_burn_in_steps"], 16
+        )
+        self.assertEqual(
+            self.conf["track_lbc_loco"]["sequence_train_steps"], 32
+        )
+        self.assertEqual(
+            self.conf["track_lbc_loco"]["rebuild_context_steps"], 32
+        )
+        self.assertEqual(
+            self.conf["track_lbc_loco"]["dagger_end_ratio"], 1.0
+        )
+        self.assertEqual(
+            self.conf["track_lbc_loco"]["pure_student_eval_start_iteration"],
+            self.conf["track_lbc_loco"]["dagger_warmup_iterations"],
+        )
+        self.assertEqual(
+            self.conf["track_lbc_loco"]["pure_student_eval_envs"], 16
+        )
+        self.assertEqual(
+            self.conf["track_lbc_loco"]["wall_sample_weight"], 2.0
         )
         self.assertGreater(
             self.conf["track_lbc_loco"]["lr_schedule_iterations"],
@@ -90,6 +135,88 @@ class LBCContractTests(unittest.TestCase):
             self.conf["lbc_real_sensor_augmentation"]["uwb_command"]["max_wz"],
             self.conf["commands"]["limit"]["ang_vel_z"][1],
         )
+
+    def test_lbc_eval_camera_override_is_persisted_for_env_workers(self):
+        logger = _CapturingLogger()
+        usr_conf = {
+            "env": {"num_envs": 16},
+            "env_conf": {"task_name": "Unitree-Go2-Velocity"},
+            "terrain": {"mode": "standard"},
+            "camera": {
+                "depth_camera": {
+                    "offset_pos": [9.0, 9.0, 9.0],
+                    "offset_rot": [1.0, 0.0, 0.0, 0.0],
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            conf_path = pathlib.Path(temp_dir) / "eval_env_conf.toml"
+            conf_path.write_text("[env]\nnum_envs = 1\n", encoding="utf-8")
+            applied = _configure_eval_depth_camera_override(
+                usr_conf,
+                conf_path,
+                is_eval=True,
+                stage=TrackLBCLocoConfig,
+                logger=logger,
+            )
+            with conf_path.open("rb") as stream:
+                persisted = tomllib.load(stream)
+
+        expected_camera = {
+            "offset_pos": [0.377246, 0.025511, 0.022645],
+            "offset_rot": [0.944077, 0.026107, 0.321230, -0.069630],
+            "convention": "world",
+        }
+        self.assertTrue(applied)
+        self.assertEqual(
+            usr_conf["env_conf"]["task_name"],
+            "Unitree-Go2-Velocity-Camera",
+        )
+        self.assertEqual(usr_conf["terrain"]["mode"], "track")
+        self.assertEqual(usr_conf["camera"]["depth_camera"], expected_camera)
+        self.assertEqual(persisted["camera"]["depth_camera"], expected_camera)
+        self.assertTrue(any("Persisted" in message for message in logger.infos))
+
+    def test_camera_override_is_not_applied_outside_lbc_eval(self):
+        cases = ((False, TrackLBCLocoConfig), (True, TrackNavConfig))
+        for is_eval, stage in cases:
+            with self.subTest(is_eval=is_eval, stage=stage.name):
+                usr_conf = {
+                    "env_conf": {"task_name": "Unitree-Go2-Velocity"},
+                    "terrain": {"mode": "standard"},
+                }
+                original = {
+                    "env_conf": dict(usr_conf["env_conf"]),
+                    "terrain": dict(usr_conf["terrain"]),
+                }
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    conf_path = pathlib.Path(temp_dir) / "eval_env_conf.toml"
+                    conf_path.write_text("sentinel = true\n", encoding="utf-8")
+                    applied = _configure_eval_depth_camera_override(
+                        usr_conf,
+                        conf_path,
+                        is_eval=is_eval,
+                        stage=stage,
+                    )
+                    persisted_text = conf_path.read_text(encoding="utf-8")
+                self.assertFalse(applied)
+                self.assertEqual(usr_conf, original)
+                self.assertEqual(persisted_text, "sentinel = true\n")
+
+    def test_persist_camera_override_warns_when_toml_dump_is_unavailable(self):
+        logger = _CapturingLogger()
+        usr_conf = {"camera": {"depth_camera": {"convention": "world"}}}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            conf_path = pathlib.Path(temp_dir) / "eval_env_conf.toml"
+            conf_path.write_text("sentinel = true\n", encoding="utf-8")
+            with mock.patch("agent_ppo.conf.conf.toml", new=object()):
+                persisted = _persist_eval_depth_camera_override(
+                    conf_path, usr_conf, logger
+                )
+            persisted_text = conf_path.read_text(encoding="utf-8")
+        self.assertFalse(persisted)
+        self.assertEqual(persisted_text, "sentinel = true\n")
+        self.assertTrue(any("dump unavailable" in msg for msg in logger.warnings))
 
     def test_scored_terrain_levels_are_present_and_normalized(self):
         mix = self.conf["terrain"]["level_mix"]

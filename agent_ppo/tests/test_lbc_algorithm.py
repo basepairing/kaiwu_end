@@ -130,6 +130,35 @@ def _observations(batch=2, steps=None):
     return obs
 
 
+def _make_wall_algorithm(seed=3):
+    torch.manual_seed(seed)
+    vision = _DummyVision()
+    teacher = _Teacher(scan_dim=256)
+    actor = nn.Sequential(nn.Linear(3 + 3 + 1, 2))
+    return AlgorithmLBC(
+        vision_encoder=vision,
+        teacher_encoder=teacher,
+        teacher_actor=actor,
+        device="cpu",
+        learning_rate=1.0e-3,
+        latent_dim=3,
+        max_grad_norm=1.0,
+        proprio_dim=3,
+        scan_dim=256,
+        goal_dim=1,
+        depth_shape=(2, 2, 1),
+    )
+
+
+def _wall_observations(batch=2, steps=None):
+    obs_dim = 3 + 256 + 1 + 4
+    shape = (batch, obs_dim) if steps is None else (batch, steps, obs_dim)
+    obs = torch.randn(*shape)
+    obs[..., 3 : 3 + 256] = 0.0
+    obs[..., -4:] = torch.sigmoid(obs[..., -4:])
+    return obs
+
+
 def _loss_dict(loss):
     zero = loss.detach().new_zeros(())
     latent = loss.detach().new_tensor([[1.0, 0.0, 0.0]])
@@ -185,6 +214,75 @@ class _FakeEnv:
 
 
 class AlgorithmLBCTests(unittest.TestCase):
+    def test_wall_corner_has_larger_bounded_weight_than_open_and_one_side(self):
+        algorithm = _make_wall_algorithm()
+        algorithm.configure_distillation_losses(
+            wall_sample_weight=2.0,
+            wall_obstacle_threshold=-0.30,
+            wall_temperature=0.12,
+        )
+        scans = torch.zeros(3, 256)
+        grids = scans.reshape(3, 16, 16)
+        grids[1, 3:8, 0:6] = -1.0
+        grids[2, 3:14, 0:6] = -1.0
+
+        weights, risks = algorithm._wall_sample_weights(scans)
+
+        self.assertEqual(weights[0].item(), 1.0)
+        self.assertGreater(weights[1].item(), weights[0].item())
+        self.assertGreater(weights[2].item(), weights[1].item())
+        self.assertGreater(risks[2].item(), risks[1].item())
+        self.assertLessEqual(weights.max().item(), 3.0)
+
+    def test_wall_weighted_step_and_sequence_losses_are_finite_and_trainable(self):
+        algorithm = _make_wall_algorithm()
+        algorithm.configure_distillation_losses(
+            action_weight=1.0,
+            cosine_weight=0.1,
+            temporal_weight=0.1,
+            action_slew_weight=0.1,
+            latent_smooth_l1_beta=1.0,
+            wall_sample_weight=2.0,
+            wall_obstacle_threshold=-0.30,
+            wall_temperature=0.12,
+        )
+        obs = _wall_observations(batch=2)
+        wall_scan = torch.zeros(16, 16)
+        wall_scan[3:14, 0:6] = -1.0
+        obs[1, 3 : 3 + 256] = wall_scan.reshape(-1)
+        step_loss = algorithm.compute_latent_loss(obs)
+        self.assertTrue(torch.isfinite(step_loss["loss"]))
+        self.assertGreater(step_loss["wall_weight_max"].item(), 1.0)
+        step_loss["loss"].backward()
+        step_grads = [
+            parameter.grad
+            for parameter in algorithm.vision_encoder.parameters()
+            if parameter.grad is not None
+        ]
+        self.assertTrue(step_grads)
+        self.assertTrue(all(torch.isfinite(grad).all() for grad in step_grads))
+        self.assertGreater(sum(grad.abs().sum().item() for grad in step_grads), 0.0)
+
+        algorithm.optimizer.zero_grad(set_to_none=True)
+        sequence = _wall_observations(batch=2, steps=3)
+        sequence[1, :, 3 : 3 + 256] = wall_scan.reshape(1, -1)
+        sequence_loss = algorithm.compute_sequence_loss(
+            sequence, torch.zeros(2, 3, dtype=torch.bool)
+        )
+        self.assertTrue(torch.isfinite(sequence_loss["loss"]))
+        self.assertGreater(sequence_loss["wall_risk_max"].item(), 0.0)
+        sequence_loss["loss"].backward()
+        sequence_grads = [
+            parameter.grad
+            for parameter in algorithm.vision_encoder.parameters()
+            if parameter.grad is not None
+        ]
+        self.assertTrue(sequence_grads)
+        self.assertTrue(all(torch.isfinite(grad).all() for grad in sequence_grads))
+        self.assertGreater(
+            sum(grad.abs().sum().item() for grad in sequence_grads), 0.0
+        )
+
     def test_student_input_dropout_masks_only_encoder_copy(self):
         algorithm = _make_algorithm()
         algorithm.proprio_dim = 45
@@ -222,6 +320,20 @@ class AlgorithmLBCTests(unittest.TestCase):
         teacher = torch.zeros_like(student)
         self.assertAlmostEqual(
             algorithm._weighted_action_mse(student, teacher).item(), 4.6, places=6
+        )
+
+    def test_wall_and_hard_action_weights_do_not_multiply(self):
+        algorithm = _make_algorithm()
+        algorithm.hard_sample_weight = 1.5
+        student = torch.tensor([[0.0], [1.0], [2.0], [3.0]])
+        teacher = torch.zeros_like(student)
+        wall_weights = torch.tensor([1.0, 1.0, 1.0, 3.0])
+        self.assertAlmostEqual(
+            algorithm._weighted_action_mse(
+                student, teacher, sample_weights=wall_weights
+            ).item(),
+            32.0 / 6.0,
+            places=6,
         )
 
     def test_teacher_aware_bound_is_zero_for_exact_imitation(self):

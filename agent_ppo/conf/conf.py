@@ -37,6 +37,13 @@ def _load_toml(conf_file):
 # 有效任务类型（Isaac Lab 原生配置格式）
 _VALID_TASKS = {"standard", "track"}
 
+_LBC_EVAL_CAMERA_TASK = "Unitree-Go2-Velocity-Camera"
+_LBC_EVAL_DEPTH_CAMERA = {
+    "offset_pos": [0.377246, 0.025511, 0.022645],
+    "offset_rot": [0.944077, 0.026107, 0.321230, -0.069630],
+    "convention": "world",
+}
+
 
 class StageConfig:
     """
@@ -334,17 +341,13 @@ class Config:
             logger.error(error_msg)
             raise Exception(error_msg)
 
-        # Do not rewrite the platform evaluation camera pose here. The external
-        # evaluation workflow owns that environment configuration. Track-LBC
-        # training uses the same nominal calibration in its own TOML.
-        task_name = usr_conf.get("env_conf", {}).get("task_name", "")
-        if "Camera" in task_name:
-            depth_camera = usr_conf.get("camera", {}).get("depth_camera", {})
-            logger.info(
-                "[camera] Use environment-provided depth camera calibration: "
-                f"pos={depth_camera.get('offset_pos')}, "
-                f"rot(wxyz)={depth_camera.get('offset_rot')}"
-            )
+        _configure_eval_depth_camera_override(
+            usr_conf,
+            usr_conf_file,
+            is_eval=is_eval,
+            stage=stage,
+            logger=logger,
+        )
 
         # train_test 显存不足，将 num_envs 降为 1
         # reduce num_envs to 1 for train_test due to GPU memory
@@ -363,6 +366,90 @@ class Config:
         logger.info(f"Stage: {stage.name}, task_type: {task_type}, model: {stage.model_class}")
 
         return usr_conf, usr_conf_file, is_eval, stage
+
+
+def _apply_eval_depth_camera_override(usr_conf, logger=None, stage=None):
+    """Apply the calibrated LBC camera contract to an evaluation config.
+
+    This mutates only the in-memory evaluation dictionary. The caller is
+    responsible for ensuring that the active stage is LBC and for persisting
+    the result when environment workers load the TOML independently.
+    """
+    if not isinstance(usr_conf, dict):
+        return False
+
+    active_stage = Config.CURRENT if stage is None else stage
+    usr_conf.setdefault("env_conf", {})["task_name"] = _LBC_EVAL_CAMERA_TASK
+    if getattr(active_stage, "task_type", "standard") == "track":
+        usr_conf.setdefault("terrain", {})["mode"] = "track"
+    usr_conf.setdefault("camera", {})["depth_camera"] = {
+        key: list(value) if isinstance(value, list) else value
+        for key, value in _LBC_EVAL_DEPTH_CAMERA.items()
+    }
+
+    if logger is not None:
+        logger.info(
+            "[eval] Applied calibrated LBC depth camera override: "
+            f"task_name={_LBC_EVAL_CAMERA_TASK}, "
+            f"terrain.mode={usr_conf.get('terrain', {}).get('mode', 'standard')}, "
+            f"offset_pos={_LBC_EVAL_DEPTH_CAMERA['offset_pos']}, "
+            f"offset_rot={_LBC_EVAL_DEPTH_CAMERA['offset_rot']}, "
+            "convention=world"
+        )
+    return True
+
+
+def _persist_eval_depth_camera_override(conf_file, usr_conf, logger=None):
+    """Persist the LBC camera override for independently started env workers."""
+    if not isinstance(conf_file, (str, os.PathLike)):
+        return False
+    conf_path = os.fspath(conf_file)
+    if os.path.basename(conf_path) != "eval_env_conf.toml":
+        return False
+    if not isinstance(usr_conf, dict):
+        return False
+
+    dump = getattr(toml, "dump", None)
+    if not callable(dump):
+        if logger is not None:
+            logger.warning(
+                "[eval] TOML dump unavailable; the LBC camera override was "
+                "applied in memory but could not be persisted for env workers"
+            )
+        return False
+
+    temp_path = f"{conf_path}.tmp-{os.getpid()}"
+    try:
+        with open(temp_path, "w", encoding="utf-8") as file:
+            dump(usr_conf, file)
+        os.replace(temp_path, conf_path)
+        if logger is not None:
+            logger.info(f"[eval] Persisted LBC camera override to {conf_path}")
+        return True
+    except Exception as exc:
+        if logger is not None:
+            logger.warning(
+                f"[eval] Failed to persist LBC camera override to {conf_path}: {exc}"
+            )
+        return False
+    finally:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+def _configure_eval_depth_camera_override(
+    usr_conf, conf_file, *, is_eval, stage, logger=None
+):
+    """Apply and persist the override only for the active LBC eval stage."""
+    if not is_eval or getattr(stage, "algorithm", "ppo") != "lbc_loco":
+        return False
+    if not _apply_eval_depth_camera_override(usr_conf, logger, stage=stage):
+        return False
+    _persist_eval_depth_camera_override(conf_file, usr_conf, logger)
+    return True
 
 
 def _infer_stage_from_task_name(usr_conf, logger):
