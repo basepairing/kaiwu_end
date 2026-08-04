@@ -1141,6 +1141,56 @@ class RewardProcess(RewardProcessBase):
             return torch.zeros(sector.shape[0], device=sector.device)
         return torch.sigmoid((obstacle_threshold - sector) / max(temperature, 1e-6)).mean(dim=(1, 2))
 
+    def _topk_wall_score_from_sector(
+        self,
+        sector: torch.Tensor,
+        obstacle_threshold: float = -0.35,
+        temperature: float = 0.18,
+        topk_cells: int = 3,
+    ):
+        """Keep thin wall/corner cells from disappearing in a full mean."""
+        if sector.shape[1] == 0 or sector.shape[2] == 0:
+            return torch.zeros(sector.shape[0], device=sector.device)
+        probability = torch.sigmoid(
+            (float(obstacle_threshold) - sector) / max(float(temperature), 1.0e-6)
+        ).flatten(1)
+        k = max(1, min(int(topk_cells), int(probability.shape[1])))
+        return torch.topk(probability, k=k, dim=1).values.mean(dim=1)
+
+    def _maze_safety_gate(
+        self,
+        grid: torch.Tensor,
+        goal_dist_gate: float = 20.0,
+        obstacle_threshold: float = -0.30,
+        temperature: float = 0.18,
+        front_cols: int = 10,
+        phase_gate_floor: float = 0.35,
+        stair_suppression: float = 0.98,
+    ):
+        """Gate collision/contact shaping to the final maze, not stairs."""
+        visual_gate = self._maze_context_gate(
+            grid,
+            goal_dist_gate=goal_dist_gate,
+            require_goal_phase=True,
+            obstacle_threshold=obstacle_threshold,
+            temperature=temperature,
+            front_cols=front_cols,
+        )
+        phase_gate = torch.zeros(self.env.num_envs, device=self.env.device)
+        if hasattr(self.env, "goal_positions") and self.env.goal_positions is not None:
+            _, distance = self._goal_delta_body()
+            phase_gate = (distance < float(goal_dist_gate)).float()
+        stair_gate = torch.clamp(self._stair_context_gate(), 0.0, 1.0)
+        maze_gate = torch.maximum(
+            visual_gate,
+            float(phase_gate_floor) * phase_gate,
+        )
+        return torch.clamp(
+            maze_gate * (1.0 - float(stair_suppression) * stair_gate),
+            0.0,
+            1.0,
+        )
+
     def _maze_context_gate(
         self,
         grid: torch.Tensor,
@@ -1811,11 +1861,14 @@ class RewardProcess(RewardProcessBase):
         body_y_end: int = 13,
         wall_score_threshold: float = 0.55,
         temperature: float = 0.18,
+        topk_cells: int = 3,
         touch_penalty: float = 0.12,
         slow_speed: float = 0.15,
         impact_speed: float = 0.55,
         impact_penalty: float = 1.60,
         maze_goal_dist_gate: float = 14.0,
+        phase_gate_floor: float = 0.35,
+        stair_suppression: float = 0.98,
         maze_gate_obstacle_threshold: float = -0.30,
     ):
         """Speed-scaled wall penalty: touching slowly is cheap, ramming is expensive."""
@@ -1823,8 +1876,14 @@ class RewardProcess(RewardProcessBase):
         grid = self._height_grid()
         if grid is None:
             return torch.zeros(self.env.num_envs, device=self.env.device)
-        sector = grid[:, body_y_start:body_y_end, :front_cols]
-        wall_score = self._wall_score_from_sector(sector, obstacle_threshold, temperature)
+        cols = max(1, min(int(front_cols), int(grid.shape[2])))
+        sector = grid[:, body_y_start:body_y_end, :cols]
+        wall_score = self._topk_wall_score_from_sector(
+            sector,
+            obstacle_threshold=obstacle_threshold,
+            temperature=temperature,
+            topk_cells=topk_cells,
+        )
         forward_speed = torch.clamp(robot.data.root_lin_vel_b[:, 0], min=0.0)
         wall_intensity = torch.clamp(
             (wall_score - wall_score_threshold) / max(1.0 - wall_score_threshold, 1e-6),
@@ -1837,14 +1896,39 @@ class RewardProcess(RewardProcessBase):
             max=1.0,
         )
         penalty = touch_penalty + (impact_penalty - touch_penalty) * torch.square(speed_ratio)
-        gate = self._maze_context_gate(
+        gate = self._maze_safety_gate(
             grid,
             goal_dist_gate=maze_goal_dist_gate,
-            require_goal_phase=False,
             obstacle_threshold=maze_gate_obstacle_threshold,
             temperature=temperature,
+            front_cols=max(cols, 10),
+            phase_gate_floor=phase_gate_floor,
+            stair_suppression=stair_suppression,
         )
         return wall_intensity * penalty * gate
+
+    def _reward_maze_body_contact(
+        self,
+        threshold: float = 1.0,
+        maze_goal_dist_gate: float = 20.0,
+        phase_gate_floor: float = 1.0,
+        stair_suppression: float = 0.98,
+    ):
+        """Extra penalty for non-foot contact inside the final maze."""
+        try:
+            contact = super()._reward_undesired_contacts(threshold=threshold)
+        except Exception:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros_like(contact)
+        gate = self._maze_safety_gate(
+            grid,
+            goal_dist_gate=maze_goal_dist_gate,
+            phase_gate_floor=phase_gate_floor,
+            stair_suppression=stair_suppression,
+        )
+        return contact * gate
 
     def _reward_wall_stall_penalty(
         self,
@@ -1854,9 +1938,12 @@ class RewardProcess(RewardProcessBase):
         body_y_end: int = 13,
         wall_score_threshold: float = 0.38,
         temperature: float = 0.18,
+        topk_cells: int = 6,
         still_speed: float = 0.12,
         goal_dist_threshold: float = 0.8,
         maze_goal_dist_gate: float = 14.0,
+        phase_gate_floor: float = 0.35,
+        stair_suppression: float = 0.98,
         maze_gate_obstacle_threshold: float = -0.30,
     ):
         """Penalty for waiting near a clear front wall or pillar.
@@ -1872,7 +1959,12 @@ class RewardProcess(RewardProcessBase):
 
         front_cols = max(1, min(int(front_cols), grid.shape[2]))
         sector = grid[:, body_y_start:body_y_end, :front_cols]
-        wall_score = self._wall_score_from_sector(sector, obstacle_threshold, temperature)
+        wall_score = self._topk_wall_score_from_sector(
+            sector,
+            obstacle_threshold=obstacle_threshold,
+            temperature=temperature,
+            topk_cells=topk_cells,
+        )
         wall_intensity = torch.clamp(
             (wall_score - wall_score_threshold) / max(1.0 - wall_score_threshold, 1e-6),
             min=0.0,
@@ -1882,12 +1974,14 @@ class RewardProcess(RewardProcessBase):
         body_speed = torch.linalg.norm(robot.data.root_lin_vel_b[:, :2], dim=1)
         _, goal_dist = self._goal_delta_body()
         stall_gate = (body_speed < still_speed).float() * (goal_dist > goal_dist_threshold).float()
-        maze_gate = self._maze_context_gate(
+        maze_gate = self._maze_safety_gate(
             grid,
             goal_dist_gate=maze_goal_dist_gate,
-            require_goal_phase=False,
             obstacle_threshold=maze_gate_obstacle_threshold,
             temperature=temperature,
+            front_cols=max(front_cols, 10),
+            phase_gate_floor=phase_gate_floor,
+            stair_suppression=stair_suppression,
         )
         return wall_intensity * stall_gate * maze_gate
 
@@ -1899,10 +1993,14 @@ class RewardProcess(RewardProcessBase):
         body_y_end: int = 13,
         wall_score_threshold: float = 0.24,
         temperature: float = 0.18,
+        topk_cells: int = 6,
         min_command: float = 0.10,
         slow_speed: float = 0.16,
         min_progress: float = 0.002,
         context_threshold: float = 0.05,
+        maze_goal_dist_gate: float = 20.0,
+        phase_gate_floor: float = 0.35,
+        stair_suppression: float = 0.98,
         maze_gate_obstacle_threshold: float = -0.30,
     ):
         """Detect persistent wall pushing without treating stairs as walls."""
@@ -1951,7 +2049,12 @@ class RewardProcess(RewardProcessBase):
         robot = self._get_robot_asset()
         cols = max(1, min(int(front_cols), grid.shape[2]))
         sector = grid[:, body_y_start:body_y_end, :cols]
-        wall_score = self._wall_score_from_sector(sector, obstacle_threshold, temperature)
+        wall_score = self._topk_wall_score_from_sector(
+            sector,
+            obstacle_threshold=obstacle_threshold,
+            temperature=temperature,
+            topk_cells=topk_cells,
+        )
         wall_intensity = torch.clamp(
             (wall_score - float(wall_score_threshold)) / max(1.0 - float(wall_score_threshold), 1.0e-6),
             0.0,
@@ -1977,12 +2080,14 @@ class RewardProcess(RewardProcessBase):
         # Use the same wall-shape classifier as the proximity brake.  The old
         # ``1 - stair_gate`` path could classify a wall as a stair and suppress
         # the counter forever, which made all persistent-block rewards zero.
-        wall_context = self._maze_context_gate(
+        wall_context = self._maze_safety_gate(
             grid,
-            require_goal_phase=False,
+            goal_dist_gate=maze_goal_dist_gate,
             obstacle_threshold=float(maze_gate_obstacle_threshold),
             temperature=float(temperature),
             front_cols=max(int(front_cols), 10),
+            phase_gate_floor=phase_gate_floor,
+            stair_suppression=stair_suppression,
         )
         active = (
             (command[:, 0] > float(min_command))

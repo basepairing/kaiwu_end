@@ -86,12 +86,12 @@ pos = [0.0, 0.0, 0.35] # 初始机身位置；z=0.35 米，避免出生太低或
 resampling_time = [2.5, 4.0] # 官方命令重采样间隔；这里每 2.5-4.0 秒换一次。
 
 [commands.limit] # 官方速度命令限制。
-lin_vel_x = [0.0, 0.55] # 覆盖真机平地 0.5m/s，避免阶段命令落在官方限制之外。
+lin_vel_x = [0.0, 0.65] # 只给仿真开阔段留少量提速空间；真机限速仍由部署层独立控制。
 lin_vel_y = [-0.3, 0.3] # y 横向速度命令限制；保留官方范围。
 ang_vel_z = [-0.4, 0.4] # 与真机 UWB 控制器的 yaw 命令上限一致。
 
 [commands.ranges] # 实际训练采样的命令范围。
-lin_vel_x = [0.35, 0.55] # 平地覆盖 0.5m/s，并保留低速恢复样本。
+lin_vel_x = [0.35, 0.60] # 平地最高提高到0.60m/s，同时保留低速恢复样本。
 lin_vel_y = [0.0, 0.0] # 固定不发横移命令，避免学螃蟹步。
 ang_vel_yaw = [-0.45, 0.45] # 覆盖真机 UWB 转向带宽，避免策略只见过零 yaw 命令。
 
@@ -100,7 +100,7 @@ enabled = false # 关闭手写导航器；当前要求纯 RL 学 Track。
 
 [rl_navigation] # PPO workflow 里的阶段速度锚点配置。
 phase_command_enabled = true # 开启阶段速度锚点，会覆盖 obs/command 里的前进速度锚点。
-pre_maze_lin_vel_x = [0.45, 0.55] # 平地围绕 0.50m/s 训练，避免真机磨蹭和部署速度分布外推。
+pre_maze_lin_vel_x = [0.50, 0.60] # 只提高开阔平地；坡楼梯仍走各自低速范围。
 slope_lin_vel_x = [0.24, 0.34] # 坡面主动慢行，给抬腿和坡底姿态恢复留出时间。
 stairs_lin_vel_x = [0.23, 0.33] # 高台阶需要最低上阶动量；仍明显慢于平地，兼顾下阶稳定。
 stair_adaptive_speed_enabled = true # 不依赖仿真难度标签，按实时几何风险连续调速。
@@ -113,7 +113,7 @@ stair_adaptive_down_speed_min = 0.14 # 陡台阶下行最低速度。
 stair_adaptive_unknown_speed_min = 0.25 # 方向暂不明确时保守但不原地磨蹭。
 stair_adaptive_unknown_speed_max = 0.34
 stair_adaptive_speed_alpha = 0.18 # 低通滤波，抑制深度噪声造成的命令摆动。
-maze_lin_vel_x = [0.12, 0.22] # 迷宫近障碍区域进一步降速。
+maze_lin_vel_x = [0.16, 0.28] # 迷宫适度提速；近墙由碰撞/净空奖励强制减速和脱困。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
 goal_command_enabled = true # 用 Track 三维目标生成与真机 UWB 同语义的平滑速度/yaw 训练锚点。
@@ -138,7 +138,7 @@ terrain_stair_delta_threshold = 0.10 # 楼梯高度变化最小阈值。
 terrain_stair_second_diff_threshold = 0.055 # 楼梯二阶高度差阈值；用于识别一阶一阶的台阶。
 terrain_slope_sign_consistency_threshold = 0.55 # 坡面高度变化方向一致性阈值；越高越像连续坡。
 eval_command_override = true # 评估时也强制使用稳定速度命令，避免被平台随机命令干扰。
-eval_command = [0.5, 0.0, 0.0] # 平地评估对齐真机期望速度，地形门控会在坡面和楼梯主动降速。
+eval_command = [0.58, 0.0, 0.0] # 仿真评估略提平地速度；不影响真机部署限速。
 
 # -----------------------------------------------------------------------------
 # Locomotion preservation
@@ -551,37 +551,51 @@ temperature = 0.18 # 门控软化温度；越小越接近硬判断。
 front_cols = 12 # 观察前方 12 列高度扫描。
 
 [rewards.wall_collision] # 撞墙惩罚。
-weight = -3.0 # 保留防撞，但降低固定扫描几何对未知地形的过拟合。
+weight = -4.0 # 图表中旧项恒为0；改用Top-K后提高迷宫近碰撞代价。
 [rewards.wall_collision.params] # 撞墙惩罚参数。
 obstacle_threshold = -0.35 # 适配 height-scan 量程，普通墙体也能触发。
 front_cols = 4 # 只看最前方 4 列判断即将撞墙。
 body_y_start = 3 # 横向检测区域起始。
 body_y_end = 13 # 横向检测区域结束。
-wall_score_threshold = 0.25 # 普通连续墙面也能进入碰撞风险区。
+wall_score_threshold = 0.18 # 单列墙角也能越过开阔地噪声基线。
 temperature = 0.18 # 墙体判断软化温度。
-touch_penalty = 0.12 # 轻微接触惩罚比例。
-slow_speed = 0.15 # 低于此速度认为是慢速贴墙。
-impact_speed = 0.55 # 高于此速度撞墙视为冲击。
-impact_penalty = 1.60 # 高速撞墙额外惩罚倍率。
+topk_cells = 3 # 单列门框也能触发，不再被其余开阔格稀释。
+touch_penalty = 0.20 # 慢速蹭墙也有明确代价。
+slow_speed = 0.10 # 超过0.10m/s后碰墙代价开始随速度增加。
+impact_speed = 0.50 # 0.5m/s附近视为高速冲击。
+impact_penalty = 1.80 # 高速撞墙额外惩罚倍率。
 maze_goal_dist_gate = 20.0 # 只在接近迷宫/终点区域启用墙相关逻辑。
+phase_gate_floor = 0.35 # 薄门框未通过连续墙分类时仍保留信号。
+stair_suppression = 0.98 # 楼梯接触不按迷宫撞墙处理。
 maze_gate_obstacle_threshold = -0.30 # 单侧连续墙或正面阻挡均可触发。
 
+[rewards.maze_body_contact] # 最终迷宫中的真实非足端接触惩罚。
+weight = -1.50
+[rewards.maze_body_contact.params]
+threshold = 1.0
+maze_goal_dist_gate = 20.0
+phase_gate_floor = 1.0
+stair_suppression = 0.98
+
 [rewards.wall_stall_penalty] # 贴墙卡住惩罚。
-weight = -0.50 # 只作迷宫辅助。
+weight = -1.00 # 卡墙图此前几乎为0，修复Top-K检测后加强停滞代价。
 [rewards.wall_stall_penalty.params] # 卡墙惩罚参数。
 obstacle_threshold = -0.25 # 卡墙检测更早触发，避免持续顶墙。
 front_cols = 7 # 看前方 7 列判断是否被墙挡住。
 body_y_start = 3 # 横向检测区域起始。
 body_y_end = 13 # 横向检测区域结束。
-wall_score_threshold = 0.25 # 墙体分数超过 0.25 认为前方受阻。
+wall_score_threshold = 0.18 # 提前识别薄墙和柱角。
 temperature = 0.18 # 墙体判断软化温度。
+topk_cells = 6
 still_speed = 0.12 # 实际速度低于 0.12 认为卡住。
 goal_dist_threshold = 0.8 # 离目标 0.8m 内不强扣，避免终点附近误伤。
 maze_goal_dist_gate = 20.0 # 只在迷宫/终点附近启用。
+phase_gate_floor = 0.35
+stair_suppression = 0.98
 maze_gate_obstacle_threshold = -0.30 # 与单侧墙门控保持一致。
 
 [rewards.persistent_wall_push]
-weight = -7.5
+weight = -6.0
 [rewards.persistent_wall_push.params]
 obstacle_threshold = -0.30
 front_cols = 7
@@ -589,11 +603,15 @@ body_y_start = 3
 body_y_end = 13
 wall_score_threshold = 0.24
 temperature = 0.18
+topk_cells = 6
 min_command = 0.10
 slow_speed = 0.24
 min_progress = 0.002
-context_threshold = 0.05
+context_threshold = 0.03
 maze_gate_obstacle_threshold = -0.30
+maze_goal_dist_gate = 20.0
+phase_gate_floor = 0.35
+stair_suppression = 0.98
 grace_steps = 8
 ramp_steps = 40
 penalty_floor = 0.25
@@ -675,7 +693,7 @@ maze_gate_obstacle_threshold = -0.30
 # 不拼接到观测，因此不会改变Teacher/LBC/ONNX输入契约。
 # 楼梯门控会将该项压到接近零，因此不会牺牲跨阶速度或把台阶误当成墙。
 [rewards.body_wall_clearance]
-weight = -1.20
+weight = -1.80
 [rewards.body_wall_clearance.params]
 obstacle_threshold = -0.24
 near_x_start = 0

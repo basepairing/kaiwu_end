@@ -3,6 +3,7 @@ import sys
 import tomllib
 import types
 import unittest
+from unittest import mock
 
 import torch
 
@@ -48,6 +49,61 @@ def _make_wall_process(grids: torch.Tensor, stair_gate: torch.Tensor | None = No
 
 
 class BodyWallClearanceTests(unittest.TestCase):
+    def test_topk_wall_score_detects_a_thin_corner(self):
+        process = RewardProcess.__new__(RewardProcess)
+        sector = torch.ones(1, 10, 4)
+        sector[0, 4, 1] = -1.0
+
+        score = process._topk_wall_score_from_sector(
+            sector,
+            obstacle_threshold=-0.35,
+            temperature=0.18,
+            topk_cells=3,
+        )
+
+        self.assertGreater(score.item(), 0.30)
+
+    def test_wall_collision_is_nonzero_for_fast_thin_maze_corner(self):
+        process = RewardProcess.__new__(RewardProcess)
+        process.env = _FakeEnv(1)
+        grid = torch.ones(1, 16, 16)
+        grid[0, 7, 1] = -1.0
+        process._height_grid = lambda: grid
+        process._maze_safety_gate = lambda *args, **kwargs: torch.ones(1)
+        robot = types.SimpleNamespace(
+            data=types.SimpleNamespace(root_lin_vel_b=torch.tensor([[0.50, 0.0, 0.0]]))
+        )
+        process._get_robot_asset = lambda: robot
+
+        penalty = process._reward_wall_collision(
+            front_cols=4,
+            topk_cells=3,
+            wall_score_threshold=0.18,
+            touch_penalty=0.20,
+            slow_speed=0.10,
+            impact_speed=0.50,
+            impact_penalty=1.80,
+        )
+
+        self.assertGreater(penalty.item(), 0.10)
+
+    def test_maze_body_contact_reuses_real_undesired_contact_signal(self):
+        process = RewardProcess.__new__(RewardProcess)
+        process.env = _FakeEnv(2)
+        process._height_grid = lambda: torch.ones(2, 16, 16)
+        process._maze_safety_gate = lambda *args, **kwargs: torch.tensor([1.0, 0.0])
+        base_class = RewardProcess.__mro__[1]
+
+        with mock.patch.object(
+            base_class,
+            "_reward_undesired_contacts",
+            new=lambda self, threshold: torch.tensor([2.0, 3.0]),
+            create=True,
+        ):
+            penalty = process._reward_maze_body_contact(threshold=1.0)
+
+        self.assertTrue(torch.allclose(penalty, torch.tensor([2.0, 0.0])))
+
     def test_navigation_grid_uses_official_13_by_11_track_scanner(self):
         process = RewardProcess.__new__(RewardProcess)
         process.env = _FakeEnv(1)
@@ -133,6 +189,9 @@ class BodyWallClearanceTests(unittest.TestCase):
 
         rewards = config["rewards"]
         self.assertLess(rewards["body_wall_clearance"]["weight"], 0.0)
+        self.assertLess(rewards["maze_body_contact"]["weight"], 0.0)
+        self.assertEqual(rewards["wall_collision"]["params"]["topk_cells"], 3)
+        self.assertEqual(config["rl_navigation"]["eval_command"][0], 0.58)
         self.assertEqual(
             rewards["body_wall_clearance"]["params"]["stair_suppression"],
             0.98,
