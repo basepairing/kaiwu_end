@@ -196,9 +196,20 @@ class TrackNavConfig(LocomotionConfig):
     action_anchor_ema = 0.00015
     action_anchor_ema_max = 0.0008
     soft_reference_kl = 0.025
-    reference_kl_anchor_gain = 1.0
+    # Let the soft pullback reach ema_max before cumulative drift hits the
+    # hard KL guard.  gain=1 capped the effective alpha at only 0.00030.
+    reference_kl_anchor_gain = 5.0
     reference_kl_coef = 0.01
     hard_reference_kl = 0.080
+    # Recover instead of permanently skipping every minibatch above hard KL.
+    hard_reference_recovery_alpha = 0.02
+    hard_reference_lr_decay = 0.5
+    hard_reference_min_lr = 1e-5
+    # A few guarded minibatches are expected near hard KL and should be fixed
+    # by the 2% actor recovery alone.  Decay LR only when at least half of a
+    # rollout is guarded, then wait before another decay.
+    hard_reference_lr_decay_guard_rate = 0.50
+    hard_reference_lr_decay_cooldown_steps = 50
     target_update_kl = 0.0040
     model_save_interval = 20
 

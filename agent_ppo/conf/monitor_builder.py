@@ -190,11 +190,30 @@ def build_monitor():
         .add_panel(name="参考策略KL", name_en="reference_policy_kl", type="line")
             .add_metric(metrics_name="reference_policy_kl", expr="avg(reference_policy_kl{})")
             .end_panel()
+        .add_panel(name="参考策略观测KL", name_en="reference_policy_kl_observed", type="line")
+            .add_metric(metrics_name="reference_policy_kl_observed",
+                        expr="avg(reference_policy_kl_observed{})")
+            .add_metric(metrics_name="reference_policy_kl_max",
+                        expr="avg(reference_policy_kl_max{})")
+            .end_panel()
+        .add_panel(name="参考策略保护率", name_en="reference_guard_rate", type="line")
+            .add_metric(metrics_name="reference_guard_rate",
+                        expr="avg(reference_guard_rate{})")
+            .end_panel()
+        .add_panel(name="PPO有效更新比例", name_en="ppo_update_applied_ratio", type="line")
+            .add_metric(metrics_name="ppo_update_applied_ratio",
+                        expr="avg(ppo_update_applied_ratio{})")
+            .end_panel()
         .add_panel(name="单轮更新KL", name_en="ppo_update_kl", type="line")
             .add_metric(metrics_name="ppo_update_kl", expr="avg(ppo_update_kl{})")
             .end_panel()
         .add_panel(name="动态回拉强度", name_en="reference_anchor_alpha", type="line")
             .add_metric(metrics_name="reference_anchor_alpha", expr="avg(reference_anchor_alpha{})")
+            .end_panel()
+        .add_panel(name="PPO学习率", name_en="learning_rate", type="line")
+            .add_metric(metrics_name="learning_rate", expr="avg(learning_rate{})")
+            .add_metric(metrics_name="reference_guard_lr_decay_applied",
+                        expr="avg(reference_guard_lr_decay_applied{})")
             .end_panel()
         .add_panel(name="熵损失", name_en="entropy_loss", type="line")
             .add_metric(metrics_name="entropy_loss", expr="avg(entropy_loss{})")

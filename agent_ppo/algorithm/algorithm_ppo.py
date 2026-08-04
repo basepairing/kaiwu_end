@@ -130,11 +130,29 @@ class AlgorithmPPO:
         )
         self.reference_kl_coef = float(getattr(Config.CURRENT, "reference_kl_coef", 0.0))
         self.hard_reference_kl = float(getattr(Config.CURRENT, "hard_reference_kl", 0.0))
+        self.hard_reference_recovery_alpha = float(
+            getattr(Config.CURRENT, "hard_reference_recovery_alpha", 0.02)
+        )
+        self.hard_reference_lr_decay = float(
+            getattr(Config.CURRENT, "hard_reference_lr_decay", 0.5)
+        )
+        self.hard_reference_min_lr = float(
+            getattr(Config.CURRENT, "hard_reference_min_lr", 1.0e-5)
+        )
+        self.hard_reference_lr_decay_guard_rate = float(
+            getattr(Config.CURRENT, "hard_reference_lr_decay_guard_rate", 0.5)
+        )
+        self.hard_reference_lr_decay_cooldown_steps = int(
+            getattr(Config.CURRENT, "hard_reference_lr_decay_cooldown_steps", 50)
+        )
         self.target_update_kl = float(getattr(Config.CURRENT, "target_update_kl", 0.0))
 
         # Training state
         # 训练状态
         self.train_step = 0
+        self.last_reference_guard_lr_decay_step = -max(
+            1, self.hard_reference_lr_decay_cooldown_steps
+        )
         self.last_report_monitor_time = 0
 
         # Storage (to be initialized)
@@ -257,6 +275,12 @@ class AlgorithmPPO:
         mean_reference_kl = 0
         mean_update_kl = 0
         num_updates = 0
+        num_candidate_batches = 0
+        num_reference_checked_batches = 0
+        num_reference_guarded_batches = 0
+        observed_reference_kl_sum = 0.0
+        observed_update_kl_sum = 0.0
+        max_observed_reference_kl = 0.0
 
         # Get mini-batch generator
         # 获取mini-batch生成器
@@ -325,6 +349,9 @@ class AlgorithmPPO:
             update_kl = self._gaussian_kl(
                 old_mu_batch.detach(), old_sigma_batch.detach(), mu_batch, sigma_batch
             ).mean()
+            num_candidate_batches += 1
+            if torch.isfinite(update_kl):
+                observed_update_kl_sum += update_kl.item()
             if self.target_update_kl > 0.0 and update_kl > 1.5 * self.target_update_kl:
                 if self.logger:
                     self.logger.warning(
@@ -345,12 +372,26 @@ class AlgorithmPPO:
             value_loss = self._compute_value_loss(value_batch, returns_batch, target_values_batch)
             action_anchor_loss = self._compute_action_anchor_loss(obs_batch, mu_batch)
             reference_kl = self._compute_reference_kl(obs_batch, mu_batch, sigma_batch)
+            num_reference_checked_batches += 1
+            if torch.isfinite(reference_kl):
+                reference_kl_value = reference_kl.item()
+                observed_reference_kl_sum += reference_kl_value
+                max_observed_reference_kl = max(
+                    max_observed_reference_kl, reference_kl_value
+                )
             if self.hard_reference_kl > 0.0 and reference_kl > self.hard_reference_kl:
+                num_reference_guarded_batches += 1
                 if self.logger:
                     self.logger.warning(
-                        f"[PPO] reference KL hard guard skipped mini-batch: "
-                        f"kl={reference_kl.item():.6f}, hard={self.hard_reference_kl:.6f}"
+                        f"[PPO] reference KL hard guard recovered actor and skipped "
+                        f"mini-batch: kl={reference_kl.item():.6f}, "
+                        f"hard={self.hard_reference_kl:.6f}, "
+                        f"alpha={self.hard_reference_recovery_alpha:.6f}"
                     )
+                self._blend_actor_towards_reference(
+                    reference_kl,
+                    override_alpha=self.hard_reference_recovery_alpha,
+                )
                 continue
 
             # Combine losses
@@ -433,13 +474,33 @@ class AlgorithmPPO:
 
         # Average losses
         # 平均损失
-        num_updates = max(1, num_updates)
-        mean_value_loss /= num_updates
-        mean_surrogate_loss /= num_updates
-        mean_entropy_loss /= num_updates
-        mean_action_anchor_loss /= num_updates
-        mean_reference_kl /= num_updates
-        mean_update_kl /= num_updates
+        accepted_updates = num_updates
+        update_denominator = max(1, accepted_updates)
+        mean_value_loss /= update_denominator
+        mean_surrogate_loss /= update_denominator
+        mean_entropy_loss /= update_denominator
+        mean_action_anchor_loss /= update_denominator
+        mean_reference_kl /= update_denominator
+        mean_update_kl /= update_denominator
+
+        observed_reference_kl = observed_reference_kl_sum / max(
+            1, num_reference_checked_batches
+        )
+        observed_update_kl = observed_update_kl_sum / max(1, num_candidate_batches)
+        if accepted_updates == 0:
+            # Do not disguise an all-guarded rollout as a healthy zero-KL one.
+            mean_reference_kl = observed_reference_kl
+            mean_update_kl = observed_update_kl
+        reference_guard_rate = num_reference_guarded_batches / max(
+            1, num_reference_checked_batches
+        )
+        update_applied_ratio = accepted_updates / max(1, num_candidate_batches)
+        reference_guard_lr_decay_applied = (
+            self._maybe_decay_learning_rate_for_reference_guard(
+                reference_guard_rate,
+                update_applied_ratio,
+            )
+        )
 
         # Report metrics
         # 上报指标
@@ -450,6 +511,11 @@ class AlgorithmPPO:
             mean_action_anchor_loss,
             mean_reference_kl,
             mean_update_kl,
+            observed_reference_kl=observed_reference_kl,
+            max_observed_reference_kl=max_observed_reference_kl,
+            reference_guard_rate=reference_guard_rate,
+            update_applied_ratio=update_applied_ratio,
+            reference_guard_lr_decay_applied=reference_guard_lr_decay_applied,
         )
 
         self.train_step += 1
@@ -493,17 +559,26 @@ class AlgorithmPPO:
             ref_sigma = ref_sigma.expand_as(ref_mu)
         return self._gaussian_kl(ref_mu.detach(), ref_sigma.detach(), mu_batch, sigma_batch).mean()
 
-    def _blend_actor_towards_reference(self, reference_kl=None):
-        if self.reference_actor_critic is None or self.action_anchor_ema <= 0.0:
+    def _blend_actor_towards_reference(self, reference_kl=None, override_alpha=None):
+        if self.reference_actor_critic is None or (
+            override_alpha is None and self.action_anchor_ema <= 0.0
+        ):
             self.last_reference_anchor_alpha = 0.0
             return
 
-        alpha = min(max(self.action_anchor_ema, 0.0), 1.0)
+        if override_alpha is None:
+            alpha = min(max(self.action_anchor_ema, 0.0), 1.0)
+        else:
+            alpha = min(max(float(override_alpha), 0.0), 1.0)
         # A fixed EMA is sufficient near the reference policy, but it allows a
         # small systematic update to accumulate indefinitely.  Once policy KL
         # crosses the soft threshold, smoothly strengthen the pullback before
         # the hard guard has to discard whole mini-batches.
-        if reference_kl is not None and self.soft_reference_kl > 0.0:
+        if (
+            override_alpha is None
+            and reference_kl is not None
+            and self.soft_reference_kl > 0.0
+        ):
             kl_value = float(reference_kl.detach().item())
             hard = max(self.hard_reference_kl, self.soft_reference_kl + 1.0e-8)
             drift_ratio = min(
@@ -511,7 +586,8 @@ class AlgorithmPPO:
                 1.0,
             )
             alpha *= 1.0 + self.reference_kl_anchor_gain * drift_ratio
-        alpha = min(alpha, max(self.action_anchor_ema_max, self.action_anchor_ema))
+        if override_alpha is None:
+            alpha = min(alpha, max(self.action_anchor_ema_max, self.action_anchor_ema))
         self.last_reference_anchor_alpha = alpha
 
         ref_state = self.reference_actor_critic.state_dict()
@@ -521,6 +597,7 @@ class AlgorithmPPO:
                     continue
                 if not (
                     name.startswith("actor.")
+                    or name.startswith("encoder.")
                     or name.startswith("actor_encoder.")
                     or name in ("std", "log_std")
                 ):
@@ -528,6 +605,47 @@ class AlgorithmPPO:
                 param.data.mul_(1.0 - alpha).add_(
                     ref_state[name].to(param.device), alpha=alpha
                 )
+
+    def _decay_learning_rate_for_reference_guard(self):
+        """Lower LR once when cumulative drift reaches the hard reference KL."""
+        decay = min(max(self.hard_reference_lr_decay, 0.0), 1.0)
+        min_lr = max(self.hard_reference_min_lr, 0.0)
+        self.learning_rate = max(min_lr, self.learning_rate * decay)
+        for param_group in self.optimizer.param_groups:
+            param_group["lr"] = self.learning_rate
+
+    def _maybe_decay_learning_rate_for_reference_guard(
+        self,
+        reference_guard_rate: float,
+        update_applied_ratio: float,
+    ) -> bool:
+        """Decay only for sustained guarding and at most once per cooldown."""
+        threshold = min(max(self.hard_reference_lr_decay_guard_rate, 0.0), 1.0)
+        cooldown = max(1, self.hard_reference_lr_decay_cooldown_steps)
+        sustained_guard = (
+            float(reference_guard_rate) >= threshold
+            and float(update_applied_ratio) <= 1.0 - threshold
+        )
+        cooldown_elapsed = (
+            self.train_step - self.last_reference_guard_lr_decay_step >= cooldown
+        )
+        if not sustained_guard or not cooldown_elapsed:
+            return False
+
+        previous_lr = self.learning_rate
+        self._decay_learning_rate_for_reference_guard()
+        if self.learning_rate >= previous_lr:
+            return False
+        self.last_reference_guard_lr_decay_step = self.train_step
+        if self.logger:
+            self.logger.warning(
+                f"[PPO] sustained reference guard decayed learning rate: "
+                f"guard_rate={reference_guard_rate:.3f}, "
+                f"update_ratio={update_applied_ratio:.3f}, "
+                f"lr={previous_lr:.3e}->{self.learning_rate:.3e}, "
+                f"cooldown={cooldown}"
+            )
+        return True
 
     def _update_learning_rate(
         self,
@@ -614,6 +732,11 @@ class AlgorithmPPO:
         mean_action_anchor_loss: float = 0.0,
         mean_reference_kl: float = 0.0,
         mean_update_kl: float = 0.0,
+        observed_reference_kl: float = 0.0,
+        max_observed_reference_kl: float = 0.0,
+        reference_guard_rate: float = 0.0,
+        update_applied_ratio: float = 1.0,
+        reference_guard_lr_decay_applied: bool = False,
     ):
         """
         Report training metrics to monitor
@@ -627,12 +750,19 @@ class AlgorithmPPO:
                 "entropy_loss": mean_entropy_loss,
                 "action_anchor_loss": mean_action_anchor_loss,
                 "reference_policy_kl": mean_reference_kl,
+                "reference_policy_kl_observed": observed_reference_kl,
+                "reference_policy_kl_max": max_observed_reference_kl,
+                "reference_guard_rate": reference_guard_rate,
+                "ppo_update_applied_ratio": update_applied_ratio,
+                "reference_guard_lr_decay_applied": float(
+                    reference_guard_lr_decay_applied
+                ),
                 "ppo_update_kl": mean_update_kl,
                 "reference_anchor_alpha": self.last_reference_anchor_alpha,
                 "total_loss": (
                     mean_surrogate_loss
-                    + mean_value_loss
-                    + mean_entropy_loss
+                    + self.value_loss_coef * mean_value_loss
+                    - self.entropy_coef * mean_entropy_loss
                     + self.action_anchor_coef * mean_action_anchor_loss
                     + self.reference_kl_coef * mean_reference_kl
                 ),
