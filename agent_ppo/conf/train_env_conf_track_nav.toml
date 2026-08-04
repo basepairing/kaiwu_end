@@ -374,6 +374,7 @@ high_difficulty_boost = 3.50 # L7-L9大幅放大有效抬脚样本。
 boost_start_level = 6.0
 stair_context_boost = 1.50 # 楼梯上下文中进一步强化抬腿。
 front_foot_boost = 1.50 # 强化前脚先跨过阶沿并建立支撑。
+stair_target_extra_height = 0.025 # 仅在楼梯上下文增加2.5cm真机抬腿裕量，不改变平地步态。
 speed_height_scale = 0.01 # 速度越快，目标脚高略微增加。
 body_y_start = 5 # 高度扫描横向区域起始。
 body_y_end = 11 # 高度扫描横向区域结束。
@@ -471,11 +472,11 @@ high_difficulty_boost = 4.0
 boost_start_level = 6.0
 
 [rewards.stair_step_commitment]
-weight = 8.0 # 同一条腿同时抬高并前摆，强化完整跨阶动作。
+weight = 9.0 # 同一条腿同时抬高并前摆，强化完整跨阶动作。
 [rewards.stair_step_commitment.params]
 command_name = "base_velocity"
 min_command = 0.10
-target_clearance = 0.14
+target_clearance = 0.15 # 给真机执行器滞后保留额外净空，同时仍要求向前跨沿。
 target_forward_speed = 0.36
 high_difficulty_boost = 3.5
 boost_start_level = 6.0
@@ -668,6 +669,26 @@ temperature = 0.20
 safe_speed = 0.16
 impact_speed = 0.52
 maze_goal_dist_gate = 20.0
+maze_gate_obstacle_threshold = -0.30
+
+# 主信号使用Actor可见的height_scanner；官方Track nav_scanner只给少量提前预警，
+# 不拼接到观测，因此不会改变Teacher/LBC/ONNX输入契约。
+# 楼梯门控会将该项压到接近零，因此不会牺牲跨阶速度或把台阶误当成墙。
+[rewards.body_wall_clearance]
+weight = -1.20
+[rewards.body_wall_clearance.params]
+obstacle_threshold = -0.24
+near_x_start = 0
+near_x_end = 10
+protected_half_width_rows = 2.0
+clearance_buffer_rows = 3.0
+topk_cells = 3
+wall_score_threshold = 0.10
+temperature = 0.20
+stair_suppression = 0.98
+nav_preview_weight = 0.20
+maze_goal_dist_gate = 20.0
+phase_gate_floor = 0.35
 maze_gate_obstacle_threshold = -0.30
 
 [rewards.wall_proximity] # 靠墙过近惩罚。

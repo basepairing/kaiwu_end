@@ -292,10 +292,11 @@ class Config:
 
     # Explicit stage selector for both training and evaluation.
     # 训练和评估均显式使用该阶段，避免环境名称误改模型结构。
-    # Stage 2: distil the validated TrackNav teacher into the depth-camera
-    # student. Keep this explicit because the Camera task alone cannot safely
-    # identify whether the selected checkpoint is PPO or Track-LBC.
-    CURRENT = TrackLBCLocoConfig
+    # Stage 1: retrain the TrackNav PPO teacher with the wall-clearance and
+    # stair-transfer rewards.  Switch this explicitly back to
+    # TrackLBCLocoConfig only after selecting the new teacher checkpoint for
+    # Stage 2 distillation; task_name alone must not choose the architecture.
+    CURRENT = TrackNavConfig
 
     @staticmethod
     def load_conf(logger):

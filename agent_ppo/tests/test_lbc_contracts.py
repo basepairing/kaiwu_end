@@ -75,8 +75,10 @@ class LBCContractTests(unittest.TestCase):
         with TRACK_LBC_TOML.open("rb") as stream:
             self.conf = tomllib.load(stream)
 
-    def test_track_lbc_stage_and_camera_match_evaluation_contract(self):
-        self.assertIs(Config.CURRENT, TrackLBCLocoConfig)
+    def test_current_stage_is_track_nav_for_teacher_retraining(self):
+        self.assertIs(Config.CURRENT, TrackNavConfig)
+
+    def test_track_lbc_camera_matches_evaluation_contract(self):
         self.assertEqual(
             self.conf["camera"]["depth_camera"]["offset_pos"],
             [0.377246, 0.025511, 0.022645],

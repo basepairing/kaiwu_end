@@ -404,6 +404,14 @@ def build_monitor():
             .add_metric(metrics_name="reward_wall_proximity_brake",
                         expr="avg(reward_wall_proximity_brake{})")
             .end_panel()
+        .add_panel(name="机身离墙安全距", name_en="reward_body_wall_clearance", type="line")
+            .add_metric(metrics_name="reward_body_wall_clearance",
+                        expr="avg(reward_body_wall_clearance{})")
+            .end_panel()
+        .add_panel(name="障碍净空", name_en="reward_obstacle_clearance", type="line")
+            .add_metric(metrics_name="reward_obstacle_clearance",
+                        expr="avg(reward_obstacle_clearance{})")
+            .end_panel()
         .add_panel(name="持续顶墙", name_en="reward_persistent_wall_push", type="line")
             .add_metric(metrics_name="reward_persistent_wall_push",
                         expr="avg(reward_persistent_wall_push{})")

@@ -157,6 +157,7 @@ class RewardProcess(RewardProcessBase):
         boost_start_level: float = 6.0,
         stair_context_boost: float = 0.0,
         front_foot_boost: float = 0.0,
+        stair_target_extra_height: float = 0.0,
     ):
         """Reward terrain-aware swing-foot clearance to reduce stair-edge tripping.
 
@@ -208,7 +209,17 @@ class RewardProcess(RewardProcessBase):
                 )
 
         speed_extra = speed_height_scale * torch.clamp(command_speed, 0.0, 1.0)
-        dynamic_target_height = target_height + terrain_extra + speed_extra
+        stair_gate = self._stair_context_gate()
+        # The real robot loses a few centimetres of effective toe clearance to
+        # actuator lag, compliance and camera/terrain estimation error.  Add a
+        # target margin only when the scan is stair-like so flat-ground gait is
+        # not encouraged to become an unnecessarily high-stepping gait.
+        dynamic_target_height = (
+            target_height
+            + terrain_extra
+            + speed_extra
+            + float(stair_target_extra_height) * stair_gate
+        )
         # A one-sided saturated score keeps a useful gradient throughout the
         # clearance range and stops paying once the target is reached.  The old
         # Gaussian was almost flat at zero exactly when a foot was far below
@@ -230,7 +241,7 @@ class RewardProcess(RewardProcessBase):
             + sin_yaw.unsqueeze(1) * foot_delta_xy[..., 1]
         )
         front_foot = (foot_x_body > 0.0).float()
-        stair_gate = self._stair_context_gate().unsqueeze(1)
+        stair_gate = stair_gate.unsqueeze(1)
         foot_weight = 1.0 + stair_gate * (
             float(stair_context_boost) + float(front_foot_boost) * front_foot
         )
@@ -1024,6 +1035,35 @@ class RewardProcess(RewardProcessBase):
             return None
         scan = scanner.data.pos_w[:, 2:3] - scanner.data.ray_hits_w[..., 2]
         return scan.view(self.env.num_envs, 16, 16)
+
+    def _navigation_grid(self, fallback_to_height: bool = True):
+        """Return the wider Track navigation scan in height-grid convention.
+
+        The official Track environment exposes a 13x11 ``nav_scanner`` for
+        obstacle/turning decisions.  Keep this privileged tensor reward-only:
+        it must not change the Actor observation or the LBC/ONNX contract.
+        Older platform variants may omit it, in which case the regular 16x16
+        height scan is a safe, lower-range fallback.
+        """
+        try:
+            scanner = self.env.scene.sensors.get("nav_scanner")
+            if scanner is None:
+                return self._height_grid() if fallback_to_height else None
+            scan = scanner.data.pos_w[:, 2:3] - scanner.data.ray_hits_w[..., 2]
+            scan = torch.nan_to_num(scan, nan=0.0, posinf=0.0, neginf=0.0)
+            num_rays = int(scan.shape[-1])
+            if num_rays == 143:
+                rows, cols = 13, 11
+            elif num_rays == 256:
+                rows, cols = 16, 16
+            else:
+                side = int(num_rays ** 0.5)
+                if side * side != num_rays:
+                    return self._height_grid() if fallback_to_height else None
+                rows, cols = side, side
+            return scan.view(self.env.num_envs, rows, cols)
+        except Exception:
+            return self._height_grid() if fallback_to_height else None
 
     def _stair_context_gate(
         self,
@@ -2184,6 +2224,114 @@ class RewardProcess(RewardProcessBase):
             front_cols=max(cols, 10),
         )
         return wall_intensity * speed_factor * (0.25 + 0.75 * gate)
+
+    def _reward_body_wall_clearance(
+        self,
+        obstacle_threshold: float = -0.24,
+        near_x_start: int = 0,
+        near_x_end: int = 10,
+        protected_half_width_rows: float = 2.0,
+        clearance_buffer_rows: float = 3.0,
+        topk_cells: int = 3,
+        wall_score_threshold: float = 0.10,
+        temperature: float = 0.20,
+        stair_suppression: float = 0.98,
+        nav_preview_weight: float = 0.20,
+        maze_goal_dist_gate: float = 20.0,
+        phase_gate_floor: float = 0.35,
+        maze_gate_obstacle_threshold: float = -0.30,
+    ):
+        """Penalize wall geometry inside a safety envelope around the body.
+
+        Front-only obstacle terms can still let a policy pass a corner with a
+        shoulder or hip rubbing the wall.  This term examines each lateral row
+        in the Actor-visible height scan and assigns more risk to wall-like rows
+        closer to the robot centreline.  A top-k reduction keeps thin corners
+        from disappearing in a full-sector mean.  It does not require walls on
+        both sides, so it also covers one-sided corners and doorway edges.
+
+        The wider official nav_scanner contributes only a small reward-only
+        preview and is never appended to Actor/LBC observations.  The shared
+        late-track maze gate plus explicit stair suppression keep stair risers
+        and slopes from being treated as side walls.  The result is bounded in
+        [0, 1] and independent of speed: even a slow scrape is undesirable.
+        """
+        height_grid = self._height_grid()
+        if height_grid is None:
+            return torch.zeros(self.env.num_envs, device=self.env.device)
+
+        phase_gate = torch.zeros(self.env.num_envs, device=self.env.device)
+        if hasattr(self.env, "goal_positions") and self.env.goal_positions is not None:
+            _, goal_distance = self._goal_delta_body()
+            phase_gate = (goal_distance < float(maze_goal_dist_gate)).float()
+
+        def clearance_risk(grid):
+            grid = torch.nan_to_num(grid, nan=0.0, posinf=0.0, neginf=0.0)
+            x0 = max(0, min(int(near_x_start), int(grid.shape[2]) - 1))
+            x1 = max(x0 + 1, min(int(near_x_end), int(grid.shape[2])))
+            near = grid[:, :, x0:x1]
+            temp = max(float(temperature), 1.0e-6)
+            cell_probability = torch.sigmoid(
+                (float(obstacle_threshold) - near) / temp
+            )
+            k = max(1, min(int(topk_cells), int(cell_probability.shape[2])))
+            wall_probability = torch.topk(
+                cell_probability, k=k, dim=2
+            ).values.mean(dim=2)
+            wall_intensity = torch.clamp(
+                (wall_probability - float(wall_score_threshold))
+                / max(1.0 - float(wall_score_threshold), 1.0e-6),
+                0.0,
+                1.0,
+            )
+
+            row_index = torch.arange(
+                grid.shape[1], device=grid.device, dtype=grid.dtype
+            )
+            centre = 0.5 * float(grid.shape[1] - 1)
+            lateral_distance = torch.abs(row_index - centre)
+            buffer_rows = max(float(clearance_buffer_rows), 1.0e-3)
+            envelope = torch.clamp(
+                (
+                    float(protected_half_width_rows)
+                    + buffer_rows
+                    - lateral_distance
+                )
+                / buffer_rows,
+                0.0,
+                1.0,
+            )
+            risk = (wall_intensity * envelope.unsqueeze(0)).amax(dim=1)
+            visual_maze_gate = self._maze_context_gate(
+                grid,
+                goal_dist_gate=maze_goal_dist_gate,
+                require_goal_phase=True,
+                obstacle_threshold=maze_gate_obstacle_threshold,
+                temperature=temperature,
+                front_cols=max(x1, 10),
+            )
+            # Thin doorway edges may occupy only one or two rays and fail the
+            # continuity test in _maze_context_gate.  Once the ordered Track is
+            # in its final maze phase, retain a bounded floor so those exact
+            # scrape hazards still produce a learning signal.  Stair suppression
+            # below remains authoritative at the stairs/maze boundary.
+            semantic_gate = torch.maximum(
+                visual_maze_gate,
+                float(phase_gate_floor) * phase_gate,
+            )
+            return risk * semantic_gate
+
+        total_risk = clearance_risk(height_grid)
+        nav_grid = self._navigation_grid(fallback_to_height=False)
+        if nav_grid is not None and float(nav_preview_weight) > 0.0:
+            total_risk = total_risk + float(nav_preview_weight) * clearance_risk(nav_grid)
+
+        stair_gate = torch.clamp(self._stair_context_gate(), 0.0, 1.0)
+        return torch.clamp(
+            total_risk * (1.0 - float(stair_suppression) * stair_gate),
+            0.0,
+            1.0,
+        )
 
     def _reward_open_space(
         self,
