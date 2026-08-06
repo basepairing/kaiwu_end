@@ -118,6 +118,58 @@ class RewardProcess(RewardProcessBase):
         active = cmd_vx > min_command
         return active.float() * (faster - lag_penalty_scale * slower)
 
+    def _reward_command_speed_overshoot(
+        self,
+        command_name: str = "base_velocity",
+        deadband: float = 0.04,
+        scale: float = 0.18,
+        min_command: float = 0.10,
+        rough_only: bool = True,
+        maze_goal_dist_gate: float = 20.0,
+    ):
+        """Penalize exceeding the command on rough or maze terrain.
+
+        The tracking reward is symmetric, so a policy can still settle at a
+        fast gait when the command has just been lowered for a stair or maze.
+        This one-sided term gives the command anchor a direct braking signal,
+        while leaving the open-flat time-speed trade-off unchanged.
+        """
+        asset = self._get_robot_asset()
+        command = self._tracking_command(command_name)
+        cmd_vx = command[:, 0]
+        actual_vx = asset.data.root_lin_vel_b[:, 0]
+        excess = torch.clamp(actual_vx - cmd_vx - float(deadband), min=0.0)
+        signal = torch.square(
+            torch.clamp(excess / max(float(scale), 1.0e-3), max=2.0)
+        )
+        active = (cmd_vx > float(min_command)).float()
+        if not rough_only:
+            gate = torch.ones_like(signal)
+        else:
+            gate = self._stair_context_gate()
+            # The phase-command workflow keeps the same scan-derived terrain
+            # id that drives the command anchor.  Use it here so smooth slopes
+            # (which do not produce a stair-riser gate) still receive the
+            # braking signal.  The geometry gates below remain the fallback
+            # for older wrappers that do not expose this state.
+            phase_state = getattr(self.env, "_rl_phase_command_state", None)
+            phase_terrain = phase_state.get("terrain_id") if isinstance(phase_state, dict) else None
+            if torch.is_tensor(phase_terrain) and phase_terrain.shape == gate.shape:
+                gate = torch.maximum(
+                    gate,
+                    ((phase_terrain == 1) | (phase_terrain == 2)).to(gate.dtype),
+                )
+            grid = self._height_grid()
+            if grid is not None:
+                maze_gate = self._maze_safety_gate(
+                    grid,
+                    goal_dist_gate=maze_goal_dist_gate,
+                    phase_gate_floor=1.0,
+                    stair_suppression=0.98,
+                )
+                gate = torch.maximum(gate, maze_gate)
+        return active * signal * gate
+
     def _reward_track_ang_vel_z(self, std: float = 0.25, command_name: str = "base_velocity"):
         asset = self._get_robot_asset()
         cmd = self._tracking_command(command_name)

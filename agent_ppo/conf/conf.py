@@ -192,9 +192,9 @@ class TrackNavConfig(LocomotionConfig):
     max_normalized_std = [0.18, 0.10, 0.18] * 4
     # Let the policy learn recovery behaviour while bounding cumulative drift
     # from the platform-preloaded navigation policy.
-    action_anchor_coef = 0.04
-    action_anchor_ema = 0.00015
-    action_anchor_ema_max = 0.0008
+    action_anchor_coef = 0.03
+    action_anchor_ema = 0.00010
+    action_anchor_ema_max = 0.0005
     soft_reference_kl = 0.025
     # Let the soft pullback reach ema_max before cumulative drift hits the
     # hard KL guard.  gain=1 capped the effective alpha at only 0.00030.
@@ -203,13 +203,13 @@ class TrackNavConfig(LocomotionConfig):
     hard_reference_kl = 0.080
     # Recover instead of permanently skipping every minibatch above hard KL.
     hard_reference_recovery_alpha = 0.02
-    hard_reference_lr_decay = 0.5
-    hard_reference_min_lr = 1e-5
+    hard_reference_lr_decay = 0.80
+    hard_reference_min_lr = 2e-5
     # A few guarded minibatches are expected near hard KL and should be fixed
-    # by the 2% actor recovery alone.  Decay LR only when at least half of a
-    # rollout is guarded, then wait before another decay.
-    hard_reference_lr_decay_guard_rate = 0.50
-    hard_reference_lr_decay_cooldown_steps = 50
+    # by the 2% actor recovery alone.  Decay LR only when most of a rollout is
+    # guarded, then wait before another decay.
+    hard_reference_lr_decay_guard_rate = 0.70
+    hard_reference_lr_decay_cooldown_steps = 100
     target_update_kl = 0.0040
     model_save_interval = 20
 

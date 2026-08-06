@@ -130,13 +130,13 @@ terrain_phase_speed_enabled = true # 平地约0.5m/s，坡面/楼梯自动降速
 terrain_row_start = 3 # 高度扫描网格中用于识别地形的起始行。
 terrain_row_end = 13 # 高度扫描网格中用于识别地形的结束行。
 terrain_front_cols = 8# 只看前方 8 列高度扫描，判断接下来是坡还是楼梯。
-terrain_step_quantile = 0.85 # 用高度差的 85% 分位判断台阶/坡度强度，降低异常点影响。
-terrain_lateral_std_threshold = 0.18 # 横向高度标准差阈值；太乱可能是墙/障碍，不当作坡楼梯。
+terrain_step_quantile = 0.70 # 降低分位数，避免真实缓坡的连续高度差被噪声淹没。
+terrain_lateral_std_threshold = 0.24 # 放宽坡面横向一致性；墙体仍由高度和前向门控排除。
 terrain_wall_height_threshold = -1.05 # 墙体/深坑过滤阈值；低于它更像墙或不可通行区域。
-terrain_slope_delta_threshold = 0.035 # 坡面高度变化最小阈值。
+terrain_slope_delta_threshold = 0.020 # 缓坡最小高度变化阈值。
 terrain_stair_delta_threshold = 0.10 # 楼梯高度变化最小阈值。
 terrain_stair_second_diff_threshold = 0.055 # 楼梯二阶高度差阈值；用于识别一阶一阶的台阶。
-terrain_slope_sign_consistency_threshold = 0.55 # 坡面高度变化方向一致性阈值；越高越像连续坡。
+terrain_slope_sign_consistency_threshold = 0.45 # 放宽缓坡方向一致性，保留连续趋势即可识别。
 eval_command_override = true # 评估时也强制使用稳定速度命令，避免被平台随机命令干扰。
 eval_command = [0.55, 0.0, 0.0] # 接近yz@win13高分锚点，只靠地形门控在坡楼梯局部提速。
 
@@ -145,10 +145,20 @@ eval_command = [0.55, 0.0, 0.0] # 接近yz@win13高分锚点，只靠地形门�
 # 这些奖励保留基本运动能力，但多数辅助项已经降权，主信号让给评分拟合。
 # -----------------------------------------------------------------------------
 [rewards.track_lin_vel_xy] # 线速度跟随奖励：让实际 vx/vy 靠近命令速度。
-weight = 1.25 # 恢复速度锚定，抑制实际0.48m/s远高于0.23m/s命令的超调。
+weight = 1.35 # 收紧困难地形的阶段速度跟踪，抑制实际速度脱离命令锚点。
 [rewards.track_lin_vel_xy.params] # 线速度跟随参数。
-std = 0.15 # 低速目标下收紧跟踪误差，重点学稳而不是追求高速。
+std = 0.13 # 低速目标下进一步收紧跟踪误差，重点学会刹住而不是追求高速。
 command_name = "base_velocity" # 使用 Isaac Lab 的 base_velocity 命令。
+
+[rewards.command_speed_overshoot] # 坡楼梯/迷宫阶段超命令速度惩罚。
+weight = -0.40
+[rewards.command_speed_overshoot.params]
+command_name = "base_velocity"
+deadband = 0.04
+scale = 0.18
+min_command = 0.10
+rough_only = true
+maze_goal_dist_gate = 20.0
 
 [rewards.command_speed_advantage] # 前进速度优势奖励：低于命令惩罚，高于命令小幅奖励。
 weight = 0.0 # 关闭超命令速度奖励，避免策略主动冲过 0.3m/s。
@@ -191,9 +201,9 @@ weight = -0.35 # 惩罚机身横滚/俯仰抖动；已降权，避免和 pose_sc
 weight = -1.2e-6 # 加强关节加速度约束，降低快速抽动。
 
 [rewards.energy] # 原始能耗惩罚。
-weight = -8.0e-5 # 平地小幅加强做功约束，改善平台能耗项而不压掉推进能力。
+weight = -7.0e-5 # 回到win13能耗基线；上一轮加大后平台能耗分反而下降。
 [rewards.energy.params]
-stair_relief = 0.65 # 台阶上放宽短时发力，避免节能目标与抬腿/上阶动量冲突。
+stair_relief = 0.55 # 台阶允许短时发力，同时保留平地节能约束。
 
 [rewards.energy_score_formula] # 官方能耗评分拟合奖励。
 weight = 0.0 # 关闭逐帧评分拟合，避免站稳省电却不完赛的局部最优。
@@ -339,7 +349,7 @@ command_name = "base_velocity" # 有前进命令时才鼓励腾空。
 threshold = 0.18 # 腾空超过 0.18s 后才开始有明显奖励。
 
 [rewards.feet_slide] # 脚滑惩罚。
-weight = -0.12 # 小幅加强支撑脚防滑，兼顾姿态与无效能耗。
+weight = -0.10 # 回到win13基线，避免困难地形支撑脚搜索被过度压制。
 
 [rewards.feet_stumble] # 绊脚惩罚。
 weight = -0.04 # 脚撞台阶/墙会扣分；权重很低，避免太保守。
@@ -353,12 +363,12 @@ stair_relief = 0.45
 weight = -0.16 # 当前 vy 命令为 0，所以主要惩罚侧滑/螃蟹步。
 
 [rewards.air_time_variance_penalty] # 四只脚腾空时间方差惩罚。
-weight = -0.38 # 平地收紧四足节拍，减少真机左右不对称和追赶步。
+weight = -0.34 # 适度保留对称性，避免上一轮加权拖低困难地形姿态分。
 [rewards.air_time_variance_penalty.params]
 stair_relief = 0.90 # 楼梯允许四足独立找落点，避免对称约束压制抬腿上阶。
 
 [rewards.flat_trot_pattern]
-weight = -0.55
+weight = -0.48
 [rewards.flat_trot_pattern.params]
 command_name = "base_velocity"
 min_command = 0.12

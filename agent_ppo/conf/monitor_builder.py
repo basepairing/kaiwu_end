@@ -229,6 +229,10 @@ def build_monitor():
             .add_metric(metrics_name="reward_track_lin_vel_xy",
                         expr="avg(reward_track_lin_vel_xy{})")
             .end_panel()
+        .add_panel(name="困难地形超速", name_en="reward_command_speed_overshoot", type="line")
+            .add_metric(metrics_name="reward_command_speed_overshoot",
+                        expr="avg(reward_command_speed_overshoot{})")
+            .end_panel()
         .add_panel(name="偏航角速度跟踪", name_en="reward_track_ang_vel_z", type="line")
             .add_metric(metrics_name="reward_track_ang_vel_z",
                         expr="avg(reward_track_ang_vel_z{})")

@@ -49,6 +49,26 @@ def _make_wall_process(grids: torch.Tensor, stair_gate: torch.Tensor | None = No
 
 
 class BodyWallClearanceTests(unittest.TestCase):
+    def test_rough_terrain_speed_overshoot_is_penalized(self):
+        process = RewardProcess.__new__(RewardProcess)
+        process.env = _FakeEnv(2)
+        process._get_robot_asset = lambda: types.SimpleNamespace(
+            data=types.SimpleNamespace(
+                root_lin_vel_b=torch.tensor([[0.55, 0.0, 0.0], [0.55, 0.0, 0.0]])
+            )
+        )
+        process._tracking_command = lambda command_name: torch.tensor(
+            [[0.30, 0.0, 0.0], [0.55, 0.0, 0.0]]
+        )
+        process._stair_context_gate = lambda: torch.zeros(2)
+        process.env._rl_phase_command_state = {"terrain_id": torch.tensor([1, 0])}
+        process._height_grid = lambda: None
+
+        penalty = process._reward_command_speed_overshoot()
+
+        self.assertGreater(penalty[0].item(), 0.5)
+        self.assertEqual(penalty[1].item(), 0.0)
+
     def test_air_time_symmetry_is_relaxed_on_stairs(self):
         process = RewardProcess.__new__(RewardProcess)
         process.env = _FakeEnv(2)
@@ -250,6 +270,9 @@ class BodyWallClearanceTests(unittest.TestCase):
         self.assertEqual(config["rl_navigation"]["maze_lin_vel_x"], [0.14, 0.24])
         self.assertEqual(config["rl_navigation"]["slope_lin_vel_x"], [0.28, 0.38])
         self.assertEqual(config["rl_navigation"]["stairs_lin_vel_x"], [0.27, 0.37])
+        self.assertEqual(config["rl_navigation"]["terrain_step_quantile"], 0.70)
+        self.assertEqual(config["rl_navigation"]["terrain_slope_delta_threshold"], 0.020)
+        self.assertLess(rewards["command_speed_overshoot"]["weight"], 0.0)
         self.assertLess(rewards["maze_contact_duration"]["weight"], 0.0)
         self.assertLessEqual(rewards["maze_body_contact"]["weight"], -3.0)
         self.assertLessEqual(rewards["persistent_wall_push"]["weight"], -7.5)
