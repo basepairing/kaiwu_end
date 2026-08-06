@@ -415,6 +415,10 @@ def build_monitor():
             .add_metric(metrics_name="reward_maze_body_contact",
                         expr="avg(reward_maze_body_contact{})")
             .end_panel()
+        .add_panel(name="持续蹭墙时长", name_en="reward_maze_contact_duration", type="line")
+            .add_metric(metrics_name="reward_maze_contact_duration",
+                        expr="avg(reward_maze_contact_duration{})")
+            .end_panel()
         .add_panel(name="贴墙停滞", name_en="reward_wall_stall_penalty", type="line")
             .add_metric(metrics_name="reward_wall_stall_penalty",
                         expr="avg(reward_wall_stall_penalty{})")

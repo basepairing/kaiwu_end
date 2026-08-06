@@ -49,6 +49,29 @@ def _make_wall_process(grids: torch.Tensor, stair_gate: torch.Tensor | None = No
 
 
 class BodyWallClearanceTests(unittest.TestCase):
+    def test_air_time_symmetry_is_relaxed_on_stairs(self):
+        process = RewardProcess.__new__(RewardProcess)
+        process.env = _FakeEnv(2)
+        sensor_cfg = types.SimpleNamespace(name="feet", body_ids=[0, 1, 2, 3])
+        process._get_foot_sensor_cfg = lambda: sensor_cfg
+        process.env.scene = types.SimpleNamespace(
+            sensors={
+                "feet": types.SimpleNamespace(
+                    data=types.SimpleNamespace(
+                        last_air_time=torch.tensor(
+                            [[0.0, 0.1, 0.3, 0.5], [0.0, 0.1, 0.3, 0.5]]
+                        )
+                    )
+                )
+            }
+        )
+        process._stair_context_gate = lambda: torch.tensor([0.0, 1.0])
+
+        penalty = process._reward_air_time_variance_penalty(stair_relief=0.90)
+
+        self.assertGreater(penalty[0].item(), 0.0)
+        self.assertLess(penalty[1].item(), 0.11 * penalty[0].item())
+
     def test_topk_wall_score_detects_a_thin_corner(self):
         process = RewardProcess.__new__(RewardProcess)
         sector = torch.ones(1, 10, 4)
@@ -103,6 +126,38 @@ class BodyWallClearanceTests(unittest.TestCase):
             penalty = process._reward_maze_body_contact(threshold=1.0)
 
         self.assertTrue(torch.allclose(penalty, torch.tensor([2.0, 0.0])))
+
+    def test_sustained_real_contact_accumulates_only_in_maze(self):
+        process = RewardProcess.__new__(RewardProcess)
+        process.env = _FakeEnv(2)
+        process.env.termination_manager = types.SimpleNamespace(
+            terminated=torch.zeros(2, dtype=torch.bool),
+            time_outs=torch.zeros(2, dtype=torch.bool),
+        )
+        process._height_grid = lambda: torch.ones(2, 16, 16)
+        # The second environment represents residual stair-gate leakage and
+        # must never build a maze contact streak.
+        process._maze_safety_gate = lambda *args, **kwargs: torch.tensor([1.0, 0.02])
+        base_class = RewardProcess.__mro__[1]
+
+        with mock.patch.object(
+            base_class,
+            "_reward_undesired_contacts",
+            new=lambda self, threshold: torch.tensor([2.0, 2.0]),
+            create=True,
+        ):
+            penalties = [
+                process._reward_maze_contact_duration(grace_steps=2, ramp_steps=4)
+                for _ in range(6)
+            ]
+
+        self.assertEqual(penalties[0][0].item(), 0.0)
+        self.assertGreater(penalties[3][0].item(), penalties[2][0].item())
+        self.assertEqual(penalties[-1][0].item(), 1.0)
+        self.assertTrue(all(value[1].item() == 0.0 for value in penalties))
+        self.assertTrue(
+            torch.equal(process.env._maze_body_contact_steps, torch.tensor([6, 0]))
+        )
 
     def test_navigation_grid_uses_official_13_by_11_track_scanner(self):
         process = RewardProcess.__new__(RewardProcess)
@@ -191,7 +246,17 @@ class BodyWallClearanceTests(unittest.TestCase):
         self.assertLess(rewards["body_wall_clearance"]["weight"], 0.0)
         self.assertLess(rewards["maze_body_contact"]["weight"], 0.0)
         self.assertEqual(rewards["wall_collision"]["params"]["topk_cells"], 3)
-        self.assertEqual(config["rl_navigation"]["eval_command"][0], 0.58)
+        self.assertEqual(config["rl_navigation"]["eval_command"][0], 0.55)
+        self.assertEqual(config["rl_navigation"]["maze_lin_vel_x"], [0.14, 0.24])
+        self.assertEqual(config["rl_navigation"]["slope_lin_vel_x"], [0.28, 0.38])
+        self.assertEqual(config["rl_navigation"]["stairs_lin_vel_x"], [0.27, 0.37])
+        self.assertLess(rewards["maze_contact_duration"]["weight"], 0.0)
+        self.assertLessEqual(rewards["maze_body_contact"]["weight"], -3.0)
+        self.assertLessEqual(rewards["persistent_wall_push"]["weight"], -7.5)
+        self.assertEqual(
+            rewards["air_time_variance_penalty"]["params"]["stair_relief"],
+            0.90,
+        )
         self.assertEqual(
             rewards["body_wall_clearance"]["params"]["stair_suppression"],
             0.98,

@@ -896,7 +896,7 @@ class RewardProcess(RewardProcessBase):
         excess_yaw = torch.clamp(yaw_rate - deadband, min=0.0)
         return no_turn_cmd.float() * torch.square(excess_yaw)
 
-    def _reward_air_time_variance_penalty(self):
+    def _reward_air_time_variance_penalty(self, stair_relief: float = 0.90):
         """Penalize variance in per-foot air time to enforce gait rhythm symmetry.
 
          trot
@@ -907,7 +907,14 @@ class RewardProcess(RewardProcessBase):
         sensor_cfg = self._get_foot_sensor_cfg()
         contact_sensor = self.env.scene.sensors[sensor_cfg.name]
         last_air_time = contact_sensor.data.last_air_time[:, sensor_cfg.body_ids]
-        return torch.var(torch.clamp(last_air_time, max=0.5), dim=1)
+        variance = torch.var(torch.clamp(last_air_time, max=0.5), dim=1)
+        # Symmetric timing is useful on flat ground, but stairs require each
+        # foot to search and land independently.  Keep only a small residual
+        # there so the stronger flat-ground weight cannot suppress climbing.
+        relief = 1.0 - torch.clamp(
+            self._stair_context_gate() * float(stair_relief), 0.0, 1.0
+        )
+        return variance * relief
 
     def _reward_flat_trot_pattern(
         self,
@@ -1907,6 +1914,30 @@ class RewardProcess(RewardProcessBase):
         )
         return wall_intensity * penalty * gate
 
+    def _maze_body_contact_components(
+        self,
+        threshold: float = 1.0,
+        maze_goal_dist_gate: float = 20.0,
+        phase_gate_floor: float = 1.0,
+        stair_suppression: float = 0.98,
+    ):
+        """Return the real non-foot contact signal and its maze-only gate."""
+        try:
+            contact = super()._reward_undesired_contacts(threshold=threshold)
+        except Exception:
+            zeros = torch.zeros(self.env.num_envs, device=self.env.device)
+            return zeros, zeros
+        grid = self._height_grid()
+        if grid is None:
+            return torch.zeros_like(contact), torch.zeros_like(contact)
+        gate = self._maze_safety_gate(
+            grid,
+            goal_dist_gate=maze_goal_dist_gate,
+            phase_gate_floor=phase_gate_floor,
+            stair_suppression=stair_suppression,
+        )
+        return contact, gate
+
     def _reward_maze_body_contact(
         self,
         threshold: float = 1.0,
@@ -1914,21 +1945,58 @@ class RewardProcess(RewardProcessBase):
         phase_gate_floor: float = 1.0,
         stair_suppression: float = 0.98,
     ):
-        """Extra penalty for non-foot contact inside the final maze."""
-        try:
-            contact = super()._reward_undesired_contacts(threshold=threshold)
-        except Exception:
-            return torch.zeros(self.env.num_envs, device=self.env.device)
-        grid = self._height_grid()
-        if grid is None:
-            return torch.zeros_like(contact)
-        gate = self._maze_safety_gate(
-            grid,
-            goal_dist_gate=maze_goal_dist_gate,
+        """Immediate penalty for real non-foot contact inside the final maze."""
+        contact, gate = self._maze_body_contact_components(
+            threshold=threshold,
+            maze_goal_dist_gate=maze_goal_dist_gate,
             phase_gate_floor=phase_gate_floor,
             stair_suppression=stair_suppression,
         )
         return contact * gate
+
+    def _reward_maze_contact_duration(
+        self,
+        threshold: float = 1.0,
+        maze_goal_dist_gate: float = 20.0,
+        phase_gate_floor: float = 1.0,
+        stair_suppression: float = 0.98,
+        grace_steps: int = 3,
+        ramp_steps: int = 15,
+        contact_scale: float = 1.0,
+    ):
+        """Increasing cost for sustained body contact in the final maze.
+
+        The immediate contact term catches impacts, while this stateful term
+        makes a slow shoulder/hip scrape progressively more expensive.  It is
+        driven by the real undesired-contact sensor rather than height-scan
+        geometry.  Requiring a strong maze gate prevents the small residual
+        left by stair suppression from accumulating a false contact streak.
+        """
+        contact, gate = self._maze_body_contact_components(
+            threshold=threshold,
+            maze_goal_dist_gate=maze_goal_dist_gate,
+            phase_gate_floor=phase_gate_floor,
+            stair_suppression=stair_suppression,
+        )
+        active = (contact > 0.0) & (gate > 0.5) & ~self._done_mask()
+        steps = getattr(self.env, "_maze_body_contact_steps", None)
+        if steps is None or steps.shape != contact.shape:
+            steps = torch.zeros_like(contact, dtype=torch.long)
+        steps = torch.where(active, steps + 1, torch.zeros_like(steps))
+        self.env._maze_body_contact_steps = steps.clone()
+
+        persistence = torch.clamp(
+            torch.relu(steps.float() - float(grace_steps))
+            / max(float(ramp_steps), 1.0),
+            0.0,
+            1.0,
+        )
+        severity = torch.clamp(
+            contact / max(float(contact_scale), 1.0e-6),
+            0.0,
+            1.0,
+        )
+        return persistence * severity * gate
 
     def _reward_wall_stall_penalty(
         self,
