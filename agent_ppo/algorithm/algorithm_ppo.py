@@ -133,6 +133,12 @@ class AlgorithmPPO:
         self.hard_reference_recovery_alpha = float(
             getattr(Config.CURRENT, "hard_reference_recovery_alpha", 0.02)
         )
+        self.hard_reference_actor_update_scale_min = float(
+            getattr(Config.CURRENT, "hard_reference_actor_update_scale_min", 0.20)
+        )
+        self.hard_reference_actor_update_scale_max = float(
+            getattr(Config.CURRENT, "hard_reference_actor_update_scale_max", 0.50)
+        )
         self.hard_reference_lr_decay = float(
             getattr(Config.CURRENT, "hard_reference_lr_decay", 0.5)
         )
@@ -379,30 +385,49 @@ class AlgorithmPPO:
                 max_observed_reference_kl = max(
                     max_observed_reference_kl, reference_kl_value
                 )
+            guarded_reference_batch = False
+            actor_update_scale = 1.0
             if self.hard_reference_kl > 0.0 and reference_kl > self.hard_reference_kl:
                 num_reference_guarded_batches += 1
+                guarded_reference_batch = True
+                min_scale = min(
+                    max(self.hard_reference_actor_update_scale_min, 0.0),
+                    1.0,
+                )
+                max_scale = min(
+                    max(self.hard_reference_actor_update_scale_max, min_scale),
+                    1.0,
+                )
+                actor_update_scale = float(
+                    torch.clamp(
+                        self.hard_reference_kl / (reference_kl.detach() + 1.0e-6),
+                        min=min_scale,
+                        max=max_scale,
+                    ).item()
+                )
                 if self.logger:
                     self.logger.warning(
-                        f"[PPO] reference KL hard guard recovered actor and skipped "
-                        f"mini-batch: kl={reference_kl.item():.6f}, "
+                        f"[PPO] reference KL hard guard scaled actor update: "
+                        f"kl={reference_kl.item():.6f}, "
                         f"hard={self.hard_reference_kl:.6f}, "
+                        f"scale={actor_update_scale:.3f}, "
                         f"alpha={self.hard_reference_recovery_alpha:.6f}"
                     )
-                self._blend_actor_towards_reference(
-                    reference_kl,
-                    override_alpha=self.hard_reference_recovery_alpha,
-                )
-                continue
 
             # Combine losses
             # 组合损失
-            loss = (
+            actor_loss = (
                 surrogate_loss
-                + self.value_loss_coef * value_loss
                 - self.entropy_coef * entropy_batch.mean()
                 + self.action_anchor_coef * action_anchor_loss
                 + self.reference_kl_coef * reference_kl
             )
+            # Keep the critic update alive, but shrink only the actor-side
+            # update when reference KL is high.  Previously this branch
+            # skipped the entire minibatch, which produced the observed
+            # 0.1--0.2 applied-update ratio and prevented safety rewards from
+            # changing the policy at all.
+            loss = actor_update_scale * actor_loss + self.value_loss_coef * value_loss
 
             # NaN/Inf guard: skip this mini-batch update entirely if loss is invalid
             # NaN/Inf 防护：如果 loss 非法则跳过此 mini-batch 更新，避免坏梯度写入参数
@@ -439,7 +464,13 @@ class AlgorithmPPO:
 
             nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
             self.optimizer.step()
-            self._blend_actor_towards_reference(reference_kl)
+            if guarded_reference_batch:
+                self._blend_actor_towards_reference(
+                    reference_kl,
+                    override_alpha=self.hard_reference_recovery_alpha,
+                )
+            else:
+                self._blend_actor_towards_reference(reference_kl)
 
             # Clamp action std: replace NaN/Inf, then enforce configured bounds.
             # 清洗并夹住 std：替换 NaN/Inf，然后限制到配置的上下限。

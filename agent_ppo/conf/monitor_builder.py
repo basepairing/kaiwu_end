@@ -557,6 +557,7 @@ def build_monitor():
             .add_metric(metrics_name="reward_stair_transition_stability", expr="avg(reward_stair_transition_stability{})")
             .end_panel()
         .add_panel(name="坡楼识别比例", name_en="rl_phase_terrain_ratio", type="line")
+            .add_metric(metrics_name="rl_phase_flat_ratio", expr="avg(rl_phase_flat_ratio{})")
             .add_metric(metrics_name="rl_phase_slope_ratio", expr="avg(rl_phase_slope_ratio{})")
             .add_metric(metrics_name="rl_phase_stairs_ratio", expr="avg(rl_phase_stairs_ratio{})")
             .end_panel()

@@ -70,10 +70,16 @@ def classify_pre_maze_terrain_from_height_scan(obs, rl_nav_conf: dict):
     terrain_like = is_uniform & not_wall & (
         step_strength > float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
     )
-    stair_like = terrain_like & (
-        (step_strength > float(rl_nav_conf.get("terrain_stair_delta_threshold", 0.10)))
-        | (second_diff > float(rl_nav_conf.get("terrain_stair_second_diff_threshold", 0.055)))
+    stair_step = step_strength > float(rl_nav_conf.get("terrain_stair_delta_threshold", 0.10))
+    noisy_stair = (
+        (second_diff > float(rl_nav_conf.get("terrain_stair_second_diff_threshold", 0.055)))
+        & (
+            step_strength
+            > float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
+            * float(rl_nav_conf.get("terrain_stair_second_diff_min_step_scale", 2.5))
+        )
     )
+    stair_like = terrain_like & (stair_step | noisy_stair)
     slope_like = terrain_like & ~stair_like & (
         sign_consistency > float(rl_nav_conf.get("terrain_slope_sign_consistency_threshold", 0.55))
     )

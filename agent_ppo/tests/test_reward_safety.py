@@ -272,6 +272,10 @@ class BodyWallClearanceTests(unittest.TestCase):
         self.assertEqual(config["rl_navigation"]["stairs_lin_vel_x"], [0.27, 0.37])
         self.assertEqual(config["rl_navigation"]["terrain_step_quantile"], 0.70)
         self.assertEqual(config["rl_navigation"]["terrain_slope_delta_threshold"], 0.020)
+        self.assertEqual(
+            config["rl_navigation"]["terrain_stair_second_diff_min_step_scale"],
+            2.5,
+        )
         self.assertLess(rewards["command_speed_overshoot"]["weight"], 0.0)
         self.assertLess(rewards["maze_contact_duration"]["weight"], 0.0)
         self.assertLessEqual(rewards["maze_body_contact"]["weight"], -3.0)

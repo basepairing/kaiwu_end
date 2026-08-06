@@ -203,6 +203,8 @@ class TrackNavConfig(LocomotionConfig):
     hard_reference_kl = 0.080
     # Recover instead of permanently skipping every minibatch above hard KL.
     hard_reference_recovery_alpha = 0.02
+    hard_reference_actor_update_scale_min = 0.20
+    hard_reference_actor_update_scale_max = 0.50
     hard_reference_lr_decay = 0.80
     hard_reference_min_lr = 2e-5
     # A few guarded minibatches are expected near hard KL and should be fixed

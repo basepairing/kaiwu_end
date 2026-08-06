@@ -1134,10 +1134,19 @@ def _infer_pre_maze_terrain_type_from_obs(obs, usr_conf):
     terrain_like = is_uniform & not_wall & (
         step_strength > float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
     )
-    stair_like = terrain_like & (
-        (step_strength > float(rl_nav_conf.get("terrain_stair_delta_threshold", 0.10)))
-        | (second_diff > float(rl_nav_conf.get("terrain_stair_second_diff_threshold", 0.055)))
+    stair_step = step_strength > float(rl_nav_conf.get("terrain_stair_delta_threshold", 0.10))
+    noisy_stair = (
+        (second_diff > float(rl_nav_conf.get("terrain_stair_second_diff_threshold", 0.055)))
+        & (
+            step_strength
+            > float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
+            * float(rl_nav_conf.get("terrain_stair_second_diff_min_step_scale", 2.5))
+        )
     )
+    # A large second difference by itself is often depth noise on a smooth
+    # slope.  Require meaningful per-column height jumps before assigning the
+    # stair command; otherwise all rough terrain collapses into stairs.
+    stair_like = terrain_like & (stair_step | noisy_stair)
     slope_like = terrain_like & ~stair_like & (
         sign_consistency > float(rl_nav_conf.get("terrain_slope_sign_consistency_threshold", 0.55))
     )
@@ -1370,6 +1379,7 @@ def _apply_phase_conditioned_command(
     return obs, critic_obs, {
         "rl_phase_command_vx": command[:, 0].detach(),
         "rl_phase_maze_ratio": maze_phase.float().detach(),
+        "rl_phase_flat_ratio": ((~maze_phase) & (terrain_id == 0)).float().detach(),
         "rl_phase_slope_ratio": (terrain_id == 1).float().detach(),
         "rl_phase_stairs_ratio": (terrain_id == 2).float().detach(),
     }
