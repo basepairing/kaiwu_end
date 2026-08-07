@@ -19,6 +19,10 @@ import torch
 from collections import deque, defaultdict
 
 from agent_ppo.feature.track_sim2real import TrackSim2RealAugmenter
+from agent_ppo.feature.phase_semantics import (
+    classify_pre_maze_terrain_from_height_scan,
+    terrain_scan_stats_from_height_scan,
+)
 
 
 class VelocityStageCurriculum:
@@ -1098,63 +1102,8 @@ def _reshape_height_scan_from_obs(obs, usr_conf):
 
 
 def _infer_pre_maze_terrain_type_from_obs(obs, usr_conf):
-    """Classify non-maze terrain into flat, slope, or stairs from the height scan."""
-    grid = _reshape_height_scan_from_obs(obs, usr_conf)
-    if grid is None:
-        return None
-
-    rl_nav_conf = usr_conf.get("rl_navigation", {})
-    row_start = max(int(rl_nav_conf.get("terrain_row_start", 3)), 0)
-    row_end = min(int(rl_nav_conf.get("terrain_row_end", 13)), grid.shape[1])
-    front_cols = min(int(rl_nav_conf.get("terrain_front_cols", 8)), grid.shape[2])
-    if row_end <= row_start or front_cols <= 1:
-        return None
-
-    sector = grid[:, row_start:row_end, :front_cols]
-    if sector.shape[1] == 0 or sector.shape[2] <= 1:
-        return None
-
-    lateral_std = sector.std(dim=1, unbiased=False).mean(dim=1)
-    dx = sector[:, :, 1:] - sector[:, :, :-1]
-    abs_dx = dx.abs()
-    if abs_dx.numel() == 0:
-        return None
-
-    q = float(rl_nav_conf.get("terrain_step_quantile", 0.85))
-    q = min(max(q, 0.0), 1.0)
-    step_strength = torch.quantile(abs_dx.flatten(1), q, dim=1)
-    sign_consistency = dx.mean(dim=(1, 2)).abs() / (abs_dx.mean(dim=(1, 2)) + 1e-6)
-    if dx.shape[2] > 1:
-        second_diff = (dx[:, :, 1:] - dx[:, :, :-1]).abs().mean(dim=(1, 2))
-    else:
-        second_diff = torch.zeros(obs.shape[0], device=obs.device, dtype=obs.dtype)
-
-    is_uniform = lateral_std < float(rl_nav_conf.get("terrain_lateral_std_threshold", 0.18))
-    not_wall = sector.amin(dim=(1, 2)) > float(rl_nav_conf.get("terrain_wall_height_threshold", -1.05))
-    terrain_like = is_uniform & not_wall & (
-        step_strength > float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
-    )
-    stair_step = step_strength > float(rl_nav_conf.get("terrain_stair_delta_threshold", 0.10))
-    noisy_stair = (
-        (second_diff > float(rl_nav_conf.get("terrain_stair_second_diff_threshold", 0.055)))
-        & (
-            step_strength
-            > float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
-            * float(rl_nav_conf.get("terrain_stair_second_diff_min_step_scale", 2.5))
-        )
-    )
-    # A large second difference by itself is often depth noise on a smooth
-    # slope.  Require meaningful per-column height jumps before assigning the
-    # stair command; otherwise all rough terrain collapses into stairs.
-    stair_like = terrain_like & (stair_step | noisy_stair)
-    slope_like = terrain_like & ~stair_like & (
-        sign_consistency > float(rl_nav_conf.get("terrain_slope_sign_consistency_threshold", 0.55))
-    )
-
-    terrain_id = torch.zeros(obs.shape[0], dtype=torch.long, device=obs.device)
-    terrain_id = torch.where(slope_like, torch.ones_like(terrain_id), terrain_id)
-    terrain_id = torch.where(stair_like, torch.full_like(terrain_id, 2), terrain_id)
-    return terrain_id
+    """Use the shared scan classifier for rollout and worker-gate consistency."""
+    return classify_pre_maze_terrain_from_height_scan(obs, usr_conf.get("rl_navigation", {}))
 
 
 def _build_phase_command_fallback(obs, maze_phase, usr_conf, dtype):
@@ -1257,6 +1206,7 @@ def _apply_phase_conditioned_command(
     terrain_id = _infer_pre_maze_terrain_type_from_obs(obs, usr_conf)
     if terrain_id is None:
         terrain_id = torch.zeros(obs.shape[0], dtype=torch.long, device=obs.device)
+    terrain_stats = terrain_scan_stats_from_height_scan(obs, rl_nav_conf)
 
     command = state["command"]
     if update_state:
@@ -1376,13 +1326,26 @@ def _apply_phase_conditioned_command(
     if update_env_command:
         _override_env_base_velocity_command(env, command, logger)
 
-    return obs, critic_obs, {
+    phase_stats = {
         "rl_phase_command_vx": command[:, 0].detach(),
         "rl_phase_maze_ratio": maze_phase.float().detach(),
         "rl_phase_flat_ratio": ((~maze_phase) & (terrain_id == 0)).float().detach(),
         "rl_phase_slope_ratio": (terrain_id == 1).float().detach(),
         "rl_phase_stairs_ratio": (terrain_id == 2).float().detach(),
     }
+    if terrain_stats is not None:
+        # Raw values make classifier drift visible in the training dashboard;
+        # they are diagnostics only and never enter the actor observation.
+        for name in (
+            "step_strength",
+            "second_diff",
+            "sign_consistency",
+            "profile_edge_mean",
+            "profile_edge_concentration",
+            "profile_edge_count",
+        ):
+            phase_stats[f"terrain_{name}"] = terrain_stats[name].detach()
+    return obs, critic_obs, phase_stats
 
 
 def _apply_navigation_controller_command(

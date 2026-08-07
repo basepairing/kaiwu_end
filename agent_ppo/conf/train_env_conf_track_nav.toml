@@ -100,20 +100,20 @@ enabled = false # 关闭手写导航器；当前要求纯 RL 学 Track。
 
 [rl_navigation] # PPO workflow 里的阶段速度锚点配置。
 phase_command_enabled = true # 开启阶段速度锚点，会覆盖 obs/command 里的前进速度锚点。
-pre_maze_lin_vel_x = [0.46, 0.56] # 开阔段保持平台时间分，但不沿用近期0.60m/s的全局激进锚点。
-slope_lin_vel_x = [0.28, 0.38] # 坡底和连续坡提高推进动量，减少姿态恢复后原地磨蹭。
-stairs_lin_vel_x = [0.27, 0.37] # 上阶提高约0.04m/s；下楼仍由自适应下行范围单独限速。
+pre_maze_lin_vel_x = [0.52, 0.66] # 提高开阔段训练速度，拉回时间分；真机仍由部署限速控制。
+slope_lin_vel_x = [0.36, 0.48] # 坡底和连续坡提高推进动量，减少姿态恢复后原地磨蹭。
+stairs_lin_vel_x = [0.35, 0.47] # 上阶提高推进速度；下楼仍由自适应下行范围单独限速。
 stair_adaptive_speed_enabled = true # 不依赖仿真难度标签，按实时几何风险连续调速。
 stair_adaptive_risk_low = 0.045 # 小于该几何起伏视作近似平缓。
 stair_adaptive_risk_high = 0.20 # 达到该起伏时使用完整高风险策略。
-stair_adaptive_up_speed_min = 0.31 # 上楼起步速度，避免坡底抬腿但不向前推进。
-stair_adaptive_up_speed_max = 0.52 # 只给确认的上楼几何短时推进，不扩散到迷宫。
+stair_adaptive_up_speed_min = 0.35 # 上楼起步速度，避免坡底抬腿但不向前推进。
+stair_adaptive_up_speed_max = 0.58 # 只给确认的上楼几何短时推进，不扩散到迷宫。
 stair_adaptive_down_speed_max = 0.24 # 缓台阶下行速度。
 stair_adaptive_down_speed_min = 0.14 # 陡台阶下行最低速度。
-stair_adaptive_unknown_speed_min = 0.28 # 坡底方向暂不明确时仍保留起步动量。
-stair_adaptive_unknown_speed_max = 0.37
+stair_adaptive_unknown_speed_min = 0.32 # 坡底方向暂不明确时仍保留起步动量。
+stair_adaptive_unknown_speed_max = 0.42
 stair_adaptive_speed_alpha = 0.18 # 低通滤波，抑制深度噪声造成的命令摆动。
-maze_lin_vel_x = [0.14, 0.24] # 迷宫回到安全速度带；重点学习留净距而不是贴墙抢时间。
+maze_lin_vel_x = [0.18, 0.28] # 迷宫小幅提速，仍保留低于开阔段的安全速度带。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
 goal_command_enabled = true # 用 Track 三维目标生成与真机 UWB 同语义的平滑速度/yaw 训练锚点。
@@ -137,6 +137,8 @@ terrain_slope_delta_threshold = 0.020 # 缓坡最小高度变化阈值。
 terrain_stair_delta_threshold = 0.10 # 楼梯高度变化最小阈值。
 terrain_stair_second_diff_threshold = 0.055 # 楼梯二阶高度差阈值；用于识别一阶一阶的台阶。
 terrain_stair_second_diff_min_step_scale = 2.5 # 二阶差只有在单列高度跳变足够大时才判为楼梯，避免缓坡噪声误判。
+terrain_stair_min_edge_count = 2 # 至少需要两个列方向的离散高度边缘，单个噪声跳变不判楼梯。
+terrain_stair_edge_concentration_min = 1.65 # 楼梯边缘应集中在少数列；缓坡的列间梯度更均匀。
 terrain_slope_sign_consistency_threshold = 0.45 # 放宽缓坡方向一致性，保留连续趋势即可识别。
 eval_command_override = true # 评估时也强制使用稳定速度命令，避免被平台随机命令干扰。
 eval_command = [0.55, 0.0, 0.0] # 接近yz@win13高分锚点，只靠地形门控在坡楼梯局部提速。
@@ -262,7 +264,7 @@ force_scale = 180.0
 [rewards.base_speed_limit] # 实际机身速度超过真机目标时惩罚。
 weight = -8.0 # 加强真机速度上限，避免扰动训练演化成高速冲刺策略。
 [rewards.base_speed_limit.params]
-max_forward_speed = 0.55
+max_forward_speed = 0.70
 max_lateral_speed = 0.12
 max_yaw_rate = 0.50 # 限制实际机身转速，防止小命令产生高速原地旋转。
 
@@ -424,7 +426,7 @@ posture_weight = 0.55 # 综合引导中姿态比例；当前更偏向姿态评�
 [rewards.forward_heading_velocity] # 朝自身前方移动奖励。
 weight = 0.15 # 只作轻量步态先验，主导航交给安全目标进展。
 [rewards.forward_heading_velocity.params] # 朝前移动参数。
-target_speed = 0.50 # 平地奖励对齐0.5m/s，避免策略被旧0.3m/s上限压成磨蹭步态。
+target_speed = 0.60 # 与新的开阔段命令锚点一致，避免速度奖励继续把策略压在0.5m/s以下。
 max_reward = 1.0 # 此项单步奖励上限。
 
 [rewards.backward_penalty] # 后退惩罚。
@@ -440,7 +442,7 @@ std = 0.75 # 目标方向误差容忍度；越小越要求正对目标。
 [rewards.goal_velocity_projection] # 朝目标方向的速度投影奖励。
 weight = 1.00 # 提高朝目标方向的有效速度，减少走得动但完成不了。
 [rewards.goal_velocity_projection.params] # 目标速度投影参数。
-max_speed = 0.55 # 与平地命令上限一致，楼梯速度仍由地形门控限制。
+max_speed = 0.70 # 与新的平地命令上限一致，楼梯速度仍由地形门控限制。
 
 [rewards.goal_backtrack_penalty] # 远离目标惩罚。
 weight = -0.65 # 以真实目标距离回退为主，压制贴墙横移和绕圈伪进展。
@@ -490,7 +492,7 @@ weight = 9.0 # 同一条腿同时抬高并前摆，强化完整跨阶动作。
 command_name = "base_velocity"
 min_command = 0.10
 target_clearance = 0.15 # 给真机执行器滞后保留额外净空，同时仍要求向前跨沿。
-target_forward_speed = 0.36
+target_forward_speed = 0.42
 high_difficulty_boost = 3.5
 boost_start_level = 6.0
 
@@ -700,16 +702,19 @@ maze_goal_dist_gate = 20.0
 maze_gate_obstacle_threshold = -0.30
 
 [rewards.obstacle_clearance]
-weight = -1.60
+weight = -2.00
 [rewards.obstacle_clearance.params]
 obstacle_threshold = -0.24
 front_cols = 12
 body_y_start = 2
 body_y_end = 14
-wall_score_threshold = 0.10
+wall_score_threshold = 0.08
 temperature = 0.20
 safe_speed = 0.16
 impact_speed = 0.52
+turn_deficit_yaw = 0.12 # 侧墙存在时至少需要这一级偏航速度才算开始主动避让。
+turn_alignment_sigma = 0.28 # 转向对齐的平滑尺度，避免零偏航附近奖励抖动。
+turn_penalty_gain = 0.75 # 前进且未向开阔侧转向时增加净空惩罚。
 maze_goal_dist_gate = 20.0
 maze_gate_obstacle_threshold = -0.30
 
@@ -717,21 +722,22 @@ maze_gate_obstacle_threshold = -0.30
 # 不拼接到观测，因此不会改变Teacher/LBC/ONNX输入契约。
 # 楼梯门控会将该项压到接近零，因此不会牺牲跨阶速度或把台阶误当成墙。
 [rewards.body_wall_clearance]
-weight = -2.40 # 速度无关地保护肩/髋安全包络，慢速擦墙也会持续扣分。
+weight = -3.20 # 速度无关地保护肩/髋安全包络，慢速擦墙也会持续扣分。
 [rewards.body_wall_clearance.params]
 obstacle_threshold = -0.24
 near_x_start = 0
 near_x_end = 10
 protected_half_width_rows = 2.0
-clearance_buffer_rows = 3.0
+clearance_buffer_rows = 4.0
 topk_cells = 3
-wall_score_threshold = 0.10
+wall_score_threshold = 0.08
 temperature = 0.20
 stair_suppression = 0.98
 nav_preview_weight = 0.20
 maze_goal_dist_gate = 20.0
 phase_gate_floor = 0.35
 maze_gate_obstacle_threshold = -0.30
+approach_gain = 1.5 # 只在机身净距变差时额外惩罚，避免静态安全距离继续压低时间分。
 
 [rewards.wall_proximity] # 靠墙过近惩罚。
 weight = -0.12 # 提前约束贴墙和擦墙，同时保留楼梯形态门控。

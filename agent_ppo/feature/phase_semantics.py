@@ -26,7 +26,14 @@ def estimate_maze_phase_from_goal_feature(obs, rl_nav_conf: dict):
     return goal_dist < goal_dist_gate
 
 
-def classify_pre_maze_terrain_from_height_scan(obs, rl_nav_conf: dict):
+def terrain_scan_stats_from_height_scan(obs, rl_nav_conf: dict):
+    """Return robust, policy-visible terrain features used by every phase gate.
+
+    The old gate used a high quantile of all pixel-to-pixel differences.  A
+    smooth slope with depth noise therefore looked like stairs.  We additionally
+    inspect the row-averaged profile: stairs have sparse, concentrated edges,
+    while a slope has a comparatively uniform derivative.
+    """
     if obs is None or not hasattr(obs, "shape"):
         return None
 
@@ -65,19 +72,59 @@ def classify_pre_maze_terrain_from_height_scan(obs, rl_nav_conf: dict):
     else:
         second_diff = torch.zeros(obs.shape[0], device=obs.device, dtype=obs.dtype)
 
-    is_uniform = lateral_std < float(rl_nav_conf.get("terrain_lateral_std_threshold", 0.18))
-    not_wall = sector.amin(dim=(1, 2)) > float(rl_nav_conf.get("terrain_wall_height_threshold", -1.05))
-    terrain_like = is_uniform & not_wall & (
-        step_strength > float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
+    # Average over the lateral direction before detecting discrete steps.  This
+    # suppresses isolated depth-camera pixels and keeps thin walls out of the
+    # terrain classifier.
+    profile_dx = sector.mean(dim=1)[:, 1:] - sector.mean(dim=1)[:, :-1]
+    profile_abs_dx = profile_dx.abs()
+    profile_edge_mean = profile_abs_dx.mean(dim=1)
+    profile_edge_max = profile_abs_dx.amax(dim=1)
+    profile_edge_concentration = profile_edge_max / (profile_edge_mean + 1e-6)
+    stair_delta = float(rl_nav_conf.get("terrain_stair_delta_threshold", 0.10))
+    edge_count = (profile_abs_dx > stair_delta).sum(dim=1)
+
+    return {
+        "lateral_std": lateral_std,
+        "step_strength": step_strength,
+        "sign_consistency": sign_consistency,
+        "second_diff": second_diff,
+        "profile_edge_mean": profile_edge_mean,
+        "profile_edge_max": profile_edge_max,
+        "profile_edge_concentration": profile_edge_concentration,
+        "profile_edge_count": edge_count.to(dtype=obs.dtype),
+        "sector_min": sector.amin(dim=(1, 2)),
+    }
+
+
+def classify_pre_maze_terrain_from_height_scan(obs, rl_nav_conf: dict):
+    stats = terrain_scan_stats_from_height_scan(obs, rl_nav_conf)
+    if stats is None:
+        return None
+
+    step_strength = stats["step_strength"]
+    second_diff = stats["second_diff"]
+    sign_consistency = stats["sign_consistency"]
+    is_uniform = stats["lateral_std"] < float(rl_nav_conf.get("terrain_lateral_std_threshold", 0.18))
+    not_wall = stats["sector_min"] > float(rl_nav_conf.get("terrain_wall_height_threshold", -1.05))
+    slope_delta = float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
+    terrain_like = is_uniform & not_wall & (step_strength > slope_delta)
+
+    # A stair must contain multiple concentrated, column-aligned jumps.  A
+    # single large second difference is deliberately insufficient: it is the
+    # signature of a noisy smooth slope in the current camera scan.
+    min_edges = max(int(rl_nav_conf.get("terrain_stair_min_edge_count", 2)), 1)
+    concentration_min = float(rl_nav_conf.get("terrain_stair_edge_concentration_min", 1.65))
+    repeated_edges = (
+        (stats["profile_edge_count"] >= min_edges)
+        & (stats["profile_edge_concentration"] >= concentration_min)
     )
-    stair_step = step_strength > float(rl_nav_conf.get("terrain_stair_delta_threshold", 0.10))
+    stair_step = (
+        step_strength > float(rl_nav_conf.get("terrain_stair_delta_threshold", 0.10))
+    ) & repeated_edges
     noisy_stair = (
         (second_diff > float(rl_nav_conf.get("terrain_stair_second_diff_threshold", 0.055)))
-        & (
-            step_strength
-            > float(rl_nav_conf.get("terrain_slope_delta_threshold", 0.035))
-            * float(rl_nav_conf.get("terrain_stair_second_diff_min_step_scale", 2.5))
-        )
+        & (step_strength > slope_delta * float(rl_nav_conf.get("terrain_stair_second_diff_min_step_scale", 2.5)))
+        & repeated_edges
     )
     stair_like = terrain_like & (stair_step | noisy_stair)
     slope_like = terrain_like & ~stair_like & (
@@ -148,19 +195,15 @@ def nan_terrain_gate_from_height_scan(obs, rl_nav_conf: dict):
         step_delta = front_z - near_z
 
     wall_like = edge_sharpness > float(rl_nav_conf.get("nan_gate_wall_edge_threshold", 0.30))
-    stair_like = (
-        (edge_sharpness >= float(rl_nav_conf.get("nan_gate_stair_edge_threshold", 0.040)))
-        & (edge_locality >= float(rl_nav_conf.get("nan_gate_stair_locality_threshold", 0.30)))
-        & (slope_smoothness <= float(rl_nav_conf.get("nan_gate_stair_smoothness_max", 0.45)))
-        & (~wall_like)
-    )
-    slope_like = (
-        (edge_mean >= float(rl_nav_conf.get("nan_gate_slope_edge_mean_min", 0.006)))
-        & (slope_smoothness >= float(rl_nav_conf.get("nan_gate_slope_smoothness_min", 0.60)))
-        & (edge_sharpness <= float(rl_nav_conf.get("nan_gate_slope_edge_max", 0.070)))
-        & (~wall_like)
-        & (~stair_like)
-    )
+    # Keep the command phase semantics identical to the training-side gate.
+    # The previous worker-only classifier used edge locality and classified
+    # smooth ramps as stairs; use the shared profile classifier here and only
+    # retain this gate's wall override.
+    shared_terrain_id = classify_pre_maze_terrain_from_height_scan(obs, rl_nav_conf)
+    if shared_terrain_id is None:
+        shared_terrain_id = torch.zeros(num_envs, dtype=torch.long, device=grid.device)
+    slope_like = (shared_terrain_id == 1) & (~wall_like)
+    stair_like = (shared_terrain_id == 2) & (~wall_like)
 
     difficulty_signal = torch.where(stair_like, edge_sharpness, step_delta.abs())
     stair_low = float(rl_nav_conf.get("stairs_difficulty_low_threshold", rl_nav_conf.get("nan_gate_difficulty_low_threshold", 0.09)))

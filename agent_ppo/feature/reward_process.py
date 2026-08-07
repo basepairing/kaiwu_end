@@ -2403,6 +2403,9 @@ class RewardProcess(RewardProcessBase):
         temperature: float = 0.20,
         safe_speed: float = 0.16,
         impact_speed: float = 0.52,
+        turn_deficit_yaw: float = 0.12,
+        turn_alignment_sigma: float = 0.28,
+        turn_penalty_gain: float = 0.75,
         maze_goal_dist_gate: float = 20.0,
         maze_gate_obstacle_threshold: float = -0.30,
     ):
@@ -2440,6 +2443,46 @@ class RewardProcess(RewardProcessBase):
         # Preserve a small gradient even while slowing down; otherwise the
         # policy can learn to freeze in front of a wall.
         speed_factor = 0.20 + 0.80 * torch.square(speed_ratio)
+
+        # A front obstacle alone only teaches braking.  In the maze the
+        # policy also needs a directional signal: if the left side is blocked,
+        # turn right, and vice versa.  Use a lateral wall imbalance to derive
+        # that signal and penalize forward motion when the actual yaw rate is
+        # not yet turning away.  This is reward-only shaping; no extra sensor
+        # is appended to the actor/LBC observation contract.
+        rows = int(grid.shape[1])
+        side_width = max(1, rows // 3)
+        wall_prob_full = torch.sigmoid(
+            (float(obstacle_threshold) - grid[:, :, :cols])
+            / max(float(temperature), 1.0e-6)
+        )
+        left_risk = wall_prob_full[:, :side_width, :].mean(dim=(1, 2))
+        right_risk = wall_prob_full[:, -side_width:, :].mean(dim=(1, 2))
+        side_imbalance = torch.abs(left_risk - right_risk)
+        side_gate = torch.clamp(
+            (side_imbalance - 0.08) / 0.25,
+            0.0,
+            1.0,
+        )
+        # Positive yaw moves away from a right-side wall; negative yaw moves
+        # away from a left-side wall.
+        desired_turn_sign = torch.sign(right_risk - left_risk)
+        actual_yaw = robot.data.root_ang_vel_b[:, 2]
+        turn_toward_open = desired_turn_sign * actual_yaw
+        turn_deficit = torch.clamp(
+            (float(turn_deficit_yaw) - turn_toward_open)
+            / max(float(turn_deficit_yaw), 1.0e-3),
+            0.0,
+            1.0,
+        )
+        # Smoothly forgive the penalty as the robot turns in the safe
+        # direction; avoid a hard sign switch around zero yaw.
+        turn_alignment = torch.exp(
+            -torch.square(torch.relu(turn_toward_open))
+            / max(float(turn_alignment_sigma) ** 2, 1.0e-6)
+        )
+        turn_deficit = turn_deficit * (0.5 + 0.5 * turn_alignment)
+        turn_factor = 1.0 + float(turn_penalty_gain) * side_gate * turn_deficit
         gate = self._maze_context_gate(
             grid,
             goal_dist_gate=maze_goal_dist_gate,
@@ -2448,7 +2491,7 @@ class RewardProcess(RewardProcessBase):
             temperature=temperature,
             front_cols=max(cols, 10),
         )
-        return wall_intensity * speed_factor * (0.25 + 0.75 * gate)
+        return wall_intensity * speed_factor * turn_factor * (0.25 + 0.75 * gate)
 
     def _reward_body_wall_clearance(
         self,
@@ -2465,6 +2508,7 @@ class RewardProcess(RewardProcessBase):
         maze_goal_dist_gate: float = 20.0,
         phase_gate_floor: float = 0.35,
         maze_gate_obstacle_threshold: float = -0.30,
+        approach_gain: float = 1.5,
     ):
         """Penalize wall geometry inside a safety envelope around the body.
 
@@ -2552,11 +2596,37 @@ class RewardProcess(RewardProcessBase):
             total_risk = total_risk + float(nav_preview_weight) * clearance_risk(nav_grid)
 
         stair_gate = torch.clamp(self._stair_context_gate(), 0.0, 1.0)
-        return torch.clamp(
+        risk = torch.clamp(
             total_risk * (1.0 - float(stair_suppression) * stair_gate),
             0.0,
             1.0,
         )
+
+        # Static clearance cost alone can be satisfied by continuing along a
+        # wall at the same distance.  Keep that cost, but add a bounded,
+        # one-sided derivative when the body is moving into the wall.  This
+        # supplies an earlier escape gradient without increasing the cost of a
+        # stable, already-safe corridor traversal.
+        previous = getattr(self.env, "_body_wall_clearance_previous", None)
+        if previous is None or previous.shape != risk.shape:
+            previous = torch.zeros_like(risk)
+        # Lightweight reward unit-test environments may not expose Isaac
+        # Lab's termination manager; treat them as non-terminal here.
+        try:
+            done = self._done_mask().bool()
+        except Exception:
+            done = torch.zeros_like(risk, dtype=torch.bool)
+        approach = torch.relu(risk - previous) * (~done).to(risk.dtype)
+        # Apply the same stair suppression to the derivative.  Otherwise the
+        # first frame of a stair segment would reintroduce a large approach
+        # penalty even though the static wall risk was correctly suppressed.
+        approach = approach * (1.0 - float(stair_suppression) * stair_gate)
+        self.env._body_wall_clearance_previous = torch.where(
+            done,
+            torch.zeros_like(risk),
+            risk.detach(),
+        )
+        return torch.clamp(risk + float(approach_gain) * approach, 0.0, 1.0)
 
     def _reward_open_space(
         self,
