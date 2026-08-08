@@ -267,7 +267,7 @@ class BodyWallClearanceTests(unittest.TestCase):
         self.assertLess(rewards["maze_body_contact"]["weight"], 0.0)
         self.assertEqual(rewards["wall_collision"]["params"]["topk_cells"], 3)
         self.assertEqual(config["rl_navigation"]["eval_command"][0], 0.55)
-        self.assertEqual(config["rl_navigation"]["maze_lin_vel_x"], [0.18, 0.28])
+        self.assertEqual(config["rl_navigation"]["maze_lin_vel_x"], [0.16, 0.24])
         self.assertEqual(config["rl_navigation"]["slope_lin_vel_x"], [0.36, 0.48])
         self.assertEqual(config["rl_navigation"]["stairs_lin_vel_x"], [0.35, 0.47])
         self.assertEqual(config["rl_navigation"]["terrain_step_quantile"], 0.70)
@@ -292,13 +292,13 @@ class BodyWallClearanceTests(unittest.TestCase):
             rewards["body_wall_clearance"]["params"]["topk_cells"],
             3,
         )
-        self.assertEqual(
+        self.assertGreaterEqual(
             rewards["feet_clearance"]["params"]["stair_target_extra_height"],
-            0.025,
+            0.045,
         )
         self.assertGreaterEqual(
             rewards["stair_step_commitment"]["params"]["target_clearance"],
-            0.15,
+            0.18,
         )
 
 

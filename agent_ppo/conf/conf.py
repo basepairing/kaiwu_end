@@ -39,8 +39,8 @@ _VALID_TASKS = {"standard", "track"}
 
 _LBC_EVAL_CAMERA_TASK = "Unitree-Go2-Velocity-Camera"
 _LBC_EVAL_DEPTH_CAMERA = {
-    "offset_pos": [0.377246, 0.025511, 0.022645],
-    "offset_rot": [0.944077, 0.026107, 0.321230, -0.069630],
+    "offset_pos": [0.486886, 0.024533, 0.07989711],
+    "offset_rot": [0.995199, -0.001619, 0.097217, 0.01122511],
     "convention": "world",
 }
 
@@ -305,10 +305,9 @@ class Config:
 
     # Explicit stage selector for both training and evaluation.
     # 训练和评估均显式使用该阶段，避免环境名称误改模型结构。
-    # Stage 1: retrain the TrackNav PPO teacher with the wall-clearance and
-    # stair-transfer rewards.  Switch this explicitly back to
-    # TrackLBCLocoConfig only after selecting the new teacher checkpoint for
-    # Stage 2 distillation; task_name alone must not choose the architecture.
+    # Stage 1 teacher retraining is the active run.  Switch explicitly to
+    # TrackLBCLocoConfig only after exporting a new teacher checkpoint for
+    # Stage 3/4 distillation; task_name alone must not choose architecture.
     CURRENT = TrackNavConfig
 
     @staticmethod

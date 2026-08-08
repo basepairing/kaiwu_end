@@ -81,14 +81,15 @@ class LBCContractTests(unittest.TestCase):
     def test_track_lbc_camera_matches_evaluation_contract(self):
         self.assertEqual(
             self.conf["camera"]["depth_camera"]["offset_pos"],
-            [0.377246, 0.025511, 0.022645],
+            [0.486886, 0.024533, 0.079897],
         )
         self.assertEqual(
             self.conf["camera"]["depth_camera"]["offset_rot"],
-            [0.944077, 0.026107, 0.321230, -0.069630],
+            [0.995199, -0.001619, 0.097217, 0.011225],
         )
         self.assertTrue(self.conf["track_lbc_loco"]["sequence_training"])
         self.assertTrue(self.conf["track_lbc_loco"]["dagger_training"])
+        self.assertFalse(self.conf["track_lbc_loco"]["auto_stage_transition"])
         self.assertTrue(
             self.conf["track_lbc_loco"]["online_update_with_sequence"]
         )
@@ -126,7 +127,14 @@ class LBCContractTests(unittest.TestCase):
         )
         self.assertEqual(
             self.conf["track_lbc_loco"]["initialization_mode"],
-            "fresh_teacher",
+            "resume_student",
+        )
+        self.assertTrue(self.conf["track_lbc_loco"]["require_student_checkpoint"])
+        self.assertTrue(self.conf["track_lbc_loco"]["dagger_schedule_from_resume"])
+        self.assertEqual(self.conf["track_lbc_loco"]["resume_iterations"], 1000)
+        self.assertEqual(self.conf["track_lbc_loco"]["dagger_warmup_iterations"], 50)
+        self.assertAlmostEqual(
+            self.conf["track_lbc_loco"]["learning_rate"], 2.0e-5
         )
         self.assertEqual(self.conf["env"]["episode_length_s"], 120.0)
         self.assertEqual(
@@ -165,8 +173,8 @@ class LBCContractTests(unittest.TestCase):
                 persisted = tomllib.load(stream)
 
         expected_camera = {
-            "offset_pos": [0.377246, 0.025511, 0.022645],
-            "offset_rot": [0.944077, 0.026107, 0.321230, -0.069630],
+            "offset_pos": [0.486886, 0.024533, 0.07989711],
+            "offset_rot": [0.995199, -0.001619, 0.097217, 0.01122511],
             "convention": "world",
         }
         self.assertTrue(applied)

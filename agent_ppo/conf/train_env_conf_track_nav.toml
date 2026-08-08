@@ -113,7 +113,7 @@ stair_adaptive_down_speed_min = 0.14 # 陡台阶下行最低速度。
 stair_adaptive_unknown_speed_min = 0.32 # 坡底方向暂不明确时仍保留起步动量。
 stair_adaptive_unknown_speed_max = 0.42
 stair_adaptive_speed_alpha = 0.18 # 低通滤波，抑制深度噪声造成的命令摆动。
-maze_lin_vel_x = [0.18, 0.28] # 迷宫小幅提速，仍保留低于开阔段的安全速度带。
+maze_lin_vel_x = [0.16, 0.24] # 迷宫恢复安全速度带；平地/坡楼梯提速保持不变。
 phase_maze_goal_dist_gate = 20.0 # 用目标距离判断是否接近最后迷宫阶段；小于 20m 认为进入 maze 逻辑。
 phase_command_resample_steps = 240 # 阶段命令保持 240 个 step 再重采样；越大速度越稳定。
 goal_command_enabled = true # 用 Track 三维目标生成与真机 UWB 同语义的平滑速度/yaw 训练锚点。
@@ -378,7 +378,7 @@ min_command = 0.12
 stair_relief = 0.95
 
 [rewards.feet_clearance] # 摆动脚清障奖励。
-weight = 3.0 # 强力鼓励摆动腿抬高，优先解决高台阶抬腿不足。
+weight = 3.5 # 楼梯上下文提高净空梯度；平地仍由 stair_gate 抑制额外抬腿。
 [rewards.feet_clearance.params] # 摆动脚清障参数。
 command_name = "base_velocity" # 有速度命令时才启用清障奖励。
 target_height = 0.090 # 平地保留自然步态，检测到阶沿后再自适应提高目标脚高。
@@ -388,8 +388,8 @@ max_terrain_extra_height = 0.18 # 高阶目标净空最高约27cm，但达到目
 high_difficulty_boost = 3.50 # L7-L9大幅放大有效抬脚样本。
 boost_start_level = 6.0
 stair_context_boost = 1.50 # 楼梯上下文中进一步强化抬腿。
-front_foot_boost = 1.50 # 强化前脚先跨过阶沿并建立支撑。
-stair_target_extra_height = 0.025 # 仅在楼梯上下文增加2.5cm真机抬腿裕量，不改变平地步态。
+front_foot_boost = 1.70 # 前脚先跨过阶沿并建立支撑，避免四脚同时顶在立面前。
+stair_target_extra_height = 0.075 # 楼梯上下文额外保留约7.5cm动态净空（含执行器滞后/软腿变形），仅由 stair_gate 启用；平地目标不变。
 speed_height_scale = 0.01 # 速度越快，目标脚高略微增加。
 body_y_start = 5 # 高度扫描横向区域起始。
 body_y_end = 11 # 高度扫描横向区域结束。
@@ -487,11 +487,11 @@ high_difficulty_boost = 4.0
 boost_start_level = 6.0
 
 [rewards.stair_step_commitment]
-weight = 9.0 # 同一条腿同时抬高并前摆，强化完整跨阶动作。
+weight = 10.0 # 同一条腿同时抬高并前摆，强化完整跨阶动作。
 [rewards.stair_step_commitment.params]
 command_name = "base_velocity"
 min_command = 0.10
-target_clearance = 0.15 # 给真机执行器滞后保留额外净空，同时仍要求向前跨沿。
+target_clearance = 0.210 # 15cm 台阶上再留约6cm动态净空，强化前脚越过立面而非折叠顶住。
 target_forward_speed = 0.42
 high_difficulty_boost = 3.5
 boost_start_level = 6.0
@@ -712,9 +712,9 @@ wall_score_threshold = 0.08
 temperature = 0.20
 safe_speed = 0.16
 impact_speed = 0.52
-turn_deficit_yaw = 0.12 # 侧墙存在时至少需要这一级偏航速度才算开始主动避让。
+turn_deficit_yaw = 0.10 # 侧墙存在时较早识别主动避让，避免先顶墙再转向。
 turn_alignment_sigma = 0.28 # 转向对齐的平滑尺度，避免零偏航附近奖励抖动。
-turn_penalty_gain = 0.75 # 前进且未向开阔侧转向时增加净空惩罚。
+turn_penalty_gain = 0.35 # 温和增加未向开阔侧转向的净空惩罚，避免急转和冲墙耦合。
 maze_goal_dist_gate = 20.0
 maze_gate_obstacle_threshold = -0.30
 

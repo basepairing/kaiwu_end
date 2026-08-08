@@ -62,9 +62,12 @@ ang_vel_yaw = [-0.40, 0.40]
 enabled = false
 
 [track_lbc_loco]
-learning_rate = 1.0e-4
+# Stage 4 only: resume the latest student checkpoint for closed-loop DAgger.
+learning_rate = 2.0e-5
+apply_learning_rate_on_resume = true
+resume_iterations = 1000
 lr_min = 1.0e-5
-max_iterations = 1500
+max_iterations = 1800
 lr_schedule_iterations = 10000
 max_grad_norm = 1.0
 action_consistency_weight = 1.5
@@ -80,6 +83,8 @@ hard_sample_weight = 1.5
 latent_smooth_l1_beta = 1.0
 # Focus distillation on near-wall maze frames without changing the frozen
 # teacher or the public observation contract. A risk of 1 receives 3x weight.
+# Continuous near-wall risk in AlgorithmLBC; the existing 2x cap is retained
+# so the platform-facing training contract and gait balance stay unchanged.
 wall_sample_weight = 2.0
 wall_obstacle_threshold = -0.30
 wall_temperature = 0.12
@@ -90,10 +95,12 @@ log_interval = 20
 save_interval = 50
 save_time_interval_seconds = 180
 num_steps_per_env = 64
-# Fresh-teacher distillation: first fit on teacher trajectories, then hand
-# progressively longer closed-loop blocks to the student through DAgger.
+# Stage 4 student closed-loop fine-tuning only.
 student_drive = false
 dagger_training = true
+# Automatic Stage-3 -> Stage-4 switching is intentionally disabled for this
+# run; the student checkpoint is loaded explicitly below.
+auto_stage_transition = false
 sequence_training = true
 online_update_with_sequence = true
 online_update_interval = 1
@@ -111,9 +118,9 @@ sequence_epochs = 1
 command_dropout_prob = 0.08
 last_action_dropout_prob = 0.05
 student_input_dropout_ramp_iterations = 200
-initialization_mode = "fresh_teacher"
-require_student_checkpoint = false
-dagger_schedule_from_resume = false
+initialization_mode = "resume_student"
+require_student_checkpoint = true
+dagger_schedule_from_resume = true
 dagger_warmup_iterations = 50
 dagger_start_ratio = 0.05
 dagger_end_ratio = 1.0
@@ -129,16 +136,18 @@ pure_student_eval_start_iteration = 50
 enabled = true
 
 [lbc_real_sensor_augmentation.depth]
-# First establish the clean camera-to-latent mapping. Sensor-failure
-# augmentation is enabled in a later resume run after closed-loop convergence.
-pixel_dropout_prob = 0.0
-gaussian_noise_scale = 0.0
-block_occlusion_prob = 0.0
+# Keep a mostly clean mapping, but expose the student to the small depth
+# dropouts/occlusions seen on the real D435i.  This is intentionally mild so
+# it improves corner/obstacle robustness without changing the public camera
+# contract or making the simulator unrealistically blind.
+pixel_dropout_prob = 0.01
+gaussian_noise_scale = 0.005
+block_occlusion_prob = 0.03
 block_height = [12, 48]
 block_width = [20, 96]
-stale_burst_start_prob = 0.0
+stale_burst_start_prob = 0.002
 stale_burst_steps = [2, 8]
-zero_burst_start_prob = 0.0
+zero_burst_start_prob = 0.0003
 zero_burst_steps = [2, 6]
 
 [lbc_real_sensor_augmentation.uwb]
@@ -173,6 +182,6 @@ maze_goal_distance_m = 20.0
 maze_max_vx = 0.22
 
 [camera.depth_camera]
-offset_pos = [0.377246, 0.025511, 0.022645]
-offset_rot = [0.944077, 0.026107, 0.321230, -0.069630]
+offset_pos = [0.486886, 0.024533, 0.079897]
+offset_rot = [0.995199, -0.001619, 0.097217, 0.011225]
 convention = "world"

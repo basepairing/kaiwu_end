@@ -237,15 +237,35 @@ class AlgorithmLBC:
             return torch.ones_like(zeros), zeros
 
         grid = height_scan.reshape(batch_size, 16, 16)
-        obstacle = (grid < self.wall_obstacle_threshold).to(height_scan.dtype)
-        front = obstacle[:, 3:14, 0:6]
-        left = obstacle[:, 3:8, 0:6]
-        right = obstacle[:, 8:14, 0:6]
 
+        # Use a continuous clearance risk instead of a hard ``scan <
+        # threshold`` mask.  The privileged scan is ``sensor_z - hit_z``;
+        # values become negative as a wall/obstacle rises above the sensor.
+        # A hard threshold left near-wall samples just above -0.30 unweighted,
+        # which is exactly the regime where the visual student tends to brush
+        # a corner.  Subtract the flat-ground baseline so ordinary ground
+        # (scan ~= 0) remains risk-free while the transition is smooth.
         temperature = self.wall_temperature
-        front_signal = 1.0 - torch.exp(-front.mean(dim=(1, 2)) / temperature)
-        left_signal = 1.0 - torch.exp(-left.mean(dim=(1, 2)) / temperature)
-        right_signal = 1.0 - torch.exp(-right.mean(dim=(1, 2)) / temperature)
+        danger = torch.sigmoid(
+            (self.wall_obstacle_threshold - grid) / temperature
+        )
+        baseline = torch.sigmoid(
+            torch.as_tensor(
+                self.wall_obstacle_threshold / temperature,
+                device=grid.device,
+                dtype=grid.dtype,
+            )
+        )
+        danger = ((danger - baseline) / (1.0 - baseline).clamp_min(1.0e-6)).clamp(
+            min=0.0, max=1.0
+        )
+        front = danger[:, 3:14, 0:10]
+        left = danger[:, 3:8, 0:10]
+        right = danger[:, 8:14, 0:10]
+
+        front_signal = front.mean(dim=(1, 2))
+        left_signal = left.mean(dim=(1, 2))
+        right_signal = right.mean(dim=(1, 2))
         corner_signal = torch.minimum(left_signal, right_signal)
         wall_risk = torch.clamp(
             0.65 * front_signal + 0.35 * corner_signal,

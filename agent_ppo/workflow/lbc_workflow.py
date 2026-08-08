@@ -167,6 +167,19 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
 
     student_drive = bool(lbc_conf.get("student_drive", False))
     dagger_training = bool(lbc_conf.get("dagger_training", False))
+    # Unified runs opt into an explicit Stage-3 -> Stage-4 contract.  This
+    # keeps a stale ``dagger_training=false`` override from silently turning a
+    # fresh distillation job into a teacher-only run again.
+    auto_stage_transition = bool(
+        lbc_conf.get("auto_stage_transition", False)
+    )
+    if auto_stage_transition:
+        if student_drive:
+            raise ValueError(
+                "[LBC] auto_stage_transition requires student_drive=false; "
+                "student-only evaluation belongs to a separate run."
+            )
+        dagger_training = True
     sequence_training = bool(lbc_conf.get("sequence_training", False))
     online_update_with_sequence = bool(
         lbc_conf.get("online_update_with_sequence", True)
@@ -208,6 +221,17 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     dagger_warmup_iterations = max(
         0, int(lbc_conf.get("dagger_warmup_iterations", 0))
     )
+    stage4_learning_rate = lbc_conf.get("stage4_learning_rate")
+    if stage4_learning_rate is not None:
+        stage4_learning_rate = max(0.0, float(stage4_learning_rate))
+    stage4_lr_switch_iteration = max(
+        0,
+        int(
+            lbc_conf.get(
+                "stage4_lr_switch_iteration", dagger_warmup_iterations
+            )
+        ),
+    )
     dagger_min_block_steps = max(
         1, int(lbc_conf.get("dagger_min_block_steps", 50))
     )
@@ -247,14 +271,33 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         if getattr(algorithm, "student_checkpoint_loaded", False)
         else 0
     )
-    iterations_to_run = max(0, max_iterations - iteration_offset)
+    # A resumed DAgger run is a new phase, not a continuation of the original
+    # Stage-3 iteration budget.  ``resume_iterations`` lets the config request
+    # an explicit number of additional updates without guessing the checkpoint
+    # id (and avoids the common max_iterations == checkpoint_iteration ->
+    # zero-step failure).
+    resume_iterations = lbc_conf.get("resume_iterations")
+    if resume_iterations is not None:
+        resume_iterations = max(0, int(resume_iterations))
+        max_iterations = max(max_iterations, iteration_offset + resume_iterations)
+        iterations_to_run = resume_iterations
+    else:
+        iterations_to_run = max(0, max_iterations - iteration_offset)
 
     # LR override：toml 优先于 conf.py 的 stage.lr。
     override_lr = lbc_conf.get("learning_rate")
-    if override_lr is not None and not getattr(
-        algorithm, "optimizer_state_loaded", False
+    requested_lr = None
+    optimizer_state_loaded = bool(
+        getattr(algorithm, "optimizer_state_loaded", False)
+    )
+    apply_lr_on_resume = bool(
+        lbc_conf.get("apply_learning_rate_on_resume", False)
+    )
+    if override_lr is not None and (
+        not optimizer_state_loaded or apply_lr_on_resume
     ):
         override_lr = float(override_lr)
+        requested_lr = override_lr
         for pg in algorithm.optimizer.param_groups:
             pg["lr"] = override_lr
         if hasattr(algorithm, "learning_rate"):
@@ -262,6 +305,11 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         logger.info(
             f"[LBC] toml override learning_rate: stage.lr={stage.lr} -> {override_lr}"
         )
+        if optimizer_state_loaded:
+            logger.info(
+                f"[LBC] resume learning-rate override enabled: "
+                f"optimizer LR -> {override_lr:.3e}"
+            )
     elif override_lr is not None:
         logger.info(
             "[LBC] Exact resume keeps checkpoint optimizer LR "
@@ -353,6 +401,20 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
                 "[LBC] Legacy student checkpoint has no scheduler state; "
                 "the cosine schedule restarts from the restored optimizer LR"
             )
+        # Loading a checkpoint scheduler restores its old ``last_lr`` and can
+        # silently undo the explicit Stage-4 resume LR above.  Keep the phase
+        # position, but anchor the scheduler to the requested new LR.
+        if requested_lr is not None and optimizer_state_loaded:
+            for param_group in algorithm.optimizer.param_groups:
+                param_group["lr"] = requested_lr
+            if hasattr(algorithm, "learning_rate"):
+                algorithm.learning_rate = requested_lr
+            lr_scheduler.base_lrs = [
+                requested_lr for _ in lr_scheduler.base_lrs
+            ]
+            lr_scheduler._last_lr = [
+                requested_lr for _ in lr_scheduler._last_lr
+            ]
         algorithm.attach_lr_scheduler(lr_scheduler)
 
     logger.info(
@@ -366,6 +428,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"num_steps_per_env={num_steps_per_env}, "
         f"student_drive={student_drive}, "
         f"dagger_training={dagger_training}, "
+        f"auto_stage_transition={auto_stage_transition}, "
         f"sequence_training={sequence_training}, "
         f"online_update_with_sequence={online_update_with_sequence}, "
         f"online_update_interval={online_update_interval}, "
@@ -380,6 +443,8 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         f"teacher_warmup={dagger_warmup_iterations}iter, "
         f"dagger_ratio={dagger_start_ratio:.2f}->{dagger_end_ratio:.2f}/"
         f"{dagger_ramp_iterations}iter, "
+        f"stage4_lr={stage4_learning_rate if stage4_learning_rate is not None else 'off'}@"
+        f"{stage4_lr_switch_iteration}, "
         f"dagger_blocks={dagger_min_block_steps}-{dagger_max_block_steps}steps, "
         f"pure_student_start={pure_student_eval_start_iteration}iter, "
         f"loss_weights=latent:1/action:{action_consistency_weight:.2f}/"
@@ -535,6 +600,7 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
     )
     sequence_history_obs = deque(maxlen=rebuild_context_steps)
     sequence_history_dones = deque(maxlen=rebuild_context_steps)
+    stage4_lr_switched = False
 
     # Main loop
     for iteration in range(iterations_to_run):
@@ -550,6 +616,29 @@ def workflow(envs, agents, logger=None, monitor=None, *args, **kwargs):
         schedule_iteration = (
             iteration if dagger_schedule_from_resume else global_iteration
         )
+        if (
+            dagger_training
+            and stage4_learning_rate is not None
+            and schedule_iteration >= stage4_lr_switch_iteration
+            and not stage4_lr_switched
+        ):
+            for param_group in algorithm.optimizer.param_groups:
+                param_group["lr"] = stage4_learning_rate
+            if hasattr(algorithm, "learning_rate"):
+                algorithm.learning_rate = stage4_learning_rate
+            if lr_scheduler is not None:
+                lr_scheduler.base_lrs = [
+                    stage4_learning_rate for _ in lr_scheduler.base_lrs
+                ]
+                lr_scheduler._last_lr = [
+                    stage4_learning_rate for _ in lr_scheduler._last_lr
+                ]
+            stage4_lr_switched = True
+            logger.info(
+                f"[LBC] Automatic Stage-3 -> Stage-4 transition at "
+                f"iteration {schedule_iteration}: "
+                f"learning_rate={stage4_learning_rate:.3e}"
+            )
         if dagger_training:
             if schedule_iteration < dagger_warmup_iterations:
                 student_drive_ratio = 0.0

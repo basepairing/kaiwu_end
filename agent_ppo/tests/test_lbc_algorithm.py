@@ -234,6 +234,26 @@ class AlgorithmLBCTests(unittest.TestCase):
         self.assertGreater(risks[2].item(), risks[1].item())
         self.assertLessEqual(weights.max().item(), 3.0)
 
+    def test_wall_risk_is_continuous_before_hard_threshold(self):
+        algorithm = _make_wall_algorithm()
+        algorithm.configure_distillation_losses(
+            wall_sample_weight=2.0,
+            wall_obstacle_threshold=-0.30,
+            wall_temperature=0.12,
+        )
+        scans = torch.zeros(3, 256)
+        grids = scans.reshape(3, 16, 16)
+        # Keep the same obstacle footprint while moving it through the old
+        # hard threshold.  A frame just above -0.30 must still receive a
+        # non-zero risk so the student is trained before it actually brushes
+        # the wall.
+        grids[1, 3:14, 0:10] = -0.25
+        grids[2, 3:14, 0:10] = -0.45
+        weights, risks = algorithm._wall_sample_weights(scans)
+        self.assertGreater(risks[1].item(), 0.0)
+        self.assertGreater(risks[2].item(), risks[1].item())
+        self.assertGreater(weights[1].item(), 1.0)
+
     def test_wall_weighted_step_and_sequence_losses_are_finite_and_trainable(self):
         algorithm = _make_wall_algorithm()
         algorithm.configure_distillation_losses(
