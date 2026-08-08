@@ -609,6 +609,7 @@ def build_monitor():
         .add_panel(name="跨阶兑现", name_en="stair_commitment", type="line")
             .add_metric(metrics_name="reward_stair_support_transfer", expr="avg(reward_stair_support_transfer{})")
             .add_metric(metrics_name="reward_stair_blocked_duration", expr="avg(reward_stair_blocked_duration{})")
+            .add_metric(metrics_name="reward_stair_traverse_event", expr="avg(reward_stair_traverse_event{})")
             .end_panel()
         .add_panel(name="地形自适应动作", name_en="terrain_adaptive_motion", type="line")
             .add_metric(metrics_name="reward_flat_speed_lag", expr="avg(reward_flat_speed_lag{})")

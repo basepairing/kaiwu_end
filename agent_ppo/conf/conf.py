@@ -196,19 +196,21 @@ class TrackNavConfig(LocomotionConfig):
     action_anchor_ema = 0.00010
     action_anchor_ema_max = 0.0005
     soft_reference_kl = 0.025
-    # Let the soft pullback reach ema_max before cumulative drift hits the
-    # hard KL guard.  gain=1 capped the effective alpha at only 0.00030.
-    reference_kl_anchor_gain = 5.0
-    reference_kl_coef = 0.01
-    hard_reference_kl = 0.080
-    # Recover instead of permanently skipping every minibatch above hard KL.
-    hard_reference_recovery_alpha = 0.02
-    hard_reference_actor_update_scale_min = 0.20
-    hard_reference_actor_update_scale_max = 0.50
+    # Keep a soft pullback below the hard guard. The previous 0.08 threshold
+    # saturated during the latest teacher run and repeatedly restored the
+    # preloaded policy, so leave room for stair/maze rewards to take effect.
+    reference_kl_anchor_gain = 3.0
+    reference_kl_coef = 0.008
+    hard_reference_kl = 0.120
+    # Recover instead of permanently skipping every minibatch above hard KL;
+    # the smaller alpha limits abrupt gait changes when the guard does fire.
+    hard_reference_recovery_alpha = 0.012
+    hard_reference_actor_update_scale_min = 0.35
+    hard_reference_actor_update_scale_max = 0.65
     hard_reference_lr_decay = 0.80
     hard_reference_min_lr = 2e-5
     # A few guarded minibatches are expected near hard KL and should be fixed
-    # by the 2% actor recovery alone.  Decay LR only when most of a rollout is
+    # by the 1.2% actor recovery alone. Decay LR only when most of a rollout is
     # guarded, then wait before another decay.
     hard_reference_lr_decay_guard_rate = 0.70
     hard_reference_lr_decay_cooldown_steps = 100

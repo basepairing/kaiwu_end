@@ -383,13 +383,13 @@ weight = 3.5 # 楼梯上下文提高净空梯度；平地仍由 stair_gate 抑�
 command_name = "base_velocity" # 有速度命令时才启用清障奖励。
 target_height = 0.090 # 平地保留自然步态，检测到阶沿后再自适应提高目标脚高。
 std = 0.045 # 对净空不足更敏感。
-terrain_height_scale = 1.10 # 阶高直接映射为额外净空，降低脚尖撞在立面上的概率。
-max_terrain_extra_height = 0.18 # 高阶目标净空最高约27cm，但达到目标后不再奖励继续抬高。
+terrain_height_scale = 0.70 # 按局部台阶高度提供额外净空，避免15cm台阶诱导过度抬腿。
+max_terrain_extra_height = 0.13 # 动态额外净空封顶13cm，保留跨阶余量但不奖励原地高抬腿。
 high_difficulty_boost = 3.50 # L7-L9大幅放大有效抬脚样本。
 boost_start_level = 6.0
 stair_context_boost = 1.50 # 楼梯上下文中进一步强化抬腿。
 front_foot_boost = 1.70 # 前脚先跨过阶沿并建立支撑，避免四脚同时顶在立面前。
-stair_target_extra_height = 0.075 # 楼梯上下文额外保留约7.5cm动态净空（含执行器滞后/软腿变形），仅由 stair_gate 启用；平地目标不变。
+stair_target_extra_height = 0.050 # 楼梯上下文额外保留5cm净空，兼顾执行器滞后而抑制过高抬腿。
 speed_height_scale = 0.01 # 速度越快，目标脚高略微增加。
 body_y_start = 5 # 高度扫描横向区域起始。
 body_y_end = 11 # 高度扫描横向区域结束。
@@ -478,7 +478,7 @@ high_difficulty_boost = 1.0
 boost_start_level = 6.0
 
 [rewards.stair_support_transfer]
-weight = 18.0 # 真正落到更高支撑时给予强奖励。
+weight = 22.0 # 只有前脚在更高支撑面建立支撑才获得较强奖励。
 [rewards.stair_support_transfer.params]
 min_command = 0.10
 min_rise = 0.018
@@ -487,7 +487,7 @@ high_difficulty_boost = 4.0
 boost_start_level = 6.0
 
 [rewards.stair_step_commitment]
-weight = 10.0 # 同一条腿同时抬高并前摆，强化完整跨阶动作。
+weight = 12.0 # 同一前脚必须同时抬高并前摆，抑制原地高抬腿。
 [rewards.stair_step_commitment.params]
 command_name = "base_velocity"
 min_command = 0.10
@@ -497,7 +497,7 @@ high_difficulty_boost = 3.5
 boost_start_level = 6.0
 
 [rewards.stair_traverse_event]
-weight = 24.0 # 机身真正越过一级台阶才触发，压制原地踏步刷分。
+weight = 28.0 # 机身真实跨过台阶后才给一次性奖励。
 [rewards.stair_traverse_event.params]
 command_name = "base_velocity"
 min_command = 0.10
@@ -507,7 +507,7 @@ high_difficulty_boost = 4.0
 boost_start_level = 6.0
 
 [rewards.stair_blocked_duration]
-weight = -2.0 # 长时间面对楼梯不前进时压制原地磨蹭策略。
+weight = -3.0 # 长时间面对台阶不前进时逐步加大惩罚。
 [rewards.stair_blocked_duration.params]
 min_command = 0.10
 still_speed = 0.07
@@ -566,7 +566,7 @@ temperature = 0.18 # 门控软化温度；越小越接近硬判断。
 front_cols = 12 # 观察前方 12 列高度扫描。
 
 [rewards.wall_collision] # 撞墙惩罚。
-weight = -5.0 # Top-K覆盖薄墙/门框；让碰撞收益无法被短时进度奖励抵消。
+weight = -6.0 # 覆盖正面墙和门框，避免短时进度奖励抵消碰撞代价。
 [rewards.wall_collision.params] # 撞墙惩罚参数。
 obstacle_threshold = -0.35 # 适配 height-scan 量程，普通墙体也能触发。
 front_cols = 4 # 只看最前方 4 列判断即将撞墙。
@@ -585,7 +585,7 @@ stair_suppression = 0.98 # 楼梯接触不按迷宫撞墙处理。
 maze_gate_obstacle_threshold = -0.30 # 单侧连续墙或正面阻挡均可触发。
 
 [rewards.maze_body_contact] # 最终迷宫中的真实非足端接触惩罚。
-weight = -3.00 # 真实肩/髋/机身接触比扫描代理更可信，直接加倍约束。
+weight = -4.00 # 机身/腿部碰撞比扫描代理更危险，直接加重约束。
 [rewards.maze_body_contact.params]
 threshold = 1.0
 maze_goal_dist_gate = 20.0
@@ -593,7 +593,7 @@ phase_gate_floor = 1.0
 stair_suppression = 0.98
 
 [rewards.maze_contact_duration] # 持续真实接触惩罚：专门打击慢速贴墙摩擦。
-weight = -4.00
+weight = -5.00
 [rewards.maze_contact_duration.params]
 threshold = 1.0
 maze_goal_dist_gate = 20.0
